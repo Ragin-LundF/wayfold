@@ -1,10 +1,15 @@
 //! Headless UI tests (spec 07). Each test builds an isolated `harness::Env` first.
 
+mod a11y;
+mod all_actions;
 mod clipboard;
 mod drop;
+mod file_commands;
 mod folders_first;
 mod harness;
 mod keys;
+mod navigation;
+mod preview;
 mod regressions;
 mod tags;
 mod terminal;
@@ -29,7 +34,7 @@ fn ut_smoke_workspace_lists_temp_folder_and_cmd_z_undoes(cx: &mut TestAppContext
     keys(&ws, cx, "cmd-z");
     assert_eq!(ws.read_with(cx, |w, _| w.status.clone()).as_deref(), Some("Nothing to undo"));
 
-    // Precondition for trash tests: the test-trash feature keeps items out of the real ~/.Trash.
+    // Precondition for trash tests: the test trash seam keeps items out of the real ~/.Trash.
     let probe = env.root.join("home/probe.txt");
     std::fs::write(&probe, b"x").unwrap();
     let (_, Some(UndoAction::Trashed(items))) = ops::trash(&[probe]) else { panic!("trash returned another undo action") };

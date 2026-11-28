@@ -15,6 +15,13 @@ used to develop a RAR (WinRAR) compatible archiver. Full license text: `licenses
 Icons from Lucide, bundled through `gpui-kit-assets` 0.11.0 (ISC license). Full text:
 `licenses/Lucide-LICENSE.txt`.
 
+## JetBrains Mono (terminal font)
+The terminal embeds JetBrainsMono Nerd Font Mono 3.5.1 (Regular, Bold, Italic, Bold Italic) from
+Nerd Fonts (https://github.com/ryanoasis/nerd-fonts), based on JetBrains Mono
+(https://github.com/JetBrains/JetBrainsMono). Copyright 2020 The JetBrains Mono Project Authors,
+licensed under the SIL Open Font License 1.1. Font files: `crates/wayfold/assets/fonts/`. Full
+license text: `licenses/JetBrainsMono-OFL.txt`.
+
 ## Apache-2.0 components
 GPUI (`gpui-pre` 0.3.14, a snapshot of the Zed editor's GPUI), `gpui-component`, `gpui-base` and
 `gpui-kit` 0.11.0, `alacritty_terminal` 0.26 and others are licensed under the Apache License 2.0

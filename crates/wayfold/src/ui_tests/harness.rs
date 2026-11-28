@@ -34,11 +34,20 @@ impl Env {
             std::env::set_var("HOME", root.join("home"));
             std::env::set_var("WAYFOLD_DATA_DIR", root.join("data"));
         }
+        wayfold_core::ops::use_test_trash(Some(root.join("data/test-trash")));
+        wayfold_core::platform::clipboard::use_test_pasteboard(Some(&format!("wayfold-test {}", root.display())));
         Self { _tmp: tmp, root, _guard: guard }
     }
 
     pub fn work(&self) -> PathBuf {
         self.root.join("work")
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        wayfold_core::ops::use_test_trash(None);
+        wayfold_core::platform::clipboard::use_test_pasteboard(None);
     }
 }
 

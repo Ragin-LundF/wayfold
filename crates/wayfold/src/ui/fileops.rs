@@ -55,6 +55,11 @@ pub(crate) fn set_standard_tag(path: &Path, standard: &tags::Tag, english: &str,
     tags::write(path, &t)
 }
 
+/// Accessible name of a Tags dialog chip: what a click does, since the chip's colour and selection are visual only.
+pub(crate) fn label_tag_chip(name: &str, applied: bool) -> String {
+    if applied { format!("Remove tag {name}") } else { format!("Add tag {name}") }
+}
+
 /// Tags dialog chip state: selected when every entry has the standard tag (a click then removes it).
 pub(crate) fn all_have_standard_tag(entries: &[Entry], standard: &tags::Tag, english: &str) -> bool {
     entries.iter().all(|e| e.tags.iter().any(|t| t.is_standard(standard, english)))
@@ -411,8 +416,7 @@ impl Workspace {
         for dir in targets {
             self.compute_size(dir, cx);
         }
-        self.preview_open = true;
-        cx.notify();
+        self.set_preview_open(true, cx);
     }
 
     pub fn compute_size(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
@@ -524,6 +528,7 @@ impl Workspace {
                     let (entries, this, name, standard) = (entries.clone(), this.clone(), *name, standard.clone());
                     Button::new(SharedString::from(format!("tag-{name}")))
                         .selected(all)
+                        .accessibility_label(label_tag_chip(&standard.name, all))
                         .child(h_flex().gap_2().child(div().size(px(11.)).rounded_full().bg(rgb(*rgb_color))).child(standard.name.clone()))
                         .on_click(move |_, window, cx| {
                             window.close_dialog(cx);
@@ -586,6 +591,10 @@ impl Workspace {
         }
         let workspace = cx.entity().downgrade();
         let view = cx.new(|cx| crate::ui::batch_rename::BatchRenameView::new(paths, workspace, window, cx));
+        #[cfg(test)]
+        {
+            self.dialog_view = Some(AnyView::from(view.clone()).downgrade());
+        }
         window.open_dialog(cx, move |dialog, _, _| dialog.title("Batch Rename").w(px(720.)).child(view.clone()));
     }
 }

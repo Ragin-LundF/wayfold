@@ -1,0 +1,180 @@
+//! Preview modes (T-233): the side pane or a floating panel window, like Quick Look. The panel
+//! never takes focus and renders the same preview as the side pane for the main window's cursor.
+
+use crate::ui::preview::render_preview;
+use crate::ui::theme::{NARROW_W, SIDEBAR_W};
+use crate::ui::workspace::Workspace;
+use gpui_kit::*;
+use std::time::Duration;
+
+/// Side pane width limits while dragging its left edge.
+pub const PREVIEW_MIN_W: f32 = 220.;
+pub const PREVIEW_MAX_W: f32 = 900.;
+/// The file list keeps at least this width beside (or under) the side pane.
+pub const MIN_LIST_W: f32 = 240.;
+/// Top strip of the panel that must stay on a display, so its title bar can be grabbed.
+const TITLE_BAR_H: f32 = 28.;
+const MIN_TITLE_BAR_VISIBLE_W: f32 = 80.;
+const SAVE_DELAY: Duration = Duration::from_millis(300);
+
+/// Widest side pane that leaves the file list usable in a window `viewport_w` wide. Narrow
+/// windows overlay the pane over sidebar and list instead of placing it beside them.
+pub fn max_side_preview_width(viewport_w: f32) -> f32 {
+    let room = if viewport_w <= NARROW_W { viewport_w - MIN_LIST_W } else { viewport_w - SIDEBAR_W - MIN_LIST_W };
+    room.clamp(PREVIEW_MIN_W, PREVIEW_MAX_W)
+}
+
+impl Workspace {
+    /// Shows or hides the preview in the saved mode.
+    pub fn set_preview_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.preview_open = open;
+        self.sync_preview_window(cx);
+        cx.notify();
+    }
+
+    /// Switches between side pane and panel window; the mode is saved until switched back.
+    pub fn toggle_preview_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let from_panel = self.is_preview_panel(window);
+        self.prefs.preview_window = !self.prefs.preview_window;
+        self.save_session();
+        self.sync_preview_window(cx);
+        if !from_panel {
+            // The side pane's mode button may have had focus; arrows must keep moving the cursor.
+            self.focus_browser(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn is_preview_panel(&self, window: &Window) -> bool {
+        self.preview_window == Some(window.window_handle())
+    }
+
+    /// Width the side pane takes in a main window `viewport_w` wide (0 when the preview is hidden
+    /// or in a panel). Clamped here too, so a smaller window or a bad prefs value never hides the list.
+    pub fn side_preview_width(&self, viewport_w: f32) -> f32 {
+        if !self.preview_open || self.prefs.preview_window {
+            return 0.;
+        }
+        self.prefs.preview_width.clamp(PREVIEW_MIN_W, max_side_preview_width(viewport_w))
+    }
+
+    pub fn resize_side_preview(&mut self, width: f32, viewport_w: f32, cx: &mut Context<Self>) {
+        self.prefs.preview_width = width.clamp(PREVIEW_MIN_W, max_side_preview_width(viewport_w));
+        self.save_session_soon(cx);
+        cx.notify();
+    }
+
+    /// Saves once the burst of changes (drag moves, panel moves) has paused; a newer call
+    /// replaces the pending save. Survives the mouse being released outside the window.
+    pub fn save_session_soon(&mut self, cx: &mut Context<Self>) {
+        self.pending_save = Some(cx.spawn(async move |ws, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            ws.update(cx, |w, _| w.save_session()).ok();
+        }));
+    }
+
+    /// Opens or closes the panel window to match `preview_open` and the saved mode. Deferred:
+    /// opening draws the panel at once, and its render reads this workspace.
+    fn sync_preview_window(&mut self, cx: &mut Context<Self>) {
+        let wanted = self.preview_open && self.prefs.preview_window;
+        if !wanted && let Some(panel) = self.preview_window.take() {
+            cx.defer(move |cx| {
+                panel.update(cx, |_, window, _| window.remove_window()).ok();
+            });
+        } else if wanted && self.preview_window.is_none() {
+            let ws = cx.entity().downgrade();
+            cx.defer(move |cx| open_panel(ws, cx));
+        }
+    }
+}
+
+fn open_panel(ws: WeakEntity<Workspace>, cx: &mut App) {
+    let Some(entity) = ws.upgrade() else { return };
+    let w = entity.read(cx);
+    // Re-checked here: the state may have changed (or a panel opened) since the defer.
+    if !(w.preview_open && w.prefs.preview_window) || w.preview_window.is_some() {
+        return;
+    }
+    let main = w.main_window;
+    let (bounds, display_id) = saved_panel_bounds(w, cx).unwrap_or_else(|| (Bounds::centered(None, size(px(420.), px(560.)), cx), None));
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id,
+        window_min_size: Some(size(px(240.), px(200.))),
+        titlebar: Some(TitlebarOptions { title: Some("Preview".into()), ..Default::default() }),
+        kind: WindowKind::Floating,
+        focus: false,
+        ..Default::default()
+    };
+    match gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| PreviewPanel::new(entity.clone(), main, window, cx))) {
+        Ok((handle, _)) => entity.update(cx, |w, _| w.preview_window = Some(handle)),
+        Err(e) => tracing::warn!("opening the preview window failed: {e}"),
+    }
+}
+
+/// The saved panel spot, if its display still exists and the title bar would be on it.
+fn saved_panel_bounds(w: &Workspace, cx: &App) -> Option<(Bounds<Pixels>, Option<DisplayId>)> {
+    let [x, y, width, height] = w.prefs.preview_window_bounds?;
+    let saved_display = w.prefs.preview_window_display?;
+    let display = cx.displays().into_iter().find(|d| u64::from(d.id()) == saved_display)?;
+    let bounds = Bounds::new(point(px(x), px(y)), size(px(width), px(height)));
+    let title_bar = Bounds::new(bounds.origin, size(bounds.size.width, px(TITLE_BAR_H)));
+    let visible = display.bounds().intersect(&title_bar);
+    let grabbable = visible.size.width >= px(MIN_TITLE_BAR_VISIBLE_W) && visible.size.height > px(0.);
+    grabbable.then_some((bounds, Some(display.id())))
+}
+
+/// Root view of the floating panel window.
+pub struct PreviewPanel {
+    workspace: WeakEntity<Workspace>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl PreviewPanel {
+    fn new(ws: Entity<Workspace>, main: AnyWindowHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let own = window.window_handle();
+        let weak = ws.downgrade();
+        let on_closed = weak.clone();
+        let subscriptions = vec![
+            cx.observe_release_in(&ws, window, |_, _, window, _| window.remove_window()),
+            // Like Quick Look the panel never keeps the keyboard: a click on it makes it the key
+            // window, so hand that straight back and arrows keep browsing the main window.
+            cx.observe_window_activation(window, move |_, window, cx| {
+                if window.is_window_active() {
+                    main.update(cx, |_, main, _| main.activate_window()).ok();
+                }
+            }),
+            cx.observe_window_bounds(window, move |_, window, cx| {
+                let b = window.bounds();
+                let saved = [b.origin.x, b.origin.y, b.size.width, b.size.height].map(|v| v.to_f64() as f32);
+                let display = window.display(cx).map(|d| u64::from(d.id()));
+                weak.update(cx, |w, cx| {
+                    w.prefs.preview_window_bounds = Some(saved);
+                    w.prefs.preview_window_display = display;
+                    w.save_session_soon(cx);
+                })
+                .ok();
+            }),
+            // Closed by the user (window close button): preview turns off, the mode stays.
+            cx.on_release(move |_, cx| {
+                on_closed
+                    .update(cx, |w, cx| {
+                        if w.preview_window == Some(own) {
+                            w.preview_window = None;
+                            w.preview_open = false;
+                            w.save_session();
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+            }),
+        ];
+        Self { workspace: ws.downgrade(), _subscriptions: subscriptions }
+    }
+}
+
+impl Render for PreviewPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.workspace.update(cx, |w, cx| render_preview(w, window, cx).into_any_element()).unwrap_or_else(|_| div().into_any_element())
+    }
+}

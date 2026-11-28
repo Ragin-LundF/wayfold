@@ -99,6 +99,11 @@ impl ListingCache {
         }
     }
 
+    #[cfg(test)]
+    pub fn set_max_entries(&mut self, max_entries: usize) {
+        self.max_entries = max_entries;
+    }
+
     /// Insert or replace one entry (e.g. right after creating it) without a full reload.
     pub fn upsert(&mut self, dir: &Path, entry: Entry) {
         let clock = self.tick();
@@ -109,14 +114,16 @@ impl ListingCache {
         }
     }
 
-    /// Evict least recently used listings outside `keep` until under the entry bound.
+    /// Evict least recently used listings outside `keep` until under the entry bound. `keep` must
+    /// hold every folder whose load is still running; a loading listing outside it was cancelled
+    /// and is evicted like any other.
     pub fn evict(&mut self, keep: &HashSet<PathBuf>) {
         let mut total: usize = self.map.values().map(|l| l.entries.len()).sum();
         if total <= self.max_entries {
             return;
         }
         let mut victims: Vec<(u64, PathBuf)> =
-            self.map.iter().filter(|(p, l)| !keep.contains(*p) && !l.loading).map(|(p, l)| (l.last_used, p.clone())).collect();
+            self.map.iter().filter(|(p, _)| !keep.contains(*p)).map(|(p, l)| (l.last_used, p.clone())).collect();
         victims.sort();
         for (_, p) in victims {
             if total <= self.max_entries {
@@ -177,6 +184,19 @@ mod tests {
         c.evict(&keep);
         assert!(c.get(Path::new("/a")).is_some());
         assert!(c.get(Path::new("/b")).is_none() && c.get(Path::new("/c")).is_none());
+    }
+
+    #[test]
+    fn eviction_drops_a_cancelled_load_but_keeps_a_kept_one() {
+        let mut c = ListingCache::new(1);
+        for name in ["/visible", "/left"] {
+            let p = Path::new(name);
+            let g = c.begin(p);
+            c.push_batch(p, g, batch(2));
+        }
+        c.evict(&[PathBuf::from("/visible")].into());
+        assert!(c.get(Path::new("/visible")).is_some_and(|l| l.loading));
+        assert!(c.get(Path::new("/left")).is_none(), "a loading listing outside `keep` was kept");
     }
 
     #[test]

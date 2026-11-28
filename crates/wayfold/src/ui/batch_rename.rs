@@ -270,3 +270,19 @@ impl Render for BatchRenameView {
             )
     }
 }
+
+#[cfg(test)]
+impl BatchRenameView {
+    /// Planned rows, as the preview grid shows them.
+    pub(crate) fn rows(&self) -> &[RenameRow] {
+        &self.rows
+    }
+
+    /// Types `find` and `replace` into their fields.
+    pub(crate) fn set_find_replace(&mut self, find: &str, replace: &str, window: &mut Window, cx: &mut Context<Self>) {
+        for (input, text) in [(&self.find, find), (&self.replace, replace)] {
+            input.update(cx, |s, cx| s.set_value(text.to_string(), window, cx));
+        }
+        self.replan(cx);
+    }
+}

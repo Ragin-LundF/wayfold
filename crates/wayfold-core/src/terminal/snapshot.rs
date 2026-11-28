@@ -24,6 +24,9 @@ pub struct CellStyle {
 pub struct SnapshotCell {
     pub ch: char,
     pub style: CellStyle,
+    /// A double-width character (CJK, emoji): it also covers the next grid column, whose spacer
+    /// cell is left out of the row.
+    pub wide: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -63,7 +66,7 @@ pub(super) fn capture<T: EventListener>(term: &Term<T>, exited: bool) -> Termina
                         inverse: cell.flags.contains(Flags::INVERSE),
                     };
                     let ch = if cell.flags.contains(Flags::HIDDEN) { ' ' } else { cell.c };
-                    Some(SnapshotCell { ch, style })
+                    Some(SnapshotCell { ch, style, wide: cell.flags.contains(Flags::WIDE_CHAR) })
                 })
                 .collect()
         })

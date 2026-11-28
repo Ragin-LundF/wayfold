@@ -1,4 +1,4 @@
-//! U11/U12: trash and undo through the `test-trash` seam (never the real ~/.Trash).
+//! U11/U12: trash and undo through the test trash seam (`ops::use_test_trash`) (never the real ~/.Trash).
 
 use super::harness::{Env, keys, names, open, settle_until};
 use crate::ui::workspace::Workspace;

@@ -7,6 +7,7 @@ use crate::ui::workspace::Workspace;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -14,7 +15,7 @@ use gpui_kit::*;
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use wayfold_core::fs::format_size;
 use wayfold_core::ops::{
     self, ConflictAction, ConflictResolution, ItemOutcome, TransferEvent, TransferHandle, TransferMode, TransferRequest, TransferState,
@@ -39,6 +40,10 @@ pub struct TransferView {
 }
 
 impl TransferView {
+    fn percent(&self) -> Option<f32> {
+        self.totals.map(|(b, _)| if b == 0 { 100. } else { self.bytes_done as f32 / b as f32 * 100. })
+    }
+
     fn speed_eta(&self) -> Option<String> {
         let (total, _) = self.totals?;
         let secs = self.started.elapsed().as_secs_f64();
@@ -59,6 +64,20 @@ impl Workspace {
         let retry: Vec<PathBuf> = t.sources.iter().filter(|s| t.failed.iter().any(|f| f.starts_with(s))).cloned().collect();
         let (mode, dest) = (t.mode, t.dest.clone());
         self.start_transfer(mode, retry, dest, window, cx);
+    }
+
+    /// Keeps the toolbar icon visible for a moment after the last transfer ended.
+    fn linger_transfer_icon(&mut self, cx: &mut Context<Self>) {
+        self.transfer_lingers += 1;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(ICON_LINGER).await;
+            this.update(cx, |w, cx| {
+                w.transfer_lingers -= 1;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn active_transfer_count(&self) -> usize {
@@ -98,7 +117,6 @@ impl Workspace {
             started: Instant::now(),
             handle: handle.clone(),
         });
-        self.queue_open = true;
         self.watch_transfer(handle, window, cx);
         cx.notify();
     }
@@ -139,10 +157,13 @@ impl Workspace {
                     let dest = t.dest.clone();
                     let msg = match s {
                         TransferState::Completed => format!("{} finished", t.label),
-                        TransferState::Failed => format!("{} finished with {} error(s)", t.label, t.errors.len()),
+                        TransferState::Failed => format!("{} finished with {} error(s)", t.label, t.failed.len()),
                         _ => format!("{} cancelled; sources kept", t.label),
                     };
                     self.status = Some(msg.into());
+                    if self.active_transfer_count() == 0 {
+                        self.linger_transfer_icon(cx);
+                    }
                     if self.cache.get(&dest).is_some() {
                         self.load(dest, cx);
                     }
@@ -293,14 +314,12 @@ pub fn render_queue(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElem
                     d.child(div().py_3().text_color(p.muted).child("No transfers. Select, copy or cut, navigate, then paste."))
                 })
                 .children(w.transfers.iter().rev().map(|t| {
-                    let pct = t.totals.map(|(b, _)| if b == 0 { 100. } else { t.bytes_done as f32 / b as f32 * 100. });
+                    let pct = t.percent();
                     let running = matches!(
                         t.state,
                         TransferState::Running | TransferState::Planning | TransferState::Queued | TransferState::WaitingConflict
                     );
                     let paused = t.state == TransferState::Paused;
-                    let h1 = t.handle.clone();
-                    let h2 = t.handle.clone();
                     let verb = if t.mode == TransferMode::Move { "Move" } else { "Copy" };
                     let detail = match t.totals {
                         Some((b, n)) => format!(
@@ -327,20 +346,7 @@ pub fn render_queue(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElem
                                     t.label,
                                     t.dest.display()
                                 ))))
-                                .when(running || paused, |d| {
-                                    d.child(
-                                        Button::new(SharedString::from(format!("pause-{}", t.id)))
-                                            .xsmall()
-                                            .label(if paused { "Resume" } else { "Pause" })
-                                            .on_click(move |_, _, _| if paused { h1.resume() } else { h1.pause() }),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!("cancel-{}", t.id)))
-                                            .xsmall()
-                                            .label("Cancel")
-                                            .on_click(move |_, _, _| h2.cancel()),
-                                    )
-                                })
+                                .when(running || paused, |d| d.children(pause_cancel_buttons("", &t.id, &t.label, &t.handle, paused)))
                                 .when(t.state == TransferState::Failed && !t.failed.is_empty(), |d| {
                                     let id = t.id.clone();
                                     d.child(
@@ -374,4 +380,180 @@ pub fn render_queue(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElem
                         )
                 })),
         )
+}
+
+/// The accessible names carry the transfer name, so a screen reader can tell rows apart.
+fn pause_cancel_buttons(id_prefix: &str, id: &str, name: &str, handle: &Rc<TransferHandle>, paused: bool) -> [Button; 2] {
+    let (h1, h2) = (handle.clone(), handle.clone());
+    let pause = if paused { "Resume" } else { "Pause" };
+    [
+        Button::new(SharedString::from(format!("{id_prefix}pause-{id}")))
+            .xsmall()
+            .label(pause)
+            .accessibility_label(SharedString::from(format!("{pause} {name}")))
+            .on_click(move |_, _, _| if paused { h1.resume() } else { h1.pause() }),
+        Button::new(SharedString::from(format!("{id_prefix}cancel-{id}")))
+            .xsmall()
+            .label("Cancel")
+            .accessibility_label(SharedString::from(format!("Cancel {name}")))
+            .on_click(move |_, _, _| h2.cancel()),
+    ]
+}
+
+/// How long the toolbar icon stays after the last transfer completed or was cancelled.
+const ICON_LINGER: Duration = Duration::from_secs(4);
+
+/// The lingering icon's label: the last transfers may have been cancelled, so not "finished".
+const IDLE_LABEL: &str = "No active transfers";
+
+/// What the toolbar transfer icon reports. Failed transfers keep it visible until cleared.
+struct IconSummary {
+    active: usize,
+    waiting: usize,
+    failed: usize,
+    percent: Option<u32>,
+}
+
+impl IconSummary {
+    fn of(w: &Workspace) -> Option<Self> {
+        let live = || w.transfers.iter().filter(|t| !t.state.is_final());
+        let count = |state| w.transfers.iter().filter(|t| t.state == state).count();
+        let (active, waiting, failed) = (live().count(), count(TransferState::WaitingConflict), count(TransferState::Failed));
+        if active == 0 && failed == 0 && w.transfer_lingers == 0 {
+            return None;
+        }
+        let (done, total) = live().filter_map(|t| t.totals.map(|(b, _)| (t.bytes_done, b))).fold((0, 0), |(d, n), (bd, b)| (d + bd, n + b));
+        let percent = live().any(|t| t.totals.is_some()).then(|| if total == 0 { 100 } else { (done as f64 / total as f64 * 100.) as u32 });
+        Some(Self { active, waiting, failed, percent })
+    }
+
+    /// Accessible name and tooltip, e.g. "2 transfers, 40%".
+    fn label(&self) -> String {
+        if self.active == 0 && self.failed == 0 {
+            return IDLE_LABEL.into();
+        }
+        let mut parts = vec![];
+        if self.active > 0 {
+            parts.push(format!("{} transfer{}", self.active, if self.active == 1 { "" } else { "s" }));
+        }
+        if let Some(p) = self.percent.filter(|_| self.active > 0) {
+            parts.push(format!("{p}%"));
+        }
+        if self.waiting > 0 {
+            parts.push(format!("{} waiting for a conflict answer", self.waiting));
+        }
+        if self.failed > 0 {
+            parts.push(format!("{} failed", self.failed));
+        }
+        parts.join(", ")
+    }
+}
+
+fn state_text(t: &TransferView) -> String {
+    let progress = match t.totals {
+        Some((b, _)) => format!("{} / {} · {:.0}%", format_size(t.bytes_done), format_size(b), t.percent().unwrap_or_default()),
+        None => "calculating…".into(),
+    };
+    match t.state {
+        TransferState::WaitingConflict => format!("Waiting for a conflict answer · {progress}"),
+        TransferState::Paused => format!("Paused · {progress}"),
+        TransferState::Failed => format!("Failed with {} error(s)", t.failed.len()),
+        _ => progress,
+    }
+}
+
+/// One popover line, captured at render: the popover content outlives the Workspace borrow.
+struct PopoverRow {
+    id: String,
+    label: SharedString,
+    percent: Option<f32>,
+    detail: SharedString,
+    state: TransferState,
+    handle: Rc<TransferHandle>,
+}
+
+/// Toolbar icon (upper right) while transfers run, wait or failed; a click opens a small progress
+/// popover whose "Details" button opens the queue pane.
+pub fn render_status_icon(w: &Workspace, cx: &mut Context<Workspace>) -> Option<AnyElement> {
+    let summary = IconSummary::of(w)?;
+    let p = palette(cx);
+    let label = SharedString::from(summary.label());
+    // Shape, not only color, tells the state apart.
+    let (ico, color) = if summary.failed > 0 {
+        ("circle-alert", p.danger)
+    } else if summary.waiting > 0 {
+        ("clock-alert", p.warning)
+    } else if summary.active > 0 {
+        ("copy", p.text)
+    } else {
+        ("circle-dashed", p.muted)
+    };
+    let badge = if summary.active > 0 { summary.active } else { summary.failed };
+    let trigger = Button::new("transfers-status")
+        .ghost()
+        .small()
+        .icon(icon(ico).text_color(color))
+        .accessibility_label(label.clone())
+        .tooltip(label)
+        .when(badge > 0, |b| {
+            b.child(div().px_1().rounded_full().bg(color.opacity(0.25)).text_xs().child(SharedString::from(badge.to_string())))
+        })
+        .when_some(summary.percent.filter(|_| summary.active > 0), |b, pct| {
+            b.child(div().text_xs().text_color(p.muted).child(SharedString::from(format!("{pct}%"))))
+        });
+    let rows: Rc<Vec<PopoverRow>> = Rc::new(
+        w.transfers
+            .iter()
+            .filter(|t| !t.state.is_final() || t.state == TransferState::Failed)
+            .map(|t| PopoverRow {
+                id: t.id.clone(),
+                label: t.label.clone().into(),
+                percent: t.percent(),
+                detail: state_text(t).into(),
+                state: t.state,
+                handle: t.handle.clone(),
+            })
+            .collect(),
+    );
+    let ws = cx.entity().downgrade();
+    let popover = Popover::new("transfers-popover").anchor(Anchor::TopRight).trigger(trigger).w(px(340.)).content(move |_, _, cx| {
+        let popover = cx.entity();
+        let ws = ws.clone();
+        v_flex()
+            .gap_2()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("Transfers"))
+            .when(rows.is_empty(), |d| d.child(div().text_color(p.muted).child(IDLE_LABEL)))
+            .children(rows.iter().map(|r| {
+                let paused = r.state == TransferState::Paused;
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().truncate().child(r.label.clone()))
+                            .when(!r.state.is_final(), |d| d.children(pause_cancel_buttons("pop-", &r.id, &r.label, &r.handle, paused))),
+                    )
+                    .child(match r.percent {
+                        Some(v) => Progress::new(SharedString::from(format!("pop-prog-{}", r.id))).value(v),
+                        None => Progress::new(SharedString::from(format!("pop-prog-{}", r.id))).loading(true),
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if r.state == TransferState::Failed { p.danger } else { p.muted })
+                            .child(r.detail.clone()),
+                    )
+            }))
+            .child(h_flex().justify_end().child(Button::new("transfers-details").small().label("Details").on_click(
+                move |_, window, cx| {
+                    popover.update(cx, |s, cx| s.dismiss(window, cx));
+                    ws.update(cx, |w, cx| {
+                        w.queue_open = true;
+                        cx.notify();
+                    })
+                    .ok();
+                },
+            )))
+    });
+    Some(popover.into_any_element())
 }

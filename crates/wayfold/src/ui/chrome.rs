@@ -3,7 +3,7 @@
 use crate::app::actions::*;
 use crate::app::state::*;
 use crate::ui::browser::{icon, render_pane};
-use crate::ui::theme::{NARROW_W, PREVIEW_W, Palette, SIDEBAR_W, STATUS_H, TERMINAL_H, TOOLBAR_H, palette};
+use crate::ui::theme::{NARROW_W, Palette, SIDEBAR_W, STATUS_H, TERMINAL_H, TOOLBAR_H, palette};
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
@@ -19,7 +19,8 @@ pub fn render_workspace(w: &mut Workspace, window: &mut Window, cx: &mut Context
     w.ensure_scroll_handles();
     w.reconcile_clipboard();
     let p = palette(cx);
-    let narrow = window.viewport_size().width.to_f64() as f32 <= NARROW_W;
+    let viewport_w = window.viewport_size().width.to_f64() as f32;
+    let narrow = viewport_w <= NARROW_W;
 
     let browsers = h_flex().flex_1().min_h_0().children((0..w.panes.len()).map(|ix| render_pane(w, ix, window, cx).into_any_element()));
 
@@ -33,7 +34,8 @@ pub fn render_workspace(w: &mut Workspace, window: &mut Window, cx: &mut Context
         main = main.child(crate::ui::transfers::render_queue(w, cx).into_any_element());
     }
 
-    let preview = w.preview_open.then(|| crate::ui::preview::render_preview(w, window, cx).into_any_element());
+    let preview_w = w.side_preview_width(viewport_w);
+    let preview = (preview_w > 0.).then(|| crate::ui::preview::render_preview(w, window, cx).into_any_element());
 
     let root = v_flex()
         .id("workspace")
@@ -43,17 +45,45 @@ pub fn render_workspace(w: &mut Workspace, window: &mut Window, cx: &mut Context
         .text_size(px(13.))
         .key_context(WORKSPACE)
         .child(render_toolbar(w, cx))
-        .child(h_flex().flex_1().min_h_0().relative().child(render_sidebar(w, narrow, cx)).child(main).when_some(preview, |d, pv| {
-            if narrow {
-                // Narrow windows overlay the preview instead of squeezing file columns.
-                d.child(div().absolute().right_0().top_0().bottom_0().w(px(PREVIEW_W)).shadow_lg().child(pv))
-            } else {
-                d.child(div().w(px(PREVIEW_W)).flex_none().h_full().child(pv))
-            }
-        }))
+        .child(
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .relative()
+                .child(render_sidebar(w, narrow, cx))
+                .child(main)
+                .when_some(preview, |d, pv| {
+                    let pane = div().w(px(preview_w)).h_full().child(pv).child(preview_resize_handle());
+                    if narrow {
+                        // Narrow windows overlay the preview instead of squeezing file columns.
+                        d.child(pane.absolute().right_0().top_0().bottom_0().shadow_lg())
+                    } else {
+                        d.child(pane.relative().flex_none())
+                    }
+                })
+                // The preview is the row's last child, so its width is the distance to the row's right edge.
+                .on_drag_move(cx.listener(move |w, ev: &DragMoveEvent<PreviewResize>, _, cx| {
+                    w.resize_side_preview((ev.bounds.right() - ev.event.position.x).to_f64() as f32, viewport_w, cx);
+                })),
+        )
         .child(render_status(w, cx));
     let root = w.register_actions(root, cx);
     w.register_file_actions(root, cx)
+}
+
+struct PreviewResize;
+
+fn preview_resize_handle() -> impl IntoElement {
+    div()
+        .id("preview-resize")
+        .debug_selector(|| "preview-resize".into())
+        .absolute()
+        .left_0()
+        .top_0()
+        .bottom_0()
+        .w(px(5.))
+        .cursor_col_resize()
+        .on_drag(PreviewResize, |_, _, _, cx| cx.new(|_| EmptyView))
 }
 
 fn tool_button(id: &'static str, ico: &'static str, tip: &'static str) -> Button {
@@ -196,11 +226,17 @@ fn render_toolbar(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElemen
                 .separator()
                 .menu("Connect to Server…", Box::new(ConnectToServer))
         }))
+        .children(crate::ui::transfers::render_status_icon(w, cx))
 }
 
 /// Accessible name of a sidebar tag button; `label` is the shown (localized) tag name.
 pub(crate) fn tag_aria_label(label: &str) -> String {
     format!("Filter by tag {label}")
+}
+
+/// Accessible name of the x that removes favorite `name` from the sidebar (the folder itself is kept).
+pub(crate) fn label_remove_favorite(name: &str) -> String {
+    format!("Remove {name} from Favorites")
 }
 
 fn sidebar_heading(p: &Palette, label: &'static str) -> impl IntoElement {
@@ -268,8 +304,9 @@ fn render_sidebar(w: &Workspace, narrow: bool, cx: &mut Context<Workspace>) -> i
             .child(
                 div()
                     .id(SharedString::from(format!("fav-rm-{}", remove.display())))
+                    .debug_selector(|| format!("fav-rm-{}", remove.display()))
                     .role(Role::Button)
-                    .aria_label(SharedString::from(format!("Remove {} from Favorites", display_name(&remove))))
+                    .aria_label(SharedString::from(label_remove_favorite(&display_name(&remove))))
                     .px_1()
                     .rounded_sm()
                     .text_color(p.muted)
@@ -354,7 +391,6 @@ fn render_status(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement
         }
         None => "Clipboard empty".into(),
     };
-    let active = w.active_transfer_count();
     h_flex()
         .h(px(STATUS_H + 4.))
         .flex_none()
@@ -375,14 +411,6 @@ fn render_status(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement
                 .disabled(w.clipboard.is_none())
                 .tooltip("Clear clipboard marks")
                 .on_click(cx.listener(|w, _, _, cx| w.clear_clipboard(cx))),
-        )
-        .child(
-            Button::new("queue")
-                .ghost()
-                .xsmall()
-                .selected(w.queue_open)
-                .label(SharedString::from(if active > 0 { format!("Transfers {active}") } else { "Transfers".into() }))
-                .on_click(|_, win, cx| win.dispatch_action(Box::new(ToggleQueue), cx)),
         )
         .child(
             Button::new("term")

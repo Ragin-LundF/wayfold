@@ -4,6 +4,8 @@
 //! the follow mode, bound pane, prompt state and "Sync now". Sessions live as long as the
 //! panel entity, so hiding the panel never kills a shell.
 
+use std::borrow::Cow;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -15,7 +17,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use wayfold_core::pool;
 use wayfold_core::terminal::{
-    CellStyle, FollowController, FollowMode, Integration, KeyMods, PromptState, Session, SessionConfig, TerminalSnapshot, encode_key,
+    CellStyle, FollowController, FollowMode, Integration, KeyMods, PromptState, Session, SessionConfig, SnapshotCell, TerminalSnapshot,
+    encode_key,
 };
 
 mod colors {
@@ -29,6 +32,17 @@ mod colors {
 
 const FONT_SIZE: f32 = 12.;
 const LINE_HEIGHT: f32 = 16.;
+/// Preferred terminal fonts, best first; the Nerd Font builds also carry the powerline glyphs of
+/// shell prompts. Without any of them the theme's monospace font is used.
+const PREFERRED_FAMILIES: [&str; 3] = ["JetBrainsMono Nerd Font Mono", "JetBrainsMono Nerd Font", "JetBrains Mono"];
+/// JetBrainsMono Nerd Font Mono 3.5.1 (OFL-1.1, `licenses/JetBrainsMono-OFL.txt`). CoreText names
+/// its family `PREFERRED_FAMILIES[0]`, so it wins over every other preferred family.
+const BUNDLED_FONTS: [&[u8]; 4] = [
+    include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Regular.ttf"),
+    include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Bold.ttf"),
+    include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Italic.ttf"),
+    include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-BoldItalic.ttf"),
+];
 const MODES: [(FollowMode, &str); 3] =
     [(FollowMode::Independent, "Independent"), (FollowMode::FollowBrowser, "Follow browser"), (FollowMode::TwoWay, "Two-way")];
 
@@ -58,6 +72,7 @@ pub struct TerminalPanel {
     error: Option<SharedString>,
     /// Spawns still running on the pool; avoids a duplicate tab when the last one closes meanwhile.
     pending_spawns: usize,
+    font: Font,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -95,6 +110,7 @@ impl TerminalPanel {
             scroll_remainder: 0.,
             error: None,
             pending_spawns: 0,
+            font: app_terminal_font(cx),
             _subscriptions: vec![subscription],
         }
     }
@@ -342,31 +358,40 @@ impl TerminalPanel {
             )
     }
 
-    fn render_grid(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let family = cx.theme().mono_font_family.clone();
-        let mut grid = div().id("terminal-grid").relative().flex_1().min_h_0().overflow_hidden().px_2().py_1();
+    fn render_grid(&self) -> impl IntoElement {
+        let grid = div().id("terminal-grid").flex_1().min_h_0().overflow_hidden().px_2().py_1();
         let Some(tab) = self.tabs.get(self.active) else {
             return grid;
         };
         let snapshot = tab.session.snapshot();
         let session = Rc::clone(&tab.session);
-        let measure_font = font(family.clone());
-        grid = grid.child(
+        let font = self.font.clone();
+        grid.child(
             canvas(
                 move |bounds, window, _| {
                     let text_system = window.text_system();
-                    let font_id = text_system.resolve_font(&measure_font);
-                    let cell_width = text_system.advance(font_id, px(FONT_SIZE), 'M').map_or(px(7.), |size| size.width);
+                    let cell_width = cell_width(text_system, &font);
                     let cols = (bounds.size.width / cell_width).floor().max(1.) as u16;
                     let rows = (bounds.size.height / px(LINE_HEIGHT)).floor().max(1.) as u16;
                     session.resize(rows, cols);
+                    shape_rows(&snapshot, &font, cell_width, text_system)
                 },
-                |_, _, _, _| {},
+                |bounds, rows, window, cx| {
+                    for (index, row) in rows.iter().enumerate() {
+                        let origin = point(bounds.origin.x, bounds.origin.y + px(LINE_HEIGHT) * index as f32);
+                        for (span, color) in &row.backgrounds {
+                            let span_bounds = Bounds::from_corners(
+                                point(origin.x + span.start, origin.y),
+                                point(origin.x + span.end, origin.y + px(LINE_HEIGHT)),
+                            );
+                            window.paint_quad(fill(span_bounds, *color));
+                        }
+                        row.line.paint(origin, px(LINE_HEIGHT), TextAlign::Left, None, window, cx).ok();
+                    }
+                },
             )
-            .absolute()
             .size_full(),
-        );
-        grid.children(snapshot_rows(&snapshot, &family))
+        )
     }
 }
 
@@ -383,7 +408,7 @@ impl Render for TerminalPanel {
                 .on_key_down(cx.listener(Self::on_key_down))
                 .on_scroll(cx.listener(Self::on_scroll))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus_handle.focus(window, cx)))
-                .child(self.render_grid(cx)),
+                .child(self.render_grid()),
         )
     }
 }
@@ -400,7 +425,51 @@ fn display_path(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn snapshot_rows(snapshot: &TerminalSnapshot, family: &SharedString) -> Vec<AnyElement> {
+/// Set once the bundled fonts are registered: `all_font_names` lists system fonts only.
+struct BundledTerminalFont;
+
+impl Global for BundledTerminalFont {}
+
+/// Registers the bundled terminal font; call once at startup, before any terminal panel exists.
+pub(crate) fn register_bundled_fonts(cx: &mut App) {
+    match cx.text_system().add_fonts(BUNDLED_FONTS.iter().map(|bytes| Cow::Borrowed(*bytes)).collect()) {
+        Ok(()) => cx.set_global(BundledTerminalFont),
+        Err(error) => tracing::warn!("bundled terminal font not loaded: {error:#}"),
+    }
+}
+
+/// The terminal font for this app: system and bundled families, else the theme's monospace font.
+pub(crate) fn app_terminal_font(cx: &App) -> Font {
+    let mut installed = cx.text_system().all_font_names();
+    if cx.has_global::<BundledTerminalFont>() {
+        installed.push(PREFERRED_FAMILIES[0].to_owned());
+    }
+    terminal_font(&installed, cx.theme().mono_font_family.clone())
+}
+
+/// Picks the first installed preferred family, else `fallback`. Ligatures are off: they would
+/// merge cells such as `->` into one glyph.
+pub(crate) fn terminal_font(installed: &[String], fallback: SharedString) -> Font {
+    let family = PREFERRED_FAMILIES
+        .iter()
+        .find(|family| installed.iter().any(|name| name == *family))
+        .map_or(fallback, |family| SharedString::from(*family));
+    Font { features: FontFeatures::disable_ligatures(), ..font(family) }
+}
+
+/// The grid's column width: the advance of the font actually used.
+pub(crate) fn cell_width(text_system: &WindowTextSystem, font: &Font) -> Pixels {
+    let font_id = text_system.resolve_font(font);
+    text_system.advance(font_id, px(FONT_SIZE), 'M').map_or(px(7.), |size| size.width)
+}
+
+/// One grid row ready to paint: the cell backgrounds as `x` spans from the row start, then the text.
+pub(crate) struct ShapedRow {
+    pub(crate) backgrounds: Vec<(Range<Pixels>, Hsla)>,
+    pub(crate) line: ShapedLine,
+}
+
+fn shape_rows(snapshot: &TerminalSnapshot, font: &Font, cell_width: Pixels, text_system: &WindowTextSystem) -> Vec<ShapedRow> {
     let cursor = snapshot.cursor.filter(|_| !snapshot.exited);
     snapshot
         .rows
@@ -408,50 +477,80 @@ fn snapshot_rows(snapshot: &TerminalSnapshot, family: &SharedString) -> Vec<AnyE
         .enumerate()
         .map(|(row_index, row)| {
             let cursor_col = cursor.filter(|(row, _)| *row == row_index).map(|(_, col)| col);
-            let mut text = String::with_capacity(row.len());
-            let mut runs: Vec<TextRun> = Vec::new();
-            let mut current: Option<(CellStyle, usize)> = None;
-            for (col, cell) in row.iter().enumerate() {
-                let mut style = cell.style;
-                if cursor_col == Some(col) {
-                    style.inverse = !style.inverse;
-                }
-                let start = text.len();
-                text.push(cell.ch);
-                let len = text.len() - start;
-                match &mut current {
-                    Some((run_style, run_len)) if *run_style == style => *run_len += len,
-                    _ => {
-                        if let Some((run_style, run_len)) = current.take() {
-                            runs.push(text_run(run_style, run_len, family));
-                        }
-                        current = Some((style, len));
-                    }
-                }
-            }
-            if let Some((run_style, run_len)) = current {
-                runs.push(text_run(run_style, run_len, family));
-            }
-            div()
-                .h(px(LINE_HEIGHT))
-                .text_size(px(FONT_SIZE))
-                .line_height(px(LINE_HEIGHT))
-                .whitespace_nowrap()
-                .child(StyledText::new(text).with_runs(runs))
-                .into_any_element()
+            shape_row(row, cursor_col, font, cell_width, text_system)
         })
         .collect()
 }
 
-fn text_run(style: CellStyle, len: usize, family: &SharedString) -> TextRun {
-    let mut fg = style.fg.unwrap_or(colors::TEXT);
-    let mut bg = style.bg;
-    if style.inverse {
-        let swapped = bg.unwrap_or(colors::TERMINAL_BG);
-        bg = Some(fg);
-        fg = swapped;
+/// Shapes one row onto the cell grid: every glyph starts at its column times `cell_width`, so a
+/// glyph from a fallback font (powerline, CJK, emoji) cannot shift the rest of the row.
+/// Backgrounds are painted per cell span, not by the line: force-width leaves `layout.width` at the
+/// shaped width, so a line-painted background would end off the grid.
+// gpui-pre's force-width snapping treats a glyph narrower than half a cell as a combining mark,
+// so the glyphs after it shift one column left. Rare in terminal fonts, so noted, not fixed.
+pub(crate) fn shape_row(
+    row: &[SnapshotCell],
+    cursor_col: Option<usize>,
+    font: &Font,
+    cell_width: Pixels,
+    text_system: &WindowTextSystem,
+) -> ShapedRow {
+    let mut text = String::with_capacity(row.len());
+    let mut runs: Vec<TextRun> = Vec::new();
+    let mut current: Option<(CellStyle, usize)> = None;
+    let mut backgrounds: Vec<(Range<usize>, u32)> = Vec::new();
+    let mut col = 0;
+    for cell in row {
+        let mut style = cell.style;
+        if cursor_col == Some(col) || (cell.wide && cursor_col == Some(col + 1)) {
+            style.inverse = !style.inverse;
+        }
+        let cell_cols = col..col + if cell.wide { 2 } else { 1 };
+        let start = text.len();
+        text.push(cell.ch);
+        if cell.wide {
+            // Holds the second column, so the next glyph lands two cells further.
+            text.push(' ');
+        }
+        let len = text.len() - start;
+        col = cell_cols.end;
+        if let Some(bg) = resolved_colors(style).1 {
+            match backgrounds.last_mut() {
+                Some((span, color)) if *color == bg && span.end == cell_cols.start => span.end = cell_cols.end,
+                _ => backgrounds.push((cell_cols, bg)),
+            }
+        }
+        match &mut current {
+            Some((run_style, run_len)) if *run_style == style => *run_len += len,
+            _ => {
+                if let Some((run_style, run_len)) = current.take() {
+                    runs.push(text_run(run_style, run_len, font));
+                }
+                current = Some((style, len));
+            }
+        }
     }
-    let mut run_font = font(family.clone());
+    if let Some((run_style, run_len)) = current {
+        runs.push(text_run(run_style, run_len, font));
+    }
+    ShapedRow {
+        backgrounds: backgrounds
+            .into_iter()
+            .map(|(cols, bg)| (cell_width * cols.start as f32..cell_width * cols.end as f32, rgb(bg).into()))
+            .collect(),
+        line: text_system.shape_line(text.into(), px(FONT_SIZE), &runs, Some(cell_width)),
+    }
+}
+
+/// `(foreground, background)` after `inverse`; `None` is the panel's own background.
+fn resolved_colors(style: CellStyle) -> (u32, Option<u32>) {
+    let fg = style.fg.unwrap_or(colors::TEXT);
+    if style.inverse { (style.bg.unwrap_or(colors::TERMINAL_BG), Some(fg)) } else { (fg, style.bg) }
+}
+
+fn text_run(style: CellStyle, len: usize, font: &Font) -> TextRun {
+    let fg = resolved_colors(style).0;
+    let mut run_font = font.clone();
     if style.bold {
         run_font.weight = FontWeight::BOLD;
     }
@@ -462,7 +561,7 @@ fn text_run(style: CellStyle, len: usize, family: &SharedString) -> TextRun {
         len,
         font: run_font,
         color: rgb(fg).into(),
-        background_color: bg.map(|bg| rgb(bg).into()),
+        background_color: None,
         underline: style.underline.then(|| UnderlineStyle { thickness: px(1.), color: None, wavy: false }),
         strikethrough: None,
     }

@@ -9,6 +9,7 @@ mod fileops;
 pub mod journal;
 mod transfer;
 mod trash;
+pub use trash::use_test_trash;
 mod undo;
 
 pub use batch_rename::{CaseRule, RenameProblem, RenameRow, RenameRules, Sequence, apply_batch_rename, plan_batch_rename};

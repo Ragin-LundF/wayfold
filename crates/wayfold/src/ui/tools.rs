@@ -40,6 +40,10 @@ pub fn open_disk_usage(w: &mut Workspace, window: &mut Window, cx: &mut Context<
     let root = w.selected_entries().into_iter().find(|e| e.is_dir()).map(|e| e.path).unwrap_or_else(|| w.tab().location.clone());
     // The scan and its tree live in the view: closing the dialog drops both and cancels the scan.
     let view = cx.new(|cx| DiskUsageView::new(root, cx));
+    #[cfg(test)]
+    {
+        w.dialog_view = Some(AnyView::from(view.clone()).downgrade());
+    }
     window.open_dialog(cx, move |dialog, _, _| dialog.title("Disk Usage").w(px(900.)).overlay_closable(false).child(view.clone()));
 }
 

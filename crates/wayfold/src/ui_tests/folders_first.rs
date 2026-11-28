@@ -24,7 +24,7 @@ fn toggle_and_check(ws: &Entity<Workspace>, cx: &mut VisualTestContext, on: bool
     settle_until(ws, cx, "prefs saved", |_| storage::load::<Prefs>("prefs").folders_first == on);
 }
 
-fn env_with_dirs(files: &[&str], dirs: &[&str]) -> Env {
+pub(super) fn env_with_dirs(files: &[&str], dirs: &[&str]) -> Env {
     let env = Env::new(files);
     for d in dirs {
         std::fs::create_dir(env.work().join(d)).unwrap();

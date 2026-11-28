@@ -6,9 +6,11 @@ use crate::ui::clipboard::{ClipMode, FileClipboard};
 use crate::ui::tools_archive::{CreateArchiveView, JobView as _};
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::WindowExt as _;
+use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
 use gpui_kit::{AppContext as _, Entity, ParentElement as _, TestAppContext, VisualTestContext};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use wayfold_core::ops::{ConflictAction, ConflictResolution, TransferMode, TransferState};
 
 fn states(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<TransferState> {
@@ -58,7 +60,7 @@ fn u13_paste_starts_a_copy_job_that_completes(cx: &mut TestAppContext) {
     wait_state(&ws, cx, 0, TransferState::Completed);
 
     assert_eq!(ws.read_with(cx, |w, _| w.transfers[0].mode), TransferMode::Copy);
-    assert!(ws.read_with(cx, |w, _| w.queue_open), "the queue opens when a job starts");
+    assert!(!ws.read_with(cx, |w, _| w.queue_open), "a new job no longer opens the queue (T-230)");
     assert_eq!(dir_names(&out), ["a.txt"]);
     assert!(env.work().join("a.txt").exists(), "copy keeps the source");
 }
@@ -208,4 +210,186 @@ fn u13_archive_dialog_finishing_below_a_conflict_dialog_leaves_it_open(cx: &mut 
     wait_state(&ws, cx, 0, TransferState::Completed);
     settle(&ws, cx);
     assert!(!dialog_open(cx), "the archive dialog closed once it was topmost again");
+}
+
+fn try_find(cx: &mut VisualTestContext, id: &'static str) -> Option<ElementSnapshot> {
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.try_find(id)
+    })
+}
+
+fn queue_open(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+    ws.read_with(cx, |w, _| w.queue_open)
+}
+
+/// Starts a two-file copy whose first item conflicts, pauses it and dismisses the conflict dialog
+/// (skipping a.txt): the job stays active (Paused) with no dialog in the way of clicks.
+fn paused_transfer(cx: &mut TestAppContext) -> (Env, PathBuf, Entity<Workspace>, &mut VisualTestContext) {
+    let (env, out) = conflict_env(&["a.txt", "b.txt"]);
+    let (ws, cx) = open(cx, &env);
+    start(&ws, cx, TransferMode::Copy, vec![env.work().join("a.txt"), env.work().join("b.txt")], &out);
+    wait_state(&ws, cx, 0, TransferState::WaitingConflict);
+    ws.read_with(cx, |w, _| w.transfers[0].handle.pause());
+    cx.update(|window, cx| window.close_dialog(cx));
+    wait_state(&ws, cx, 0, TransferState::Paused);
+    (env, out, ws, cx)
+}
+
+#[gpui_kit::test]
+fn t230_a_transfer_shows_the_toolbar_icon_and_keeps_the_pane_closed(cx: &mut TestAppContext) {
+    let (env, out) = conflict_env(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    assert!(try_find(cx, "transfers-status").is_none(), "no icon without transfers");
+
+    start(&ws, cx, TransferMode::Copy, vec![env.work().join("a.txt")], &out);
+    wait_state(&ws, cx, 0, TransferState::WaitingConflict);
+
+    assert!(dialog_open(cx), "the conflict dialog still opens at once");
+    let icon = try_find(cx, "transfers-status").expect("the toolbar shows the transfer icon");
+    let label = icon.label().map(|l| l.to_string()).unwrap_or_default();
+    assert!(label.starts_with("1 transfer, "), "label names count and progress: {label}");
+    assert!(label.ends_with("1 waiting for a conflict answer"), "the conflict is in the label: {label}");
+    assert!(!queue_open(&ws, cx), "the pane stays closed");
+}
+
+#[gpui_kit::test]
+fn t230_clicking_the_icon_opens_the_progress_popover(cx: &mut TestAppContext) {
+    let (_env, _out, ws, cx) = paused_transfer(cx);
+    assert!(try_find(cx, "transfers-details").is_none(), "the popover starts closed");
+
+    cx.update(|window, cx| window.click("transfers-status", cx));
+    cx.run_until_parked();
+
+    assert!(try_find(cx, "transfers-details").is_some(), "the popover shows the Details button");
+    let id = ws.read_with(cx, |w, _| w.transfers[0].id.clone());
+    let prog: &'static str = format!("pop-prog-{id}").leak();
+    assert!(try_find(cx, prog).is_some(), "the popover shows the transfer's progress bar");
+    assert!(!queue_open(&ws, cx), "opening the popover does not open the pane");
+}
+
+#[gpui_kit::test]
+fn t230_enter_on_the_focused_icon_opens_the_popover(cx: &mut TestAppContext) {
+    let (_env, _out, _ws, cx) = paused_transfer(cx);
+    for _ in 0..80 {
+        if try_find(cx, "transfers-status").and_then(|e| e.focused()) == Some(true) {
+            break;
+        }
+        cx.update(|window, cx| window.press("tab", cx));
+    }
+    assert_eq!(try_find(cx, "transfers-status").and_then(|e| e.focused()), Some(true), "Tab reaches the icon");
+
+    cx.update(|window, cx| window.press("enter", cx));
+    cx.run_until_parked();
+
+    assert!(try_find(cx, "transfers-details").is_some(), "Enter opens the popover");
+}
+
+#[gpui_kit::test]
+fn t230_details_opens_the_pane_and_closes_the_popover(cx: &mut TestAppContext) {
+    let (_env, _out, ws, cx) = paused_transfer(cx);
+    assert!(try_find(cx, "queue").is_none(), "no status-bar Transfers button while the pane is closed (Q-120)");
+    cx.update(|window, cx| window.click("transfers-status", cx));
+    cx.run_until_parked();
+
+    cx.update(|window, cx| window.click("transfers-details", cx));
+    cx.run_until_parked();
+
+    assert!(queue_open(&ws, cx), "Details opens the queue pane");
+    assert!(try_find(cx, "queue-close").is_some(), "the pane is rendered");
+    assert!(try_find(cx, "transfers-details").is_none(), "the popover closed");
+}
+
+#[gpui_kit::test]
+fn t230_icon_lingers_briefly_after_the_last_transfer_completes_then_hides(cx: &mut TestAppContext) {
+    let (_env, out, ws, cx) = paused_transfer(cx);
+    ws.read_with(cx, |w, _| w.transfers[0].handle.resume());
+    wait_state(&ws, cx, 0, TransferState::Completed);
+    assert_eq!(dir_names(&out), ["a.txt", "b.txt"]);
+
+    let icon = try_find(cx, "transfers-status").expect("the icon stays for a moment after finishing");
+    assert_eq!(icon.label().map(|l| l.to_string()).as_deref(), Some("No active transfers"));
+
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    assert!(try_find(cx, "transfers-status").is_none(), "the icon hides once the linger time is over");
+}
+
+#[gpui_kit::test]
+fn t230_a_failed_transfer_keeps_the_icon_until_cleared(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let out = env.work().join("out");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(out.join("probe"), b"x").is_ok() {
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipped: running as root");
+        return;
+    }
+    let (ws, cx) = open(cx, &env);
+    start(&ws, cx, TransferMode::Copy, vec![env.work().join("a.txt")], &out);
+    settle_until(&ws, cx, "transfer 0 final", |cx| states(&ws, cx).first().is_some_and(|s| s.is_final()));
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(states(&ws, cx), [TransferState::Failed]);
+
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    let icon = try_find(cx, "transfers-status").expect("a failure keeps the icon");
+    assert_eq!(icon.label().map(|l| l.to_string()).as_deref(), Some("1 failed"));
+
+    ws.update(cx, |w, cx| {
+        w.queue_open = true;
+        cx.notify();
+    });
+    assert!(try_find(cx, "queue-clear").is_some(), "the pane shows Clear finished");
+    cx.update(|window, cx| window.click("queue-clear", cx));
+    cx.run_until_parked();
+    assert!(try_find(cx, "transfers-status").is_none(), "Clear finished hides it");
+}
+
+fn label_of(cx: &mut VisualTestContext, id: &'static str) -> Option<String> {
+    try_find(cx, id).and_then(|e| e.label().map(|l| l.to_string()))
+}
+
+#[gpui_kit::test]
+fn t230_cancel_in_the_popover_cancels_and_the_icon_lingers_neutrally(cx: &mut TestAppContext) {
+    let (_env, _out, ws, cx) = paused_transfer(cx);
+    cx.update(|window, cx| window.click("transfers-status", cx));
+    cx.run_until_parked();
+    let id = ws.read_with(cx, |w, _| w.transfers[0].id.clone());
+    let cancel: &'static str = format!("pop-cancel-{id}").leak();
+    let pause: &'static str = format!("pop-pause-{id}").leak();
+    assert_eq!(label_of(cx, cancel).as_deref(), Some("Cancel 2 items"), "screen readers hear which transfer");
+    assert_eq!(label_of(cx, pause).as_deref(), Some("Resume 2 items"));
+
+    cx.update(|window, cx| window.click(cancel, cx));
+    wait_state(&ws, cx, 0, TransferState::Cancelled);
+
+    assert_eq!(label_of(cx, "transfers-status").as_deref(), Some("No active transfers"), "cancelled is not \"finished\"");
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    assert!(try_find(cx, "transfers-status").is_none(), "the icon hides once the linger time is over");
+}
+
+#[gpui_kit::test]
+fn t230_a_later_transfer_extends_the_linger_of_an_earlier_one(cx: &mut TestAppContext) {
+    let (env, out, ws, cx) = paused_transfer(cx);
+    ws.read_with(cx, |w, _| w.transfers[0].handle.resume());
+    wait_state(&ws, cx, 0, TransferState::Completed);
+
+    // B starts 3 s into A's linger and completes at once (no conflict in an empty folder).
+    cx.executor().advance_clock(Duration::from_secs(3));
+    let out_b = env.work().join("out-b");
+    std::fs::create_dir(&out_b).unwrap();
+    start(&ws, cx, TransferMode::Copy, vec![env.work().join("b.txt")], &out_b);
+    wait_state(&ws, cx, 1, TransferState::Completed);
+    assert_eq!(dir_names(&out), ["a.txt", "b.txt"]);
+
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert!(try_find(cx, "transfers-status").is_some(), "A's timer ran out, but B finished only 2 s ago");
+
+    cx.executor().advance_clock(Duration::from_secs(3));
+    cx.run_until_parked();
+    assert!(try_find(cx, "transfers-status").is_none(), "hidden 4 s after B");
 }

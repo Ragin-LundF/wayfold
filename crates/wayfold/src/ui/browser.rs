@@ -231,6 +231,7 @@ fn render_tabs(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
                 .child(
                     div()
                         .id(("tab-close", id.0))
+                        .debug_selector(move || format!("tab-close-{}", id.0))
                         .role(Role::Button)
                         .aria_label(SharedString::from(format!("Close {title} tab")))
                         .px_2()
@@ -295,6 +296,7 @@ fn render_breadcrumb(w: &Workspace, ix: usize, loading: bool, cx: &mut Context<W
             let last = k + 1 == n;
             let seg = div()
                 .id(SharedString::from(format!("crumb-{ix}-{k}")))
+                .debug_selector(move || format!("crumb-{ix}-{k}"))
                 .role(Role::Link)
                 .aria_label(SharedString::from(format!("Go to {label}")))
                 .flex_none()
@@ -634,7 +636,7 @@ fn drop_target<E: InteractiveElement>(el: E, e: &Entry, _ix: usize, cx: &mut Con
 }
 
 /// Screen reader text: name, kind, size and clipboard state, never color alone (Q01/F01).
-fn a11y_label(w: &Workspace, e: &Entry) -> SharedString {
+pub(crate) fn a11y_label(w: &Workspace, e: &Entry) -> SharedString {
     let mut s = format!("{}, {}, {}", e.display_name(), e.kind_label(), size_text(w, e));
     if !e.tags.is_empty() {
         let names: Vec<&str> = e.tags.iter().map(|t| t.name.as_str()).collect();
@@ -664,9 +666,9 @@ fn render_icons(w: &Workspace, ix: usize, window: &mut Window, cx: &mut Context<
     let p = palette(cx);
     let tab = w.panes[ix].tab();
     let count = w.rows_for(tab).len();
-    // Pane width from the window layout: sidebar and optional preview are fixed widths.
+    // Pane width from the window layout: sidebar and optional side preview have known widths.
     let vw = window.viewport_size().width.to_f64() as f32;
-    let side = theme::SIDEBAR_W + if w.preview_open && vw > theme::NARROW_W { theme::PREVIEW_W } else { 0. };
+    let side = theme::SIDEBAR_W + if vw > theme::NARROW_W { w.side_preview_width(vw) } else { 0. };
     let pane_w = ((vw - side) / w.panes.len() as f32 - 24.).max(TILE_W);
     let per_row = ((pane_w / (TILE_W + 8.)) as usize).max(1);
     w.icons_per_row.set(per_row);

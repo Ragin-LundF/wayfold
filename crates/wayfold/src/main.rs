@@ -20,6 +20,7 @@ fn main() {
 
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(|cx| {
         gpui_kit::init(cx);
+        terminal_view::register_bundled_fonts(cx);
         let prefs: ui::workspace::Prefs = wayfold_core::storage::load("prefs");
         ui::theme::apply(!prefs.light_theme, cx);
         app::actions::bind_keys(cx);

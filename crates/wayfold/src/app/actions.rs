@@ -74,6 +74,7 @@ actions!(
         BatchRename,
         // Panels
         TogglePreview,
+        TogglePreviewMode,
         ClosePanels,
         ToggleTerminal,
         ToggleQueue,
@@ -246,6 +247,7 @@ pub fn set_menus(cx: &mut App) {
                 MenuItem::separator(),
                 MenuItem::action("Split View", ToggleSplit),
                 MenuItem::action("Preview", TogglePreview),
+                MenuItem::action("Preview in Window / Side Pane", TogglePreviewMode),
                 MenuItem::action("Terminal", ToggleTerminal),
                 MenuItem::action("Transfers", ToggleQueue),
                 MenuItem::action("Command Palette", OpenCommandPalette),
@@ -316,6 +318,7 @@ pub fn palette_commands() -> Vec<(&'static str, Box<dyn gpui_kit::Action>)> {
         ("Tags…", Box::new(EditTags)),
         ("Add to Favorites", Box::new(AddFavorite)),
         ("Toggle Preview", Box::new(TogglePreview)),
+        ("Preview: Switch Window / Side Pane", Box::new(TogglePreviewMode)),
         ("Toggle Terminal", Box::new(ToggleTerminal)),
         ("Toggle Transfers", Box::new(ToggleQueue)),
         ("Connect to Server…", Box::new(ConnectToServer)),

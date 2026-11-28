@@ -46,6 +46,22 @@ pub struct Prefs {
     /// Global: folders sort before files in every folder; overrides `Sort::folders_first` of tabs and folder prefs.
     #[serde(default = "yes")]
     pub folders_first: bool,
+    /// Width of the side preview pane; dragged by its left edge.
+    #[serde(default = "default_preview_width")]
+    pub preview_width: f32,
+    /// Preview shows in a floating panel window instead of the side pane (T-233).
+    #[serde(default)]
+    pub preview_window: bool,
+    /// Last panel window bounds in screen points: x, y, width, height.
+    #[serde(default)]
+    pub preview_window_bounds: Option<[f32; 4]>,
+    /// Display the panel bounds belong to; the bounds are relative to it.
+    #[serde(default)]
+    pub preview_window_display: Option<u64>,
+}
+
+fn default_preview_width() -> f32 {
+    theme::PREVIEW_W
 }
 
 fn yes() -> bool {
@@ -63,6 +79,10 @@ impl Default for Prefs {
             show_extensions: true,
             hidden_columns: vec![],
             folders_first: true,
+            preview_width: theme::PREVIEW_W,
+            preview_window: false,
+            preview_window_bounds: None,
+            preview_window_display: None,
         }
     }
 }
@@ -103,6 +123,12 @@ pub struct Workspace {
     /// Standard tags as (English key, dot color, Finder's localized tag), resolved once at start (D-3).
     pub standard_tags: Vec<(&'static str, u32, wfs::tags::Tag)>,
     pub preview_open: bool,
+    /// The floating preview panel while it is open (`prefs.preview_window` mode).
+    pub preview_window: Option<AnyWindowHandle>,
+    /// This workspace's own window; the panel hands the keyboard back to it.
+    pub main_window: AnyWindowHandle,
+    /// Debounced prefs save while the side pane is dragged or the panel moves.
+    pub(crate) pending_save: Option<Task<()>>,
     pub terminal_open: bool,
     pub queue_open: bool,
     pub terminal: Option<Entity<TerminalPanel>>,
@@ -116,6 +142,8 @@ pub struct Workspace {
     pub clipboard: Option<crate::ui::clipboard::FileClipboard>,
     pub transfers: Vec<crate::ui::transfers::TransferView>,
     pub transfer_tasks: Vec<Task<()>>,
+    /// Pending "just finished" timers; the toolbar transfer icon stays while any is running.
+    pub transfer_lingers: u32,
     pub undo_stack: Vec<wayfold_core::ops::UndoAction>,
     pub folder_sizes: HashMap<PathBuf, crate::ui::fileops::SizeState>,
     pub size_tasks: Vec<Task<()>>,
@@ -127,6 +155,9 @@ pub struct Workspace {
     pub(crate) icons_per_row: std::cell::Cell<usize>,
     _tasks: Vec<Task<()>>,
     pub(crate) _subscriptions: Vec<Subscription>,
+    /// The view of the last tool or batch-rename dialog, so tests reach the view the action opened.
+    #[cfg(test)]
+    pub(crate) dialog_view: Option<AnyWeakView>,
 }
 
 impl Workspace {
@@ -192,6 +223,9 @@ impl Workspace {
             tag_filter: None,
             standard_tags: theme::TAGS.iter().filter_map(|&(name, rgb)| Some((name, rgb, wfs::tags::standard(name)?))).collect(),
             preview_open: false,
+            preview_window: None,
+            main_window: window.window_handle(),
+            pending_save: None,
             terminal_open: false,
             queue_open: false,
             terminal: None,
@@ -203,6 +237,7 @@ impl Workspace {
             columns: [360., 90., 120., 160.],
             clipboard: None,
             transfers: vec![],
+            transfer_lingers: 0,
             transfer_tasks: vec![],
             undo_stack: vec![],
             folder_sizes: HashMap::new(),
@@ -213,6 +248,8 @@ impl Workspace {
             icons_per_row: std::cell::Cell::new(1),
             _tasks: vec![],
             _subscriptions: vec![],
+            #[cfg(test)]
+            dialog_view: None,
         };
         if let Some((w, t)) = watch_task {
             this.watcher = Some(w);
@@ -312,15 +349,17 @@ impl Workspace {
     pub fn refresh_visible(&mut self, cx: &mut Context<Self>) {
         let dirs = self.visible_dirs();
         for d in &dirs {
-            if self.cache.get(d).is_none() {
+            // A listing cancelled by navigating away stays `loading` without a task: list it again.
+            if self.cache.get(d).is_none_or(|l| l.loading && !self.loads.contains_key(d)) {
                 self.load(d.clone(), cx);
             } else {
                 self.cache.touch(d);
             }
         }
+        // Loads of folders no longer visible are dropped first, so `dirs` covers every running load.
+        self.loads.retain(|p, _| dirs.contains(p));
         self.cache.evict(&dirs);
         self.update_watches(&dirs);
-        self.loads.retain(|p, _| dirs.contains(p));
     }
 
     /// Start a progressive listing on the worker pool. Replacing an older load for the same
@@ -707,13 +746,11 @@ impl Workspace {
             w.save_session();
             cx.notify();
         }))
-        .on_action(cx.listener(|w, _: &TogglePreview, _, cx| {
-            w.preview_open = !w.preview_open;
-            cx.notify();
-        }))
+        .on_action(cx.listener(|w, _: &TogglePreview, _, cx| w.set_preview_open(!w.preview_open, cx)))
+        .on_action(cx.listener(|w, _: &TogglePreviewMode, window, cx| w.toggle_preview_mode(window, cx)))
         .on_action(cx.listener(|w, _: &ClosePanels, _, cx| {
             if w.preview_open {
-                w.preview_open = false;
+                w.set_preview_open(false, cx);
             } else if !w.tab().filter.is_empty() || w.tag_filter.is_some() {
                 w.tab_mut().filter.clear();
                 w.tag_filter = None;

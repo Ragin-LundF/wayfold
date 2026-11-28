@@ -2,27 +2,33 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+static TEST_TRASH: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Test seam: Move to Trash goes into `dir` instead of the user's Trash; `None` switches back.
+/// Only test code calls this, so a release binary always uses the real Trash.
+pub fn use_test_trash(dir: Option<PathBuf>) {
+    *TEST_TRASH.lock().unwrap_or_else(|e| e.into_inner()) = dir;
+}
 
 pub(crate) fn move_to_trash(path: &Path) -> io::Result<PathBuf> {
-    let data_dir_set = std::env::var_os("WAYFOLD_DATA_DIR").is_some();
-    if uses_test_trash(cfg!(test), cfg!(feature = "test-trash"), data_dir_set) {
-        return move_to_test_trash(path);
+    let seam = TEST_TRASH.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match test_trash_dir(seam, cfg!(test)) {
+        Some(dir) => move_to_test_trash(path, &dir),
+        None => ns_trash(path),
     }
-    ns_trash(path)
 }
 
-/// Tests never touch the user's Trash. Core tests always redirect. The `test-trash` feature (for UI tests
-/// in `wayfold`) can leak into the app binary through feature unification (`--all-targets`), so it only
-/// redirects when a test data dir is set.
-fn uses_test_trash(core_test: bool, feature: bool, data_dir_set: bool) -> bool {
-    core_test || (feature && data_dir_set)
+/// Core tests always redirect, even without the seam set.
+fn test_trash_dir(seam: Option<PathBuf>, core_test: bool) -> Option<PathBuf> {
+    seam.or_else(|| core_test.then(|| crate::storage::data_dir().join("test-trash")))
 }
 
-fn move_to_test_trash(path: &Path) -> io::Result<PathBuf> {
-    let dir = crate::storage::data_dir().join("test-trash");
-    std::fs::create_dir_all(&dir)?;
+fn move_to_test_trash(path: &Path, dir: &Path) -> io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    let to = super::unique_name(&dir, name);
+    let to = super::unique_name(dir, name);
     super::rename_excl(path, &to)?;
     Ok(to)
 }
@@ -40,13 +46,15 @@ pub(crate) fn ns_trash(path: &Path) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::test_env;
 
     #[test]
-    fn feature_alone_uses_real_trash_unless_data_dir_is_set() {
-        assert!(!uses_test_trash(false, true, false), "app binary with unified feature must use the real Trash");
-        assert!(uses_test_trash(false, true, true));
-        assert!(!uses_test_trash(false, false, true), "plain app build ignores WAYFOLD_DATA_DIR for Trash");
-        assert!(uses_test_trash(true, false, false), "core tests always redirect");
+    fn real_trash_unless_the_seam_is_set_or_core_tests_run() {
+        test_env();
+        assert_eq!(test_trash_dir(None, false), None, "app binary must use the real Trash, even with WAYFOLD_DATA_DIR set");
+        let dir = PathBuf::from("/tmp/seam");
+        assert_eq!(test_trash_dir(Some(dir.clone()), false), Some(dir));
+        assert!(test_trash_dir(None, true).is_some(), "core tests always redirect");
     }
 
     /// Moves a synthetic file into the real user Trash; run manually with `--ignored`.

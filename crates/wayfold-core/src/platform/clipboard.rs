@@ -6,14 +6,32 @@ use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardWriting};
 use objc2_foundation::{NSArray, NSString, NSURL};
 use std::path::PathBuf;
+use std::sync::Mutex;
 
-/// The general pasteboard. Tests with a data dir get a private pasteboard per data dir, so they never
-/// change the user's clipboard; the app binary can link the feature too, hence the env check.
+static TEST_PASTEBOARD: Mutex<Option<String>> = Mutex::new(None);
+
+/// Test seam: all calls use the private pasteboard `name` instead of the user's clipboard; `None`
+/// switches back and releases the previous one. Only test code calls this.
+pub fn use_test_pasteboard(name: Option<&str>) {
+    let old = std::mem::replace(&mut *TEST_PASTEBOARD.lock().unwrap_or_else(|e| e.into_inner()), name.map(str::to_owned));
+    if let Some(old) = old.filter(|old| Some(old.as_str()) != name) {
+        let pb = NSPasteboard::pasteboardWithName(&NSString::from_str(&old));
+        // SAFETY: frees the pasteboard server's storage only; objc2 skips the binding, the object stays valid.
+        let _: () = unsafe { objc2::msg_send![&*pb, releaseGlobally] };
+    }
+}
+
 fn pasteboard() -> Retained<NSPasteboard> {
-    match std::env::var_os("WAYFOLD_DATA_DIR").filter(|_| cfg!(test) || cfg!(feature = "test-pasteboard")) {
-        Some(dir) => NSPasteboard::pasteboardWithName(&NSString::from_str(&format!("wayfold-test {}", dir.display()))),
+    let seam = TEST_PASTEBOARD.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match pasteboard_name(seam, cfg!(test)) {
+        Some(name) => NSPasteboard::pasteboardWithName(&NSString::from_str(&name)),
         None => NSPasteboard::generalPasteboard(),
     }
+}
+
+/// The general pasteboard unless the seam is set; core tests always get a private one.
+fn pasteboard_name(seam: Option<String>, core_test: bool) -> Option<String> {
+    seam.or_else(|| core_test.then(|| format!("wayfold-core-test {}", std::process::id())))
 }
 
 /// Write file URLs; returns the pasteboard change count afterwards.
@@ -53,4 +71,16 @@ pub fn read_file_urls() -> Vec<PathBuf> {
             NSURL::URLWithString(&s)?.to_file_path()
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn general_pasteboard_unless_the_seam_is_set_or_core_tests_run() {
+        assert_eq!(pasteboard_name(None, false), None, "app binary must use the user's clipboard");
+        assert_eq!(pasteboard_name(Some("seam".into()), false).as_deref(), Some("seam"));
+        assert!(pasteboard_name(None, true).is_some(), "core tests never touch the user's clipboard");
+    }
 }

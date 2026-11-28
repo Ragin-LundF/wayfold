@@ -72,11 +72,13 @@ pub fn render_preview(w: &mut Workspace, _window: &mut Window, cx: &mut Context<
         .border_color(p.line)
         .child(div().font_weight(FontWeight::SEMIBOLD).child("Preview"))
         .child(div().flex_1())
+        .child(mode_button(w.prefs.preview_window, cx))
         .child(Button::new("preview-close").ghost().xsmall().icon(icon("x")).tooltip("Close preview (Space / Esc)").on_click(cx.listener(
             |w, _, window, cx| {
-                w.preview_open = false;
-                w.focus_browser(window, cx);
-                cx.notify();
+                if !w.is_preview_panel(window) {
+                    w.focus_browser(window, cx);
+                }
+                w.set_preview_open(false, cx);
             },
         )));
 
@@ -145,6 +147,17 @@ pub fn render_preview(w: &mut Workspace, _window: &mut Window, cx: &mut Context<
         .border_color(p.line)
         .child(head)
         .child(div().id("preview-scroll").flex_1().overflow_y_scroll().child(body))
+}
+
+fn mode_button(in_window: bool, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let (ico, label) = if in_window { ("panel-right", "Show preview in side pane") } else { ("app-window", "Show preview in a window") };
+    Button::new("preview-mode")
+        .ghost()
+        .xsmall()
+        .icon(icon(ico))
+        .accessibility_label(label)
+        .tooltip(label)
+        .on_click(cx.listener(|w, _, window, cx| w.toggle_preview_mode(window, cx)))
 }
 
 fn quick_look_button(path: &std::path::Path) -> impl IntoElement {
