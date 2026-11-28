@@ -22,9 +22,11 @@ pub fn table_cell(width: Option<f32>) -> Div {
 }
 
 pub fn open_compare(w: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
-    // Two panes: compare their folders. One pane: the folder and its parent.
-    let (left, right) = match w.panes.as_slice() {
-        [a, b, ..] => (a.tab().location.clone(), b.tab().location.clone()),
+    // Two selected folders: compare them. Else two panes: their folders. One pane: the folder and its parent.
+    let selected = w.selected_entries();
+    let (left, right) = match (selected.as_slice(), w.panes.as_slice()) {
+        ([a, b], _) if a.is_dir() && b.is_dir() => (a.path.clone(), b.path.clone()),
+        (_, [a, b, ..]) => (a.tab().location.clone(), b.tab().location.clone()),
         _ => {
             let here = w.tab().location.clone();
             let parent = here.parent().map(PathBuf::from).unwrap_or_else(|| here.clone());
@@ -33,6 +35,10 @@ pub fn open_compare(w: &mut Workspace, window: &mut Window, cx: &mut Context<Wor
     };
     let workspace = cx.entity().downgrade();
     let view = cx.new(|cx| CompareView::new(left, right, workspace, window, cx));
+    #[cfg(test)]
+    {
+        w.dialog_view = Some(AnyView::from(view.clone()).downgrade());
+    }
     window.open_dialog(cx, move |dialog, _, _| dialog.title("Compare Folders").w(px(980.)).overlay_closable(false).child(view.clone()));
 }
 

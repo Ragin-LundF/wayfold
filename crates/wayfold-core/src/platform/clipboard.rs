@@ -11,7 +11,7 @@ use std::sync::Mutex;
 static TEST_PASTEBOARD: Mutex<Option<String>> = Mutex::new(None);
 
 /// Test seam: all calls use the private pasteboard `name` instead of the user's clipboard; `None`
-/// switches back and releases the previous one. Only test code calls this.
+/// switches back and releases the previous one. Only tests and demo mode call this.
 pub fn use_test_pasteboard(name: Option<&str>) {
     let old = std::mem::replace(&mut *TEST_PASTEBOARD.lock().unwrap_or_else(|e| e.into_inner()), name.map(str::to_owned));
     if let Some(old) = old.filter(|old| Some(old.as_str()) != name) {

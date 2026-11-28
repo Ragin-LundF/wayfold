@@ -81,7 +81,7 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
     id: &'static str,
     options: &[Segment<T>],
     active: T,
-    disabled: bool,
+    disabled: impl Fn(T) -> bool,
     cx: &App,
     on_select: impl Fn(&T, &mut Window, &mut App) + 'static,
 ) -> ButtonGroup {
@@ -99,7 +99,7 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
             .small()
             .label(label)
             .selected(on)
-            .disabled(disabled)
+            .disabled(disabled(value))
             .icon(check)
             // Button draws a border only for the default variant or `outline()`; the outline keeps the group's frame.
             .when(on, |b| b.custom(tint).outline().font_weight(FontWeight::BOLD))
@@ -113,6 +113,7 @@ impl Workspace {
             .on_action(cx.listener(|w, _: &CutItems, _, cx| w.set_clipboard(ClipMode::Cut, cx)))
             .on_action(cx.listener(|w, _: &ClearClipboard, _, cx| w.clear_clipboard(cx)))
             .on_action(cx.listener(|w, _: &PasteItems, window, cx| w.paste(window, cx)))
+            .on_action(cx.listener(|w, _: &PasteIntoFolder, window, cx| w.paste_into_folder(window, cx)))
             .on_action(cx.listener(|w, _: &TrashItems, _, cx| w.trash_selected(cx)))
             .on_action(cx.listener(|w, _: &RenameItem, window, cx| w.rename_dialog(window, cx)))
             .on_action(cx.listener(|w, _: &NewFolder, window, cx| w.create(true, window, cx)))
@@ -146,11 +147,21 @@ impl Workspace {
 
     /// Paste targets the active pane's current folder, never the selected child (02-design).
     fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dest = self.tab().location.clone();
+        self.paste_into(dest, window, cx);
+    }
+
+    /// The folder context menu's Paste (spec 10 T16): into the selected folder, else like `paste`.
+    fn paste_into_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dest = self.focused_entry().filter(Entry::is_dir).map_or_else(|| self.tab().location.clone(), |e| e.path);
+        self.paste_into(dest, window, cx);
+    }
+
+    fn paste_into(&mut self, dest: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let Some((mode, sources)) = self.paste_sources() else {
             self.notify_status("Clipboard is empty", cx);
             return;
         };
-        let dest = self.tab().location.clone();
         if self.refuse_into_itself(&sources, &dest, cx) {
             return;
         }
@@ -237,7 +248,7 @@ impl Workspace {
         cx: &mut Context<Self>,
         f: impl FnOnce() -> (Vec<ops::ItemResult>, Option<UndoAction>) + Send + 'static,
     ) {
-        let fut = pool::for_path(&refresh).run(f);
+        let fut = self.pool_for(&refresh).run(f);
         cx.spawn(async move |this, cx| {
             let Some((results, undo)) = fut.await else {
                 // The job panicked on its worker thread; never end an operation (or undo) silently.
@@ -281,7 +292,7 @@ impl Workspace {
     fn create(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
         let dir = self.tab().location.clone();
         let base = if folder { "untitled folder" } else { "untitled.txt" };
-        let fut = pool::for_path(&dir).run(move || {
+        let fut = self.pool_for(&dir).run(move || {
             let free = dir.join(base);
             let target = if free.symlink_metadata().is_err() { free } else { ops::unique_name(&dir, base.as_ref()) };
             let name = target.file_name().map(|n| n.to_os_string()).unwrap_or_else(|| OsString::from(base));
@@ -368,16 +379,19 @@ impl Workspace {
         let dir = self.tab().location.clone();
         self.run_op(dir, cx, move || {
             let mut out = vec![];
-            let mut undo = None;
+            let mut created = vec![];
             for e in entries {
                 let parent = e.path.parent().unwrap_or(Path::new("/"));
-                let link = ops::unique_name(parent, OsString::from(format!("{} alias", e.display_name())).as_os_str());
+                let name = OsString::from(format!("{} alias", e.display_name()));
+                // `unique_name` always numbers; the plain name wins when it is free.
+                let free = parent.join(&name);
+                let link = if free.symlink_metadata().is_err() { free } else { ops::unique_name(parent, &name) };
                 match ops::create_symlink(&e.path, &link) {
-                    Ok(u) => undo = Some(u),
+                    Ok(item) => created.push(item),
                     Err(err) => out.push(ops::ItemResult { path: e.path.clone(), outcome: ItemOutcome::Failed(err.to_string()) }),
                 }
             }
-            (out, undo)
+            (out, (!created.is_empty()).then_some(ops::UndoAction::Created(created)))
         });
     }
 
@@ -406,11 +420,12 @@ impl Workspace {
         }
     }
 
-    /// Compute sizes of selected folders (or the current folder) asynchronously; cancellable
-    /// by navigating away or recomputing.
+    /// Compute sizes of selected folders (or the current folder when nothing is selected)
+    /// asynchronously; cancellable by navigating away or recomputing. Files only open the info.
     pub fn compute_sizes(&mut self, cx: &mut Context<Self>) {
-        let mut targets: Vec<PathBuf> = self.selected_entries().into_iter().filter(|e| e.is_dir()).map(|e| e.path).collect();
-        if targets.is_empty() {
+        let selected = self.selected_entries();
+        let mut targets: Vec<PathBuf> = selected.iter().filter(|e| e.is_dir()).map(|e| e.path.clone()).collect();
+        if selected.is_empty() {
             targets.push(self.tab().location.clone());
         }
         for dir in targets {
@@ -427,7 +442,7 @@ impl Workspace {
         let (tx, rx) = async_channel::unbounded::<(bool, SizeTotals)>();
         let cancel = CancelToken::new();
         let (d2, c2) = (dir.clone(), cancel.clone());
-        pool::for_path(&dir).execute(move || {
+        self.pool_for(&dir).execute(move || {
             let tx2 = tx.clone();
             let t = folder_size(&d2, &c2, |t| {
                 let _ = tx2.try_send((false, t));
@@ -456,7 +471,7 @@ impl Workspace {
     // ----- dialogs ---------------------------------------------------------------------
 
     fn open_with_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(e) = self.focused_entry().filter(|e| !e.is_dir() || e.extension() == "app") else {
+        let Some(e) = self.focused_entry().filter(crate::ui::entry_menu::opens_with) else {
             self.notify_status("Select a file to open", cx);
             return;
         };
@@ -556,30 +571,35 @@ impl Workspace {
     }
 
     fn connect_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| InputState::new(window, cx).default_value("smb://"));
+        let workspace = cx.entity().downgrade();
+        let view = cx.new(|cx| crate::ui::connect::ConnectView::new(workspace, window, cx));
+        #[cfg(test)]
+        {
+            self.dialog_view = Some(AnyView::from(view.clone()).downgrade());
+        }
         let first = Cell::new(true);
         window.open_dialog(cx, move |dialog, window, cx| {
             if first.replace(false) {
-                input.focus_handle(cx).focus(window, cx);
+                view.read(cx).address_focus(cx).focus(window, cx);
             }
-            let p = palette(cx);
-            let input2 = input.clone();
+            let (connect, on_enter) = (view.clone(), view.clone());
             dialog
                 .title("Connect to Server")
                 .w(px(560.))
-                .child(field("Server address", Input::new(&input)))
-                .child(div().text_sm().text_color(p.muted).child(
-                    "macOS shows its own sign-in and mounts the share under /Volumes. Mounted shares appear in the sidebar under Network.",
-                ))
-                .footer(footer(cx).child(Button::new("cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx))).child(
-                    Button::new("connect").primary().label("Connect").on_click(move |_, window, cx| {
-                        let addr = input2.read(cx).value().to_string();
-                        match platform::connect_to_server(&addr) {
-                            Ok(()) => window.close_dialog(cx),
-                            Err(e) => window.push_notification(e, cx),
-                        }
-                    }),
-                ))
+                .child(view.clone())
+                // Return: the view closes the dialog itself, and only for a valid address.
+                .on_ok(move |_, window, cx| {
+                    on_enter.update(cx, |v, cx| v.connect(window, cx));
+                    false
+                })
+                .footer(
+                    footer(cx).child(Button::new("cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx))).child(
+                        Button::new("connect")
+                            .primary()
+                            .label("Connect")
+                            .on_click(move |_, window, cx| connect.update(cx, |v, cx| v.connect(window, cx))),
+                    ),
+                )
         });
     }
 

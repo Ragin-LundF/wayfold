@@ -18,6 +18,7 @@ actions!(
         OpenCommandPalette,
         // Workspace (N03)
         NewTab,
+        NewWindow,
         CloseTab,
         NextTab,
         PrevTab,
@@ -59,9 +60,12 @@ actions!(
         CopyItems,
         CutItems,
         PasteItems,
+        PasteIntoFolder,
         ClearClipboard,
         CopyPath,
         OpenItems,
+        OpenInNewTab,
+        OpenInNewWindow,
         OpenWith,
         RevealOriginal,
         RenameItem,
@@ -85,6 +89,10 @@ actions!(
         AddFavorite,
         EditTags,
         ConnectToServer,
+        EjectVolume,
+        // Sidebar section headings (T19)
+        MoveSectionUp,
+        MoveSectionDown,
         // Core tools (F07/F08/P04)
         CompareFolders,
         AnalyzeDiskUsage,
@@ -101,6 +109,7 @@ actions!(
 pub const WORKSPACE: &str = "Workspace";
 pub const BROWSER: &str = "FileBrowser";
 pub const PATH_INPUT: &str = "PathInput";
+pub const SIDEBAR_HEADING: &str = "SidebarHeading";
 
 pub fn bind_keys(cx: &mut App) {
     let w = Some(WORKSPACE);
@@ -115,6 +124,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-r", Refresh, w),
         KeyBinding::new("cmd-k", OpenCommandPalette, w),
         KeyBinding::new("cmd-t", NewTab, w),
+        KeyBinding::new("cmd-n", NewWindow, w),
         KeyBinding::new("cmd-w", CloseTab, w),
         KeyBinding::new("ctrl-tab", NextTab, w),
         KeyBinding::new("ctrl-shift-tab", PrevTab, w),
@@ -135,6 +145,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-alt-c", CopyPath, w),
         KeyBinding::new("cmd-ctrl-t", EditTags, w),
         KeyBinding::new("cmd-shift-k", ConnectToServer, w),
+        KeyBinding::new("cmd-e", EjectVolume, w),
         KeyBinding::new("cmd-,", OpenSettings, w),
         // Browser-focused only, so inputs and the terminal keep these keys.
         KeyBinding::new("cmd-a", SelectAll, b),
@@ -166,6 +177,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("space", TogglePreview, b),
         KeyBinding::new("escape", ClosePanels, b),
         KeyBinding::new("tab", CompletePath, Some(PATH_INPUT)),
+        KeyBinding::new("alt-up", MoveSectionUp, Some(SIDEBAR_HEADING)),
+        KeyBinding::new("alt-down", MoveSectionDown, Some(SIDEBAR_HEADING)),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
 }
@@ -173,20 +186,14 @@ pub fn bind_keys(cx: &mut App) {
 pub fn set_menus(cx: &mut App) {
     cx.set_menus(vec![
         Menu {
-            name: "Wayfold".into(),
-            items: vec![
-                MenuItem::action("Toggle Light/Dark", ToggleTheme),
-                MenuItem::action("Terminal Shell Integration", ToggleShellIntegration),
-                MenuItem::separator(),
-                MenuItem::action("Settings…", OpenSettings),
-                MenuItem::separator(),
-                MenuItem::action("Quit Wayfold", Quit),
-            ],
+            name: "WayFold".into(),
+            items: vec![MenuItem::action("Settings…", OpenSettings), MenuItem::separator(), MenuItem::action("Quit WayFold", Quit)],
             disabled: false,
         },
         Menu {
             name: "File".into(),
             items: vec![
+                MenuItem::action("New Window", NewWindow),
                 MenuItem::action("New Tab", NewTab),
                 MenuItem::action("New Folder", NewFolder),
                 MenuItem::action("New File", NewFile),
@@ -208,6 +215,7 @@ pub fn set_menus(cx: &mut App) {
                 MenuItem::action("Compress / Create Archive…", CreateArchive),
                 MenuItem::action("Extract Archive…", ExtractArchive),
                 MenuItem::separator(),
+                MenuItem::action("Eject", EjectVolume),
                 MenuItem::action("Close Tab", CloseTab),
             ],
             disabled: false,
@@ -285,6 +293,7 @@ pub fn palette_commands() -> Vec<(&'static str, Box<dyn gpui_kit::Action>)> {
         ("Go to Folder…", Box::new(GoToPath)),
         ("Search", Box::new(Search)),
         ("New Tab", Box::new(NewTab)),
+        ("New Window", Box::new(NewWindow)),
         ("Close Tab", Box::new(CloseTab)),
         ("Toggle Split View", Box::new(ToggleSplit)),
         ("View as Icons", Box::new(ViewIcons)),
@@ -308,6 +317,7 @@ pub fn palette_commands() -> Vec<(&'static str, Box<dyn gpui_kit::Action>)> {
         ("Clear Clipboard", Box::new(ClearClipboard)),
         ("Copy Path", Box::new(CopyPath)),
         ("Open", Box::new(OpenItems)),
+        ("Open in New Window", Box::new(OpenInNewWindow)),
         ("Open With…", Box::new(OpenWith)),
         ("Show Original", Box::new(RevealOriginal)),
         ("Rename", Box::new(RenameItem)),
@@ -326,6 +336,7 @@ pub fn palette_commands() -> Vec<(&'static str, Box<dyn gpui_kit::Action>)> {
         ("Toggle Terminal", Box::new(ToggleTerminal)),
         ("Toggle Transfers", Box::new(ToggleQueue)),
         ("Connect to Server…", Box::new(ConnectToServer)),
+        ("Eject", Box::new(EjectVolume)),
         ("Compare Folders…", Box::new(CompareFolders)),
         ("Analyze Disk Usage…", Box::new(AnalyzeDiskUsage)),
         ("Create Archive…", Box::new(CreateArchive)),

@@ -24,15 +24,19 @@ pub struct TrashedItem {
     pub identity: FileIdentity,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedItem {
+    pub path: PathBuf,
+    pub identity: FileIdentity,
+}
+
 /// Returned by reversible operations; the UI keeps these on its undo stack.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UndoAction {
     /// Rename, batch rename or same-volume move.
     Renamed(Vec<RenamedItem>),
-    Created {
-        path: PathBuf,
-        identity: FileIdentity,
-    },
+    /// New folder, new file or a batch of aliases.
+    Created(Vec<CreatedItem>),
     Trashed(Vec<TrashedItem>),
 }
 
@@ -43,7 +47,7 @@ pub fn undo(action: &UndoAction) -> Vec<ItemResult> {
             rename_set(&back).0
         }
         UndoAction::Trashed(items) => items.iter().map(restore).collect(),
-        UndoAction::Created { path, identity } => vec![undo_create(path, *identity)],
+        UndoAction::Created(items) => items.iter().map(|i| undo_create(&i.path, i.identity)).collect(),
     }
 }
 
@@ -95,6 +99,21 @@ mod tests {
         let (r, u) = trash(&[t.path().join("missing")]);
         assert!(matches!(r[0].outcome, ItemOutcome::Failed(_)));
         assert!(u.is_none(), "a trash where nothing reached the Trash must not leave an undo entry");
+    }
+
+    #[test]
+    fn undo_of_a_created_batch_skips_a_changed_item_and_removes_the_rest() {
+        test_env();
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a");
+        fs::write(&a, b"a").unwrap();
+        let (l1, l2) = (t.path().join("a alias"), t.path().join("a alias 2"));
+        let items = vec![crate::ops::create_symlink(&a, &l1).unwrap(), crate::ops::create_symlink(&a, &l2).unwrap()];
+        fs::rename(&l1, t.path().join("moved")).unwrap();
+        let r = undo(&UndoAction::Created(items));
+        assert!(matches!(r[0].outcome, ItemOutcome::Failed(_)), "the renamed alias is reported, not touched");
+        assert!(matches!(r[1].outcome, ItemOutcome::Done(_)), "the untouched alias is still undone");
+        assert!(l2.symlink_metadata().is_err() && t.path().join("moved").symlink_metadata().is_ok());
     }
 
     #[test]

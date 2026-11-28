@@ -76,6 +76,7 @@ fn f08_round_trip_each_creation_format() {
             std::slice::from_ref(&docs),
             &out.join(format!("docs{}", format.extension())),
             format,
+            false,
             &CancelToken::new(),
             &quiet(),
         )
@@ -274,8 +275,53 @@ fn f08_existing_destination_gets_unique_name() {
     assert_eq!(fs::read_to_string(t.path().join("pack/f.txt")).unwrap(), "old");
 
     // Creating over an existing archive name keeps the old archive too.
-    let again = create_archive(&[t.path().join("pack")], &z, ArchiveFormat::Zip, &CancelToken::new(), &quiet()).unwrap();
+    let again = create_archive(&[t.path().join("pack")], &z, ArchiveFormat::Zip, false, &CancelToken::new(), &quiet()).unwrap();
     assert_eq!(again, t.path().join("pack 2.zip"));
+}
+
+#[test]
+fn r13_exclude_hidden_skips_dot_items_inside_folders_but_keeps_direct_selections() {
+    let t = tempfile::tempdir().unwrap();
+    let pack = t.path().join("pack");
+    fs::create_dir_all(pack.join(".git/objects")).unwrap();
+    fs::create_dir_all(pack.join("sub")).unwrap();
+    fs::write(pack.join(".git/objects/o"), "obj").unwrap();
+    fs::write(pack.join(".DS_Store"), "ds").unwrap();
+    fs::write(pack.join("a.txt"), "a").unwrap();
+    fs::write(pack.join("sub/.hidden"), "h").unwrap();
+    fs::write(pack.join("sub/b.txt"), "b").unwrap();
+    let env = t.path().join(".env");
+    fs::write(&env, "e").unwrap();
+    let listed = |exclude_hidden: bool| {
+        let dest = t.path().join(format!("out-{exclude_hidden}.zip"));
+        let z =
+            create_archive(&[pack.clone(), env.clone()], &dest, ArchiveFormat::Zip, exclude_hidden, &CancelToken::new(), &quiet()).unwrap();
+        let mut v: Vec<String> = list_entries(&z, None, &CancelToken::new())
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|e| e.name.trim_end_matches('/').to_string())
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(listed(true), [".env", "pack", "pack/a.txt", "pack/sub", "pack/sub/b.txt"]);
+    assert_eq!(listed(false).len(), 10, "off keeps every item: {:?}", listed(false));
+}
+
+#[test]
+fn r14_can_write_into_needs_a_writable_folder() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let t = tempfile::tempdir().unwrap();
+    let locked = t.path().join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::write(t.path().join("f"), "x").unwrap();
+    assert!(can_write_into(t.path()));
+    assert!(!can_write_into(&t.path().join("f")), "a file is not a folder");
+    assert!(!can_write_into(&t.path().join("missing")));
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    assert!(!can_write_into(&locked));
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 #[test]
@@ -288,7 +334,8 @@ fn f08_unsupported_and_damaged_archives_report_errors() {
     fs::write(&junk, "not a zip at all").unwrap();
     assert!(extract(&junk, t.path(), None, Limits::default()).is_err());
     assert!(
-        create_archive(std::slice::from_ref(&junk), &t.path().join("x.7z"), ArchiveFormat::SevenZ, &CancelToken::new(), &quiet()).is_err()
+        create_archive(std::slice::from_ref(&junk), &t.path().join("x.7z"), ArchiveFormat::SevenZ, false, &CancelToken::new(), &quiet())
+            .is_err()
     );
     assert_eq!(names(t.path()), ["file.docx", "junk.zip"]);
 }

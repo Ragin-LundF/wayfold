@@ -1,4 +1,4 @@
-# Builds Wayfold.app as a DMG and publishes it as a GitHub release when a tag like v0.1.0 is pushed.
+# Builds WayFold.app as a DMG and publishes it as a GitHub release when a tag like v0.1.0 is pushed.
 # The Homebrew tap (Ragin-LundF/homebrew-tap) picks up the published release within an hour
 # and writes Casks/wayfold.rb from it.
 name: Release
@@ -34,5 +34,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" target/release/Wayfold_*_aarch64.dmg \
-            --title "Wayfold ${GITHUB_REF_NAME#v}" --generate-notes
+          gh release create "$GITHUB_REF_NAME" target/release/WayFold_*_aarch64.dmg \
+            --title "WayFold ${GITHUB_REF_NAME#v}" --generate-notes

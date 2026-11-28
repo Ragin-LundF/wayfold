@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<defs><filter id="sh" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024"><feGaussianBlur in="SourceAlpha" stdDeviation="12"/><feOffset dy="12"/><feComponentTransfer><feFuncA type="linear" slope="0.32"/></feComponentTransfer><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+<linearGradient id="bg" x1="0" y1="100" x2="0" y2="924" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#5b97ff"/><stop offset="1" stop-color="#1f4fb4"/></linearGradient>
+<linearGradient id="top" x1="0" y1="410" x2="0" y2="560" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#f2f6ff"/></linearGradient>
+<linearGradient id="bot" x1="0" y1="560" x2="0" y2="710" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#c9dafa"/><stop offset="1" stop-color="#dfe9fd"/></linearGradient>
+</defs>
+<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)" filter="url(#sh)"/>
+<rect x="101" y="101" width="822" height="822" rx="184" fill="none" stroke="#ffffff" stroke-opacity="0.18" stroke-width="2"/>
+<!-- folder back with tab -->
+<g transform="translate(512 505) scale(1.1) translate(-512 -505)"><path d="M232,352 Q232,300 284,300 H420 Q440,300 454,316 L478,344 H700 Q752,344 752,396 V600 H232 Z" fill="#a9c6fb"/>
+<!-- front panel folded into a forward arrow; crease on the centre line -->
+<g filter="url(#sh)">
+<path d="M232,450 Q232,410 272,410 H676 Q698,410 710,428 L812,560 H232 Z" fill="url(#top)"/>
+<path d="M232,560 H812 L710,692 Q698,710 676,710 H272 Q232,710 232,670 Z" fill="url(#bot)"/>
+</g></g>
+</svg>

@@ -15,9 +15,10 @@ mod undo;
 pub use batch_rename::{CaseRule, RenameProblem, RenameRow, RenameRules, Sequence, apply_batch_rename, plan_batch_rename};
 pub use fileops::{create_file, create_folder, create_symlink, duplicate, rename, restore, trash};
 pub use transfer::{
-    ConflictAction, ConflictResolution, TransferEvent, TransferHandle, TransferMode, TransferRequest, TransferState, start_transfer,
+    ConflictAction, ConflictResolution, TransferEvent, TransferHandle, TransferMode, TransferRequest, TransferState, slow_test_transfers,
+    start_transfer,
 };
-pub use undo::{RenamedItem, TrashedItem, UndoAction, undo};
+pub use undo::{CreatedItem, RenamedItem, TrashedItem, UndoAction, undo};
 
 use std::ffi::{CString, OsStr, OsString};
 use std::io;

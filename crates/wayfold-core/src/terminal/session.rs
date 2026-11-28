@@ -2,8 +2,11 @@
 //! takes input and resizes. Reading and writing run on their own threads, so the UI never
 //! blocks on the shell.
 
+use std::fs::File;
 use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -13,13 +16,15 @@ use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::term::{Config, Osc52, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
-use portable_pty::{ChildKiller, MasterPty, PtySize, native_pty_system};
+use portable_pty::{MasterPty, PtySize, native_pty_system};
 
 use super::osc::{OscScanner, ShellEvent};
 use super::shell::{Integration, login_shell, shell_command};
 use super::snapshot::{TerminalSnapshot, capture};
 
 pub const SCROLLBACK_LINES: usize = 10_000;
+/// How long the reader and writer threads wait on the PTY before checking for the session's end.
+const POLL_SLICE_MS: libc::c_int = 200;
 
 pub struct SessionConfig {
     pub cwd: PathBuf,
@@ -35,9 +40,11 @@ pub struct Session {
     shared: Arc<Mutex<Shared>>,
     input: mpsc::Sender<Vec<u8>>,
     master: Box<dyn MasterPty + Send>,
-    killer: Box<dyn ChildKiller + Send + Sync>,
     integration: Integration,
     changed: async_channel::Receiver<()>,
+    /// Set when the session is dropped: the reader and writer threads end, and the shell is killed,
+    /// even when it ignores SIGHUP and keeps the PTY open.
+    stop: Arc<AtomicBool>,
 }
 
 struct Shared {
@@ -95,8 +102,10 @@ impl Session {
         let pair = native_pty_system().openpty(pty_size(rows, cols)).map_err(io::Error::other)?;
         let mut child = pair.slave.spawn_command(command).map_err(io::Error::other)?;
         drop(pair.slave);
-        let reader = pair.master.try_clone_reader().map_err(io::Error::other)?;
-        let writer = pair.master.take_writer().map_err(io::Error::other)?;
+        let master_fd = pair.master.as_raw_fd().ok_or_else(|| io::Error::other("the PTY has no descriptor"))?;
+        let (reader, writer) = (dup_cloexec(master_fd)?, dup_cloexec(master_fd)?);
+        // Non-blocking (shared by all descriptors of the PTY), so both threads can poll for `stop`.
+        set_nonblocking(master_fd)?;
 
         let (input, input_rx) = mpsc::channel::<Vec<u8>>();
         let (changed_tx, changed) = async_channel::bounded(1);
@@ -110,17 +119,24 @@ impl Session {
             exited: false,
         }));
 
-        thread::Builder::new().name("terminal-writer".into()).spawn(move || write_loop(writer, input_rx))?;
-        let killer = child.clone_killer();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (reader_stop, writer_stop) = (Arc::clone(&stop), Arc::clone(&stop));
+        thread::Builder::new().name("terminal-writer".into()).spawn(move || write_loop(&writer, &input_rx, &writer_stop))?;
         let reader_shared = Arc::clone(&shared);
         thread::Builder::new().name("terminal-reader".into()).spawn(move || {
-            read_loop(reader, &reader_shared, &changed_tx);
+            read_loop(&reader, &reader_stop, &reader_shared, &changed_tx);
+            drop(reader);
+            if reader_stop.load(Ordering::Relaxed) {
+                // SIGHUP, then SIGKILL after a grace period: a shell that ignores SIGHUP is not left
+                // behind, and `wait` below cannot block forever.
+                let _ = child.kill();
+            }
             let _ = child.wait();
             lock(&reader_shared).exited = true;
             let _ = changed_tx.try_send(());
         })?;
 
-        Ok(Self { shared, input, master: pair.master, killer, integration, changed })
+        Ok(Self { shared, input, master: pair.master, integration, changed, stop })
     }
 
     /// Fires (coalesced) whenever the screen, shell events or exit state changed.
@@ -190,16 +206,20 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.killer.kill();
+        // No signal to the pid here: once the shell is reaped, the pid may belong to another process.
+        // The reader thread sees `stop` and kills the shell only while it is still its unreaped child.
+        self.stop.store(true, Ordering::Relaxed);
     }
 }
 
-fn read_loop(mut reader: Box<dyn Read + Send>, shared: &Mutex<Shared>, changed: &async_channel::Sender<()>) {
+fn read_loop(mut reader: &File, stop: &AtomicBool, shared: &Mutex<Shared>, changed: &async_channel::Sender<()>) {
     let mut buf = vec![0u8; 64 * 1024];
-    loop {
+    while wait_ready(reader, libc::POLLIN, stop) {
         let count = match reader.read(&mut buf) {
-            Ok(0) | Err(_) => return,
+            Ok(0) => return,
             Ok(count) => count,
+            Err(e) if is_retry(&e) => continue,
+            Err(_) => return,
         };
         let bytes = &buf[..count];
         let mut guard = lock(shared);
@@ -211,12 +231,63 @@ fn read_loop(mut reader: Box<dyn Read + Send>, shared: &Mutex<Shared>, changed: 
     }
 }
 
-fn write_loop(mut writer: Box<dyn Write + Send>, input: mpsc::Receiver<Vec<u8>>) {
+/// Ends when every input sender is gone (the session and its terminal state dropped), on a write
+/// error, or when `stop` is set while the PTY accepts nothing (the shell no longer reads).
+fn write_loop(mut writer: &File, input: &mpsc::Receiver<Vec<u8>>, stop: &AtomicBool) {
     while let Ok(bytes) = input.recv() {
-        if writer.write_all(&bytes).and_then(|()| writer.flush()).is_err() {
-            return;
+        let mut rest = bytes.as_slice();
+        while !rest.is_empty() {
+            match writer.write(rest) {
+                Ok(0) => return,
+                Ok(written) => rest = &rest[written..],
+                Err(e) if is_retry(&e) => {
+                    if !wait_ready(writer, libc::POLLOUT, stop) {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
         }
     }
+}
+
+/// Waits until `file` is ready for `events` (or reports an error or hang-up, which the next read
+/// or write returns); false once `stop` is set.
+fn wait_ready(file: &File, events: libc::c_short, stop: &AtomicBool) -> bool {
+    while !stop.load(Ordering::Relaxed) {
+        let mut fd = libc::pollfd { fd: file.as_raw_fd(), events, revents: 0 };
+        // SAFETY: one valid pollfd that lives for the duration of the call.
+        if unsafe { libc::poll(&mut fd, 1, POLL_SLICE_MS) } != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_retry(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
+}
+
+/// A descriptor of its own for the open PTY `fd`, closed on exec so no later child (e.g. the next
+/// session's shell) keeps this PTY open.
+fn dup_cloexec(fd: RawFd) -> io::Result<File> {
+    // SAFETY: `fd` is open for the duration of the call; F_DUPFD_CLOEXEC takes a minimum descriptor number.
+    let new = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if new < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `new` is a fresh descriptor that nothing else owns.
+    Ok(unsafe { File::from_raw_fd(new) })
+}
+
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    // SAFETY: fcntl on an open descriptor with flag arguments only.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: as above.
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -287,6 +358,74 @@ mod tests {
         assert_eq!(session.snapshot().rows[0].len(), 40);
         session.write(b"exit\r".to_vec());
         wait_for(&session, "exit", |snap| snap.exited);
+    }
+
+    fn pid_in(file: &Path) -> Option<libc::pid_t> {
+        std::fs::read_to_string(file).ok()?.trim().parse().ok()
+    }
+
+    /// `kill(pid, 0)` fails with ESRCH only once the process is gone and reaped (a zombie still answers).
+    fn reaped(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only checks that the process exists.
+        unsafe { libc::kill(pid, 0) != 0 }
+    }
+
+    #[test]
+    fn dropping_a_session_ends_its_threads_and_reaps_a_shell_that_ignores_sighup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shell_pid = dir.path().join("shell.pid");
+        let session = spawn("/bin/sh", dir.path(), false);
+        session.write(b"trap '' HUP; echo $$ > shell.pid\r".to_vec());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let shell = loop {
+            if let Some(pid) = pid_in(&shell_pid) {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "the shell wrote its pid");
+            thread::sleep(Duration::from_millis(20));
+        };
+        struct KillShell(libc::pid_t);
+        impl Drop for KillShell {
+            fn drop(&mut self) {
+                // SAFETY: plain kill of the test's own shell, in case the session left it running.
+                unsafe { libc::kill(self.0, libc::SIGKILL) };
+            }
+        }
+        let _shell = KillShell(shell);
+
+        let changes = session.changes();
+        drop(session);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !changes.is_closed() || !reaped(shell) {
+            assert!(Instant::now() < deadline, "reader ended: {}, shell reaped: {}", changes.is_closed(), reaped(shell));
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn the_writer_ends_on_stop_while_the_pty_accepts_nothing() {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for the two pipe descriptors.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: both descriptors are fresh and owned only here.
+        let (_read_end, write_end) = unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) };
+        set_nonblocking(fds[1]).unwrap();
+        let (input, input_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer_stop = Arc::clone(&stop);
+        let writer = thread::spawn(move || write_loop(&write_end, &input_rx, &writer_stop));
+        // Far more than the pipe buffer, which nobody reads.
+        input.send(vec![b'x'; 1 << 20]).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert!(!writer.is_finished(), "the writer waits for room");
+
+        stop.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !writer.is_finished() {
+            assert!(Instant::now() < deadline, "the writer ended although `input` is still open");
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop(input);
     }
 
     #[test]

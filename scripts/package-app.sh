@@ -1,7 +1,7 @@
 #!/bin/bash
-# Builds an unsigned Wayfold.app (OQ-4): release binary, Info.plist, third-party notices.
+# Builds an unsigned WayFold.app (OQ-4): release binary, Info.plist, third-party notices.
 # Ad-hoc signed only, so Gatekeeper asks on first launch (right-click > Open).
-# Output: target/release/Wayfold.app; with --dmg also target/release/Wayfold_<version>_aarch64.dmg
+# Output: target/release/WayFold.app; with --dmg also target/release/WayFold_<version>_aarch64.dmg
 # (the asset name the Homebrew tap's update workflow looks for).
 set -euo pipefail
 
@@ -12,11 +12,12 @@ export PATH="/opt/homebrew/opt/rustup/bin:$PATH" # rustup proxy, so rust-toolcha
 cargo build --release --locked -p wayfold
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 
-app="target/release/Wayfold.app"
+app="target/release/WayFold.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/wayfold "$app/Contents/MacOS/wayfold"
+cp target/release/WayFold "$app/Contents/MacOS/WayFold"
 cp THIRD-PARTY-NOTICES.md "$app/Contents/Resources/"
+cp crates/wayfold/assets/icon/AppIcon.icns "$app/Contents/Resources/"
 cp -R licenses "$app/Contents/Resources/licenses"
 
 cat > "$app/Contents/Info.plist" <<EOF
@@ -24,10 +25,11 @@ cat > "$app/Contents/Info.plist" <<EOF
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>Wayfold</string>
-  <key>CFBundleDisplayName</key><string>Wayfold</string>
+  <key>CFBundleName</key><string>WayFold</string>
+  <key>CFBundleDisplayName</key><string>WayFold</string>
   <key>CFBundleIdentifier</key><string>dev.wayfold.Wayfold</string>
-  <key>CFBundleExecutable</key><string>wayfold</string>
+  <key>CFBundleExecutable</key><string>WayFold</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${version}</string>
   <key>CFBundleVersion</key><string>${version}</string>
@@ -44,11 +46,18 @@ cat > "$app/Contents/Info.plist" <<EOF
       <key>LSItemContentTypes</key><array><string>public.folder</string></array>
     </dict>
   </array>
-  <key>NSDesktopFolderUsageDescription</key><string>Wayfold shows and manages the files you browse to.</string>
-  <key>NSDocumentsFolderUsageDescription</key><string>Wayfold shows and manages the files you browse to.</string>
-  <key>NSDownloadsFolderUsageDescription</key><string>Wayfold shows and manages the files you browse to.</string>
-  <key>NSRemovableVolumesUsageDescription</key><string>Wayfold shows and manages files on removable drives.</string>
-  <key>NSNetworkVolumesUsageDescription</key><string>Wayfold shows and manages files on network volumes.</string>
+  <key>NSDesktopFolderUsageDescription</key><string>WayFold shows and manages the files you browse to.</string>
+  <key>NSDocumentsFolderUsageDescription</key><string>WayFold shows and manages the files you browse to.</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>WayFold shows and manages the files you browse to.</string>
+  <key>NSRemovableVolumesUsageDescription</key><string>WayFold shows and manages files on removable drives.</string>
+  <key>NSNetworkVolumesUsageDescription</key><string>WayFold shows and manages files on network volumes.</string>
+  <key>NSLocalNetworkUsageDescription</key><string>WayFold finds file servers on your network, such as a NAS, and shows them in the sidebar.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_smb._tcp</string>
+    <string>_afpovertcp._tcp</string>
+    <string>_nfs._tcp</string>
+  </array>
 </dict>
 </plist>
 EOF
@@ -62,15 +71,15 @@ if [ "${1:-}" = "--dmg" ]; then
   trap 'rm -rf "$stage"' EXIT
   cp -R "$app" "$stage/"
   ln -s /Applications "$stage/Applications"
-  dmg="target/release/Wayfold_${version}_aarch64.dmg"
+  dmg="target/release/WayFold_${version}_aarch64.dmg"
   rm -f "$dmg"
   # UDZO opens on every supported macOS; `diskutil image` replaces hdiutil from macOS 27 on.
   if diskutil image create from --help >/dev/null 2>&1; then
-    diskutil image create from --format UDZO --volumeName Wayfold "$stage" "$dmg" >/dev/null
+    diskutil image create from --format UDZO --volumeName WayFold "$stage" "$dmg" >/dev/null
   else
     # hdiutil sometimes fails with "Resource busy" on CI runners; one retry is enough
-    hdiutil create -volname Wayfold -srcfolder "$stage" -format UDZO "$dmg" >/dev/null ||
-      { sleep 5; hdiutil create -volname Wayfold -srcfolder "$stage" -format UDZO "$dmg" >/dev/null; }
+    hdiutil create -volname WayFold -srcfolder "$stage" -format UDZO "$dmg" >/dev/null ||
+      { sleep 5; hdiutil create -volname WayFold -srcfolder "$stage" -format UDZO "$dmg" >/dev/null; }
   fi
   echo "Built $dmg"
 fi

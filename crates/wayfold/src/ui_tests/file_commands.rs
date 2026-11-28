@@ -176,3 +176,14 @@ fn u26_tool_dialogs_open_on_their_action_and_close_without_touching_disk(cx: &mu
 
     assert_eq!(disk_names(&env.work()), ["a.txt"]);
 }
+
+#[gpui_kit::test]
+fn make_alias_on_two_items_undoes_both_with_one_cmd_z(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt", "b.txt"]);
+    let (ws, cx) = open(cx, &env);
+    keys(&ws, cx, "down shift-down cmd-ctrl-a");
+    settle_until(&ws, cx, "two aliases with plain names", |cx| names(&ws, cx) == ["a.txt", "a.txt alias", "b.txt", "b.txt alias"]);
+
+    keys(&ws, cx, "cmd-z");
+    settle_until(&ws, cx, "both aliases removed", |cx| names(&ws, cx) == ["a.txt", "b.txt"]);
+}

@@ -267,7 +267,7 @@ impl Render for DiskUsageView {
             "du-size-mode",
             &SIZE_MODES,
             self.allocated,
-            false,
+            |_| false,
             cx,
             cx.listener(|v, on: &bool, _, cx| {
                 v.allocated = *on;

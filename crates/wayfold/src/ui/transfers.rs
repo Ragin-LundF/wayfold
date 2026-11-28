@@ -84,6 +84,11 @@ impl Workspace {
         self.transfers.iter().filter(|t| !t.state.is_final()).count()
     }
 
+    /// Stops every transfer that has not finished; each ends as `Cancelled`.
+    pub fn cancel_transfers(&self) {
+        self.transfers.iter().filter(|t| !t.state.is_final()).for_each(|t| t.handle.cancel());
+    }
+
     /// Submit a transfer: the request (sources + destination) is captured now (F01/F03).
     pub fn start_transfer(
         &mut self,

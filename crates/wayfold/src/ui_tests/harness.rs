@@ -1,8 +1,11 @@
 //! Shared helpers for headless UI tests: isolated env, the real Workspace in a test window, waits.
 
-use crate::ui::workspace::Workspace;
+use crate::ui::workspace::{Start, Workspace};
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, WindowOptions};
+use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::{
+    AppContext as _, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext, VisualTestContext, WindowOptions,
+};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -36,6 +39,8 @@ impl Env {
         }
         wayfold_core::ops::use_test_trash(Some(root.join("data/test-trash")));
         wayfold_core::platform::clipboard::use_test_pasteboard(Some(&format!("wayfold-test {}", root.display())));
+        wayfold_core::platform::use_test_connect(true);
+        wayfold_core::platform::use_test_eject(true);
         Self { _tmp: tmp, root, _guard: guard }
     }
 
@@ -46,29 +51,49 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
+        wayfold_core::fs::set_size_base(wayfold_core::fs::SizeBase::Decimal);
         wayfold_core::ops::use_test_trash(None);
         wayfold_core::platform::clipboard::use_test_pasteboard(None);
+        wayfold_core::platform::use_test_connect(false);
+        wayfold_core::platform::use_test_eject(false);
+        crate::ui::network::clear_test_discovery();
     }
 }
 
 /// Opens the real Workspace (with keymap and Root, as in `main`) and shows `env.work()`.
 pub fn open<'a>(cx: &'a mut TestAppContext, env: &Env) -> (Entity<Workspace>, &'a mut VisualTestContext) {
-    cx.update(|cx| {
+    let (ws, vcx) = start(cx);
+    let work = env.work();
+    ws.update(vcx, |w, cx| w.navigate(work, cx));
+    settle(&ws, vcx);
+    (ws, vcx)
+}
+
+/// Starts the app as `main` does and leaves the Workspace where it started.
+pub fn start(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
+    start_with(cx, Start::Restore)
+}
+
+/// As `start`, with the window's `Start`.
+pub fn start_with(cx: &mut TestAppContext, start: Start) -> (Entity<Workspace>, &mut VisualTestContext) {
+    let seed_saved = cx.update(|cx| {
         gpui_kit::init(cx);
-        crate::ui::theme::apply(true, cx);
+        // As `main` does at start; a second `open` in one test stands for the next start.
+        let seed_saved = crate::app::settings_model::init(cx);
+        cx.set_global(crate::ui::connect::ServerStore(wayfold_core::servers::Servers::load()));
         crate::app::actions::bind_keys(cx);
+        seed_saved
     });
     cx.disable_accessibility();
     // Listing runs on real worker threads, so the scheduler may park while waiting for them.
     cx.executor().allow_parking();
     let (handle, ws) = cx
-        .update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| cx.new(|cx| Workspace::new(window, cx))))
+        .update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| cx.new(|cx| Workspace::new(start, window, cx))))
         .expect("open test window");
-    let vcx = VisualTestContext::from_window(handle, cx).into_mut();
-    let work = env.work();
-    ws.update(vcx, |w, cx| w.navigate(work, cx));
-    settle(&ws, vcx);
-    (ws, vcx)
+    if seed_saved.is_err() {
+        cx.update(crate::app::settings_model::report_save_failure);
+    }
+    (ws, VisualTestContext::from_window(handle, cx).into_mut())
 }
 
 /// Runs foreground work until the active tab's listing has finished (max 5 s of real time).
@@ -106,4 +131,23 @@ pub fn keys(ws: &Entity<Workspace>, cx: &mut VisualTestContext, keystrokes: &str
 /// File names of the visible rows, in display order.
 pub fn names(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
     ws.read_with(cx, |w, _| w.rows().iter().map(|e| e.name.to_string_lossy().into_owned()).collect())
+}
+
+/// Right-clicks a list row, which selects it (unless already selected) and opens its context menu.
+pub fn right_click_row(ws: &Entity<Workspace>, cx: &mut VisualTestContext, name: &str) {
+    cx.update(|window, cx| window.render_frame(cx));
+    let selector: &'static str = Box::leak(format!("list-row-{name}").into_boxed_str());
+    let position = cx.debug_bounds(selector).expect("row is drawn").center();
+    let down = MouseDownEvent { button: MouseButton::Right, position, modifiers: Modifiers::none(), click_count: 1, first_mouse: false };
+    cx.simulate_event(down);
+    cx.simulate_event(MouseUpEvent { button: MouseButton::Right, position, modifiers: Modifiers::none(), click_count: 1 });
+    settle(ws, cx);
+}
+
+/// Item of the open menu with this label.
+pub fn menu_item(cx: &mut VisualTestContext, label: &str) -> Option<ElementSnapshot> {
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.try_find_by_label(label)
+    })
 }

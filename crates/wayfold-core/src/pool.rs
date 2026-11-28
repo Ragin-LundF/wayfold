@@ -77,7 +77,9 @@ pub fn cpu() -> &'static Pool {
     P.get_or_init(|| Pool::new("wp-cpu", 4))
 }
 
-/// Pick the pool for a path: network mounts get the isolated pool.
+/// Pick the pool for a path: network mounts get the isolated pool, so a stalled share never holds a
+/// `local` worker. Lexical (memory only, safe on the UI thread): a path that reaches a share through
+/// a symlink counts as local here; callers that know the resolved path pass that one.
 pub fn for_path(path: &std::path::Path) -> &'static Pool {
     if crate::fs::is_network_path(path) { remote() } else { local() }
 }

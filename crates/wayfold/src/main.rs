@@ -1,14 +1,17 @@
 //! Wayfold: macOS-first file manager built with GPUI and gpui-component (no WebView).
 
 mod app;
+mod demo;
 mod terminal_view;
 mod ui;
 #[cfg(test)]
 mod ui_tests;
 
-use gpui_kit::*;
+use ui::windows::{open_main_window, open_paths};
+use ui::workspace::Start;
 
 fn main() {
+    demo::init();
     let launched = std::time::Instant::now();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("WAYFOLD_LOG").unwrap_or_else(|_| "warn".into()))
@@ -26,48 +29,39 @@ fn main() {
     app.on_open_urls(move |urls| {
         let _ = open_tx.send_blocking(urls);
     });
+    // Opened on the next run-loop turn: the callback comes from AppKit while the app is borrowed.
+    app.on_reopen(|cx| cx.spawn(async |cx| cx.update(ui::windows::reopen)).detach());
     app.run(move |cx| {
         gpui_kit::init(cx);
         terminal_view::register_bundled_fonts(cx);
-        let prefs: ui::workspace::Prefs = wayfold_core::storage::load("prefs");
-        ui::theme::apply(!prefs.light_theme, cx);
+        wayfold_core::platform::app_icon::set_dock_icon_unless_bundled(include_bytes!("../assets/icon/AppIcon.icns"));
+        let seed_saved = app::settings_model::init(cx);
+        cx.set_global(ui::connect::ServerStore(wayfold_core::servers::Servers::load()));
         app::actions::bind_keys(cx);
         app::actions::set_menus(cx);
         cx.on_action(|_: &app::actions::Quit, cx| cx.quit());
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
+        ui::windows::init(cx);
 
-        let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(760.), px(500.))),
-            titlebar: Some(TitlebarOptions { title: Some("Wayfold".into()), ..Default::default() }),
-            ..Default::default()
-        };
-        let (_, workspace) = gpui_kit::open_window(options, cx, |window, cx| {
-            // Startup benchmark (T-155): main() to the first drawn scene (about one vsync late; dyld time not counted).
+        let (window, _) = open_main_window(cx, Start::Restore);
+        // Startup benchmark (T-155): main() to the first drawn scene (about one vsync late; dyld time not counted).
+        let _ = window.update(cx, |_, window, _| {
             window.on_next_frame(move |_, _| tracing::info!(startup_ms = launched.elapsed().as_millis() as u64, "first frame"));
-            cx.new(|cx| ui::workspace::Workspace::new(window, cx))
-        })
-        .expect("open main window");
+        });
+        demo::run_startup_actions(window, cx);
+        if seed_saved.is_err() {
+            app::settings_model::report_save_failure(cx);
+        }
         cx.activate(true);
-        // Weak: the sender lives in the platform callback forever, so this task never ends by itself
-        // and must not keep the Workspace (and the preview panel tied to it) alive after its window closed.
-        let workspace = workspace.downgrade();
         cx.spawn(async move |cx| {
             while let Ok(urls) = open_rx.recv().await {
                 let paths = app::open_urls::parse_open_urls(&urls);
                 if paths.is_empty() {
                     continue;
                 }
-                if workspace.update(cx, |w, cx| w.open_external(paths, cx)).is_err() {
-                    break;
-                }
-                cx.update(|cx| cx.activate(true));
+                cx.update(|cx| {
+                    open_paths(paths, cx);
+                    cx.activate(true);
+                });
             }
         })
         .detach();

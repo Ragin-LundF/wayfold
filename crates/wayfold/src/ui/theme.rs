@@ -1,7 +1,13 @@
 //! Semantic theme tokens from 02-design.md. Components read roles, never literal colors.
 
+use crate::app::settings_model::{Settings, UiSize};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{App, Global, Hsla, rgb};
+
+/// Interface text at `UiSize::Standard`; gpui-component's Root makes it the window's rem size, so
+/// every `text_*` style follows a change.
+pub const BASE_FONT_SIZE: f32 = 13.;
+const BASE_MONO_FONT_SIZE: f32 = 12.;
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -59,14 +65,26 @@ pub fn palette(cx: &App) -> Palette {
     *cx.global::<Palette>()
 }
 
-/// Apply a palette to the app and to gpui-component's theme so inputs, dialogs and menus match.
-pub fn apply(dark: bool, cx: &mut App) {
+/// Scale of the interface text (R18). Large stays at 115 %: rows keep fixed heights and must not clip.
+pub fn ui_scale(size: UiSize) -> f32 {
+    match size {
+        UiSize::Small => 0.9,
+        UiSize::Standard => 1.,
+        UiSize::Large => 1.15,
+    }
+}
+
+/// Applies the theme and interface text size of the `Settings` global to the app and to
+/// gpui-component's theme, so inputs, dialogs and menus match in every window.
+pub fn apply(cx: &mut App) {
+    let settings = cx.global::<Settings>();
+    let (dark, scale) = (!settings.light_theme, ui_scale(settings.ui_size));
     let p = if dark { Palette::dark() } else { Palette::light() };
     cx.set_global(p);
     Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
     Theme::update(cx, |t| {
-        t.font_size = gpui_kit::px(13.);
-        t.mono_font_size = gpui_kit::px(12.);
+        t.font_size = gpui_kit::px(BASE_FONT_SIZE * scale);
+        t.mono_font_size = gpui_kit::px(BASE_MONO_FONT_SIZE * scale);
         t.background = p.canvas;
         t.foreground = p.text;
         t.border = p.line;

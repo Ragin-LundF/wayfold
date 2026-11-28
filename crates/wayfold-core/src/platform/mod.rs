@@ -1,11 +1,21 @@
 //! macOS services behind one module (03-architecture "Native and terminal services").
 //! External programs are started with argument vectors, never through a shell.
 
+pub mod app_icon;
+pub mod bonjour;
 pub mod clipboard;
+mod netfs;
+mod quicklook;
 pub mod spotlight;
 
+pub use quicklook::{close_quick_look, quick_look, quick_look_thumbnail};
+
+use objc2::rc::autoreleasepool;
 use objc2_app_kit::NSWorkspace;
-use objc2_foundation::{NSString, NSURL, NSURLBookmarkResolutionOptions};
+use objc2_foundation::{
+    NSNumber, NSString, NSURL, NSURLBookmarkResolutionOptions, NSURLResourceKey, NSURLVolumeIsEjectableKey, NSURLVolumeIsInternalKey,
+    NSURLVolumeIsRemovableKey,
+};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -84,36 +94,166 @@ pub fn resolve_original(path: &Path) -> Option<PathBuf> {
     (resolved != path).then_some(resolved)
 }
 
-/// Ask macOS to connect to a server URL; the OS shows its own mount/credential UI (R01).
-pub fn connect_to_server(address: &str) -> Result<(), String> {
+/// Trimmed `address` when its scheme is on the server allow-list (R01); also guards stored history.
+pub fn check_server_address(address: &str) -> Result<&str, String> {
     let address = address.trim();
     let scheme = address.split("://").next().unwrap_or_default().to_ascii_lowercase();
     if !address.contains("://") || !["smb", "nfs", "afp", "ftp", "http", "https", "webdav", "davs"].contains(&scheme.as_str()) {
         return Err("Use a server address like smb://host/share, nfs://host/path or https://host/webdav".into());
     }
-    let url = NSURL::URLWithString(&NSString::from_str(address)).ok_or("Invalid server address")?;
-    if NSWorkspace::sharedWorkspace().openURL(&url) { Ok(()) } else { Err("macOS could not open the server address".into()) }
+    Ok(address)
 }
 
-/// Native Quick Look panel for formats without an in-app preview (P02 fallback).
-pub fn quick_look(path: &Path) -> io::Result<()> {
-    Command::new("/usr/bin/qlmanage").arg("-p").arg("--").arg(path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(|_| ())
+/// How a server connect ended (spec 10 T14).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectOutcome {
+    /// The mounted shares' paths, in macOS's order (empty when macOS names none).
+    Mounted(Vec<PathBuf>),
+    /// The user closed the sign-in or volume picker.
+    Cancelled,
+    /// A message for the status line.
+    Failed(String),
 }
 
-/// Render a Quick Look thumbnail PNG (used for PDF first page and other documents).
-/// Blocking; call on a worker. Returns the PNG path inside `out_dir`.
-pub fn quick_look_thumbnail(path: &Path, size: u32, out_dir: &Path) -> io::Result<PathBuf> {
-    std::fs::create_dir_all(out_dir)?;
-    let status = Command::new("/usr/bin/qlmanage")
-        .args(["-t", "-s", &size.to_string(), "-o"])
-        .arg(out_dir)
-        .arg(path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    let name = format!("{}.png", path.file_name().unwrap_or_default().to_string_lossy());
-    let png = out_dir.join(name);
-    if status.success() && png.exists() { Ok(png) } else { Err(io::Error::other("no Quick Look thumbnail available")) }
+/// Addresses received and the outcome every connect gets while the test seam is on; `None` holds the
+/// outcomes back (their senders wait in `held`).
+struct TestConnect {
+    log: Vec<String>,
+    outcome: Option<ConnectOutcome>,
+    held: Vec<async_channel::Sender<ConnectOutcome>>,
+}
+
+static TEST_CONNECT: std::sync::Mutex<Option<TestConnect>> = std::sync::Mutex::new(None);
+
+fn test_connect() -> std::sync::MutexGuard<'static, Option<TestConnect>> {
+    TEST_CONNECT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Test seam: while on, `connect_to_server` records valid addresses (see `test_connects`) and reports
+/// the scripted outcome (default: mounted, no mount point) instead of mounting; off switches back.
+/// Only tests and demo mode (`WAYFOLD_DEMO`) call this; otherwise every connect mounts.
+pub fn use_test_connect(on: bool) {
+    *test_connect() = on.then(|| TestConnect { log: vec![], outcome: Some(ConnectOutcome::Mounted(vec![])), held: vec![] });
+}
+
+/// Test seam: the outcome later connects report while `use_test_connect` is on.
+pub fn script_test_connect(outcome: ConnectOutcome) {
+    if let Some(t) = test_connect().as_mut() {
+        t.outcome = Some(outcome);
+    }
+}
+
+/// Test seam: later connects get no outcome, as when macOS never answers, until `release_test_connects`.
+pub fn hold_test_connects() {
+    if let Some(t) = test_connect().as_mut() {
+        t.outcome = None;
+    }
+}
+
+/// Test seam: every held connect reports `outcome` now.
+pub fn release_test_connects(outcome: ConnectOutcome) {
+    if let Some(t) = test_connect().as_mut() {
+        for tx in t.held.drain(..) {
+            let _ = tx.try_send(outcome.clone());
+        }
+    }
+}
+
+/// Addresses `connect_to_server` received while the test seam was on.
+pub fn test_connects() -> Vec<String> {
+    test_connect().as_ref().map(|t| t.log.clone()).unwrap_or_default()
+}
+
+/// Mounts a server URL through NetFS; macOS shows its own sign-in and volume picker (R01, T14), and
+/// unlike `openURL` Finder stays closed. Err for an address off the allow-list; otherwise the outcome
+/// arrives on the returned channel.
+pub fn connect_to_server(address: &str) -> Result<async_channel::Receiver<ConnectOutcome>, String> {
+    let address = check_server_address(address)?;
+    let (tx, rx) = async_channel::bounded(1);
+    if let Some(t) = test_connect().as_mut() {
+        t.log.push(address.to_string());
+        match t.outcome.clone() {
+            Some(outcome) => {
+                let _ = tx.try_send(outcome);
+            }
+            None => t.held.push(tx),
+        }
+        return Ok(rx);
+    }
+    let url = NSURL::URLWithString(&NSString::from_str(&netfs_address(address))).ok_or("Invalid server address")?;
+    // The receiver may be gone (window closed) or already have the outcome: nothing to do then.
+    netfs::mount(&url, move |outcome| {
+        let _ = tx.try_send(outcome);
+    });
+    Ok(rx)
+}
+
+/// The address NetFS understands: it mounts WebDAV from `http`/`https` URLs, so `webdav://` and
+/// `davs://` are rewritten; the server history keeps what the user typed.
+fn netfs_address(address: &str) -> String {
+    match address.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("webdav") => format!("http://{rest}"),
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("davs") => format!("https://{rest}"),
+        _ => address.to_owned(),
+    }
+}
+
+/// Volumes `eject_volume` received and the result it reports while the test seam is on.
+type TestEject = Option<(Vec<PathBuf>, Result<(), String>)>;
+
+static TEST_EJECT: std::sync::Mutex<TestEject> = std::sync::Mutex::new(None);
+
+fn test_eject() -> std::sync::MutexGuard<'static, TestEject> {
+    TEST_EJECT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Test seam: while on, `eject_volume` records the path (see `test_ejects`) and reports the scripted
+/// result (default Ok) instead of unmounting anything; off switches back.
+pub fn use_test_eject(on: bool) {
+    *test_eject() = on.then(|| (vec![], Ok(())));
+}
+
+/// Test seam: the result later ejects report while `use_test_eject` is on.
+pub fn script_test_eject(result: Result<(), String>) {
+    if let Some((_, scripted)) = test_eject().as_mut() {
+        *scripted = result;
+    }
+}
+
+/// Volumes `eject_volume` received while the test seam was on.
+pub fn test_ejects() -> Vec<PathBuf> {
+    test_eject().as_ref().map(|(log, _)| log.clone()).unwrap_or_default()
+}
+
+/// Unmounts and ejects the volume mounted at `path` (spec 10 T20). Blocking (a busy or slow server
+/// can take seconds): call it on a worker. Err holds macOS's reason, e.g. that the volume is in use.
+pub fn eject_volume(path: &Path) -> Result<(), String> {
+    if let Some((log, result)) = test_eject().as_mut() {
+        log.push(path.to_owned());
+        return result.clone();
+    }
+    autoreleasepool(|_| {
+        let url = NSURL::from_file_path(path).ok_or("Invalid volume path")?;
+        NSWorkspace::sharedWorkspace().unmountAndEjectDeviceAtURL_error(&url).map_err(|e| e.localizedDescription().to_string())
+    })
+}
+
+/// True when macOS treats the local volume at `path` as ejectable: ejectable or removable media, or
+/// an external disk. False for internal volumes (a second APFS volume, Boot Camp) and when unknown.
+/// Never call it for a network share: the lookup may block on a stalled server.
+pub fn local_volume_is_ejectable(path: &Path) -> bool {
+    autoreleasepool(|_| {
+        let Some(url) = NSURL::from_file_path(path) else { return false };
+        let flag = |key: &NSURLResourceKey| {
+            let mut value = None;
+            // SAFETY: the volume keys below hold NSNumber booleans, which `value` (AnyObject) accepts.
+            unsafe { url.getResourceValue_forKey_error(&mut value, key) }.ok()?;
+            value?.downcast::<NSNumber>().ok().map(|n| n.boolValue())
+        };
+        // SAFETY: Foundation's resource key constants are immutable and always initialized.
+        let (ejectable, removable, internal) = unsafe { (NSURLVolumeIsEjectableKey, NSURLVolumeIsRemovableKey, NSURLVolumeIsInternalKey) };
+        flag(ejectable) == Some(true) || flag(removable) == Some(true) || flag(internal) == Some(false)
+    })
 }
 
 #[cfg(test)]
@@ -141,5 +281,13 @@ mod tests {
     fn r01_rejects_non_server_addresses() {
         assert!(connect_to_server("rm -rf /").is_err());
         assert!(connect_to_server("file:///etc").is_err());
+    }
+
+    #[test]
+    fn t14_webdav_schemes_become_http_for_netfs() {
+        assert_eq!(netfs_address("webdav://nas/dav"), "http://nas/dav");
+        assert_eq!(netfs_address("DAVS://me@nas:5006/dav"), "https://me@nas:5006/dav");
+        assert_eq!(netfs_address("smb://webdav/share"), "smb://webdav/share");
+        assert_eq!(netfs_address("https://nas/dav"), "https://nas/dav");
     }
 }

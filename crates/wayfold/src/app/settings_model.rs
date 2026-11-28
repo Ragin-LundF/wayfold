@@ -1,0 +1,252 @@
+//! App-wide settings (spec 10, R4): `settings.json`, held as a gpui Global that every window reads.
+
+use gpui_kit::component::{WindowExt as _, notification::Notification};
+use gpui_kit::{App, Global};
+use serde::{Deserialize, Serialize};
+use std::io;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use wayfold_core::fs::{SizeBase, set_size_base};
+use wayfold_core::{pool, storage};
+
+const FILE: &str = "settings";
+pub const DEFAULT_TERMINAL_FONT_SIZE: u8 = 12;
+pub const MIN_TERMINAL_FONT_SIZE: u8 = 9;
+pub const MAX_TERMINAL_FONT_SIZE: u8 = 24;
+pub const SAVE_FAILED: &str = "Could not save settings";
+
+/// Every field falls back to its default, so files from older or newer versions still load.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub light_theme: bool,
+    /// T02 opt-in: shell integration scripts enable terminal follow modes.
+    pub shell_integration: bool,
+    pub start: StartMode,
+    /// Typed or pasted path for `StartMode::Folder`; validated where it is used.
+    pub start_folder: String,
+    pub folder_click: FolderClick,
+    pub size_base: SizeBase,
+    pub exclude_hidden: bool,
+    pub archive_destination: Destination,
+    pub extract_destination: Destination,
+    pub ui_size: UiSize,
+    pub terminal_font_size: u8,
+    pub show_network_devices: bool,
+    pub show_recent_folders: bool,
+    /// Stored order of the sidebar sections; read it through [`Settings::sidebar_order`].
+    #[serde(deserialize_with = "known_sections")]
+    pub sidebar_order: Vec<SidebarSection>,
+    #[serde(deserialize_with = "known_sections")]
+    pub sidebar_collapsed: Vec<SidebarSection>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            light_theme: false,
+            shell_integration: false,
+            start: StartMode::default(),
+            start_folder: String::new(),
+            folder_click: FolderClick::default(),
+            size_base: SizeBase::default(),
+            exclude_hidden: false,
+            archive_destination: Destination::default(),
+            extract_destination: Destination::default(),
+            ui_size: UiSize::default(),
+            terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE,
+            show_network_devices: true,
+            show_recent_folders: true,
+            sidebar_order: SidebarSection::ALL.to_vec(),
+            sidebar_collapsed: Vec::new(),
+        }
+    }
+}
+
+impl Global for Settings {}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartMode {
+    #[default]
+    LastSession,
+    Home,
+    Folder,
+}
+
+/// The extra item of a folder's context menu.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderClick {
+    #[default]
+    NewTab,
+    NewWindow,
+}
+
+/// Where new or expanded archives go.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Destination {
+    #[default]
+    SameFolder,
+    Ask,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiSize {
+    Small,
+    #[default]
+    Standard,
+    Large,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarSection {
+    Favorites,
+    Recent,
+    Tags,
+    Locations,
+    Network,
+}
+
+impl SidebarSection {
+    /// The default order.
+    pub const ALL: [Self; 5] = [Self::Favorites, Self::Recent, Self::Tags, Self::Locations, Self::Network];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Favorites => "Favorites",
+            Self::Recent => "Recent",
+            Self::Tags => "Tags",
+            Self::Locations => "Locations",
+            Self::Network => "Network",
+        }
+    }
+}
+
+/// Drops section names this version does not know (a newer version may add some), and a value
+/// that is not a list at all, instead of failing the whole file.
+fn known_sections<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<SidebarSection>, D::Error> {
+    let serde_json::Value::Array(names) = serde_json::Value::deserialize(d)? else {
+        return Ok(Vec::new());
+    };
+    Ok(names.into_iter().filter_map(|n| serde_json::from_value(n).ok()).collect())
+}
+
+/// The two settings that lived in `prefs.json` before `settings.json` existed.
+#[derive(Default, Deserialize)]
+struct LegacyPrefs {
+    #[serde(default)]
+    light_theme: bool,
+    #[serde(default)]
+    shell_integration: bool,
+}
+
+impl Settings {
+    /// Reads `settings.json`; a broken file gives defaults. When it is missing, the theme and shell
+    /// integration are seeded once from `prefs.json` and written at once: `prefs.json` drops those
+    /// fields on its next save, so a second seeding would lose them. The second value is the result
+    /// of that seed write (`Ok` when nothing had to be written): a failure is shown once a window exists.
+    pub fn load() -> (Self, io::Result<()>) {
+        if storage::data_dir().join(format!("{FILE}.json")).exists() {
+            return (storage::load(FILE), Ok(()));
+        }
+        let legacy: LegacyPrefs = storage::load("prefs");
+        let seeded = Self { light_theme: legacy.light_theme, shell_integration: legacy.shell_integration, ..Self::default() };
+        let saved = storage::save(FILE, &seeded);
+        if let Err(e) = &saved {
+            tracing::warn!("saving settings failed: {e}");
+        }
+        (seeded, saved)
+    }
+
+    /// The terminal font size within the stepper's range, also for a hand-edited file.
+    pub fn terminal_font_size(&self) -> u8 {
+        self.terminal_font_size.clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE)
+    }
+
+    /// The sidebar sections in display order: the stored order without duplicates, then every
+    /// section missing from it in the default order, so a new section always shows.
+    pub fn sidebar_order(&self) -> Vec<SidebarSection> {
+        let mut order: Vec<SidebarSection> = Vec::with_capacity(SidebarSection::ALL.len());
+        for section in self.sidebar_order.iter().chain(&SidebarSection::ALL) {
+            if !order.contains(section) {
+                order.push(*section);
+            }
+        }
+        order
+    }
+
+    /// Puts `section` at the place of `onto`; the sections in between shift by one.
+    pub fn move_sidebar_section(&mut self, section: SidebarSection, onto: SidebarSection) {
+        let mut order = self.sidebar_order();
+        let (Some(from), Some(to)) = (order.iter().position(|s| *s == section), order.iter().position(|s| *s == onto)) else {
+            return;
+        };
+        order.remove(from);
+        order.insert(to, section);
+        self.sidebar_order = order;
+    }
+
+    pub fn is_collapsed(&self, section: SidebarSection) -> bool {
+        self.sidebar_collapsed.contains(&section)
+    }
+
+    pub fn toggle_collapsed(&mut self, section: SidebarSection) {
+        if self.is_collapsed(section) {
+            self.sidebar_collapsed.retain(|s| *s != section);
+        } else {
+            self.sidebar_collapsed.push(section);
+        }
+    }
+
+    /// Applies `change` for every window, redraws them and saves the result off the UI thread. A
+    /// failed save keeps the new value for this run and shows [`SAVE_FAILED`].
+    pub fn update(cx: &mut App, change: impl FnOnce(&mut Self)) {
+        change(cx.global_mut::<Self>());
+        // Size formatting in core reads this atomic; set here so it cannot drift from the global.
+        set_size_base(cx.global::<Self>().size_base);
+        cx.refresh_windows();
+        let settings = cx.global::<Self>().clone();
+        // Resolved on the caller: tests change the data dir between runs.
+        let ticket = storage::ticket(&storage::data_dir(), FILE);
+        let (done, saved) = async_channel::bounded(1);
+        pool::local().execute(move || {
+            let _ = done.send_blocking(storage::save_if_latest(&ticket, &settings));
+        });
+        cx.spawn(async move |cx| {
+            if let Ok(Err(e)) = saved.recv().await {
+                tracing::warn!("saving settings failed: {e}");
+                cx.update(report_save_failure);
+            }
+        })
+        .detach();
+    }
+}
+
+/// Loads the settings at start, makes them the app global and applies theme, text size and size
+/// units. The result is the seed write's (see [`Settings::load`]); report a failure with
+/// [`report_save_failure`] once a window exists.
+pub fn init(cx: &mut App) -> io::Result<()> {
+    let (settings, seed_saved) = Settings::load();
+    set_size_base(settings.size_base);
+    cx.set_global(settings);
+    crate::ui::theme::apply(cx);
+    seed_saved
+}
+
+/// How often [`report_save_failure`] ran; tests wait on it.
+#[cfg(test)]
+pub static SAVE_FAILURES_REPORTED: AtomicUsize = AtomicUsize::new(0);
+
+/// Shows [`SAVE_FAILED`] in the active window (else the first one). One notice at a time: repeated
+/// failures replace it instead of stacking up.
+pub fn report_save_failure(cx: &mut App) {
+    struct SaveFailed;
+    #[cfg(test)]
+    SAVE_FAILURES_REPORTED.fetch_add(1, Ordering::SeqCst);
+    let Some(window) = cx.active_window().or_else(|| cx.windows().first().copied()) else { return };
+    let _ = window.update(cx, |_, window, cx| window.push_notification(Notification::error(SAVE_FAILED).id::<SaveFailed>(), cx));
+}

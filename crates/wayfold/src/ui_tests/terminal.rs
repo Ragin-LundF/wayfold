@@ -5,11 +5,14 @@
 //! type `cd x`).
 
 use super::harness::{Env, keys, open, settle, settle_until};
+use super::settings_tabs::saved_settings_match;
+use crate::app::settings_model::Settings;
 use crate::terminal_view::{TerminalPanel, app_terminal_font, cell_width, register_bundled_fonts, shape_row, terminal_font};
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{Entity, Hsla, SharedString, TestAppContext, VisualTestContext, rgb};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::{Entity, Hsla, ScrollDelta, ScrollEvent, SharedString, TestAppContext, VisualTestContext, point, px, rgb};
 use std::path::{Path, PathBuf};
 use wayfold_core::terminal::{CellStyle, FollowMode, PromptState, SnapshotCell};
 
@@ -27,7 +30,7 @@ fn open_terminal<'a>(
     }
     let (ws, cx) = open(cx, env);
     ws.update_in(cx, |w, window, cx| {
-        w.prefs.shell_integration = true;
+        cx.global_mut::<Settings>().shell_integration = true;
         w.toggle_terminal(window, cx);
     });
     let panel = ws.read_with(cx, |w, _| w.terminal.clone().expect("terminal panel"));
@@ -221,8 +224,8 @@ fn t231_row_glyphs_sit_on_the_cell_grid_measured_from_the_font(cx: &mut TestAppC
 
     let (width, starts) = cx.update(|window, _| {
         let text_system = window.text_system();
-        let width = cell_width(text_system, &font);
-        let line = shape_row(&row, Some(3), &font, width, text_system).line;
+        let width = cell_width(text_system, &font, px(12.));
+        let line = shape_row(&row, Some(3), &font, px(12.), width, text_system).line;
         let starts = line.runs.iter().flat_map(|run| &run.glyphs).map(|glyph| (glyph.index, glyph.position.x)).collect::<Vec<_>>();
         (width, starts)
     });
@@ -251,8 +254,8 @@ fn t231_backgrounds_and_cursor_cover_exactly_their_cells(cx: &mut TestAppContext
 
     let (width, bar_spans, cursor_spans, wide_cursor_spans) = cx.update(|window, _| {
         let text_system = window.text_system();
-        let width = cell_width(text_system, &font);
-        let spans = |row: &[SnapshotCell], cursor: Option<usize>| shape_row(row, cursor, &font, width, text_system).backgrounds;
+        let width = cell_width(text_system, &font, px(12.));
+        let spans = |row: &[SnapshotCell], cursor: Option<usize>| shape_row(row, cursor, &font, px(12.), width, text_system).backgrounds;
         (width, spans(&status_bar, None), spans(&with_wide, Some(3)), spans(&with_wide, Some(2)))
     });
 
@@ -279,20 +282,25 @@ fn turn_on_folder_sync_enables_the_pref_and_starts_a_synced_session(cx: &mut Tes
     ws.update_in(cx, |w, window, cx| w.toggle_terminal(window, cx));
     let panel = ws.read_with(cx, |w, _| w.terminal.clone().expect("terminal panel"));
     settle_until(&ws, cx, "a shell without integration", |cx| panel.read_with(cx, |p, _| p.active_follow().is_some()));
-    assert!(!ws.read_with(cx, |w, _| w.prefs.shell_integration));
+    assert!(!cx.read(|cx| cx.global::<Settings>().shell_integration));
 
-    cx.update(|window, cx| window.click("terminal-enable-sync", cx));
+    // Nothing focused: an action dispatched from the panel would not reach the Workspace.
+    cx.update(|window, cx| {
+        window.blur(cx);
+        window.click("terminal-enable-sync", cx);
+    });
     let work = env.work();
     settle_until(&ws, cx, "a synced session at an idle prompt in the work folder", |cx| {
         panel.read_with(cx, |p, _| p.active_follow().is_some_and(|f| f.prompt_state() == PromptState::Idle && f.cwd() == Some(&work)))
     });
-    assert!(ws.read_with(cx, |w, _| w.prefs.shell_integration), "the pref was turned on");
+    assert!(cx.read(|cx| cx.global::<Settings>().shell_integration), "the pref was turned on");
+    saved_settings_match(&ws, cx, |s| s.shell_integration);
     cx.update(|window, cx| window.render_frame(cx));
     assert!(cx.update(|window, _| window.try_find("terminal-enable-sync")).is_none(), "the offer is gone for the synced session");
     close_terminal(&panel, cx);
 }
 
-/// The opt-in was turned on from the menu while an old session runs: its button only opens a
+/// The opt-in was turned on from the palette while an old session runs: its button only opens a
 /// synced session and must not toggle the pref back off.
 #[gpui_kit::test]
 fn new_synced_session_keeps_the_pref_on_when_it_was_already_on(cx: &mut TestAppContext) {
@@ -308,13 +316,114 @@ fn new_synced_session_keeps_the_pref_on_when_it_was_already_on(cx: &mut TestAppC
     settle_until(&ws, cx, "a shell without integration", |cx| panel.read_with(cx, |p, _| p.active_follow().is_some()));
     cx.dispatch_action(crate::app::actions::ToggleShellIntegration);
     settle(&ws, cx);
-    assert!(ws.read_with(cx, |w, _| w.prefs.shell_integration));
+    assert!(cx.read(|cx| cx.global::<Settings>().shell_integration));
 
     cx.update(|window, cx| window.click("terminal-enable-sync", cx));
     let work = env.work();
     settle_until(&ws, cx, "a synced session at an idle prompt in the work folder", |cx| {
         panel.read_with(cx, |p, _| p.active_follow().is_some_and(|f| f.prompt_state() == PromptState::Idle && f.cwd() == Some(&work)))
     });
-    assert!(ws.read_with(cx, |w, _| w.prefs.shell_integration), "the click turned the pref off again");
+    assert!(cx.read(|cx| cx.global::<Settings>().shell_integration), "the click turned the pref off again");
+    close_terminal(&panel, cx);
+}
+
+fn sync_checkbox(cx: &mut VisualTestContext) -> Option<bool> {
+    cx.dispatch_action(crate::app::actions::OpenSettings);
+    let checked = cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.find("settings-shell-integration").checked()
+    });
+    cx.update(|window, cx| window.close_dialog(cx));
+    checked
+}
+
+fn header_offers(cx: &mut VisualTestContext, label: &str) -> bool {
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.try_find_by_label(label).is_some()
+    })
+}
+
+/// Spec 10 R8: the Settings checkbox, the palette command and the terminal header button change
+/// one opt-in, and each shows what the others set.
+#[gpui_kit::test]
+fn t10_settings_toggle_palette_and_header_button_agree(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    // SAFETY: serialized by the Env lock, as in `open_terminal`.
+    unsafe {
+        std::env::set_var("SHELL", "/bin/zsh");
+        std::env::remove_var("ZDOTDIR");
+    }
+    let (ws, cx) = open(cx, &env);
+    ws.update_in(cx, |w, window, cx| w.toggle_terminal(window, cx));
+    let panel = ws.read_with(cx, |w, _| w.terminal.clone().expect("terminal panel"));
+    settle_until(&ws, cx, "a shell without integration", |cx| panel.read_with(cx, |p, _| p.active_follow().is_some()));
+    assert_eq!(sync_checkbox(cx), Some(false));
+    assert!(header_offers(cx, "Turn on folder sync"));
+
+    cx.dispatch_action(crate::app::actions::OpenSettings);
+    // The Terminal section sits below the fold of the General tab in the test window.
+    let over_general = cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.find("settings-network-devices").bounds().center()
+    });
+    cx.simulate_event(ScrollEvent { position: over_general, delta: ScrollDelta::Pixels(point(px(0.), px(-1000.))), ..Default::default() });
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("settings-shell-integration", cx);
+    });
+    cx.update(|window, cx| window.close_dialog(cx));
+    settle(&ws, cx);
+    assert!(cx.read(|cx| cx.global::<Settings>().shell_integration), "the checkbox turned the pref on");
+    saved_settings_match(&ws, cx, |s| s.shell_integration);
+    assert!(header_offers(cx, "New synced session"), "the header knows the checkbox's state");
+    cx.update(|window, cx| window.click("terminal-new-session", cx));
+    let work = env.work();
+    // The first session has no hooks and never reports an idle prompt: only the new one can.
+    settle_until(&ws, cx, "a plain new session starts synced: idle prompt in the work folder", |cx| {
+        panel.read_with(cx, |p, _| p.active_follow().is_some_and(|f| f.prompt_state() == PromptState::Idle && f.cwd() == Some(&work)))
+    });
+    // Back to the hookless session, the only one that offers the header button.
+    cx.update(|window, cx| window.click(("terminal-tab-close", 2u64), cx));
+    settle(&ws, cx);
+
+    cx.dispatch_action(crate::app::actions::ToggleShellIntegration);
+    settle(&ws, cx);
+    assert_eq!(sync_checkbox(cx), Some(false), "the palette command turned it off");
+    assert!(header_offers(cx, "Turn on folder sync"));
+
+    cx.update(|window, cx| window.click("terminal-enable-sync", cx));
+    settle_until(&ws, cx, "a synced session at an idle prompt in the work folder", |cx| {
+        panel.read_with(cx, |p, _| p.active_follow().is_some_and(|f| f.prompt_state() == PromptState::Idle && f.cwd() == Some(&work)))
+    });
+    assert_eq!(sync_checkbox(cx), Some(true), "the header button turned it on");
+    close_terminal(&panel, cx);
+}
+
+#[gpui_kit::test]
+fn t20_a_failed_eject_says_when_a_terminal_session_is_in_the_share(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    wayfold_core::platform::script_test_eject(Err("The volume is in use.".into()));
+    let (ws, panel, cx) = open_terminal(cx, &env, "Independent");
+    let share = wayfold_core::fs::Mount {
+        path: env.work(),
+        fs_type: "smbfs".into(),
+        source: "//nas/work".into(),
+        local: false,
+        user_visible: true,
+        ejectable: true,
+    };
+    ws.update(cx, |w, cx| {
+        w.volumes.push(share);
+        cx.notify();
+    });
+    settle(&ws, cx);
+
+    cx.dispatch_action(crate::app::actions::EjectVolume);
+    settle_until(&ws, cx, "the eject error", |cx| ws.read_with(cx, |w, _| w.status.is_some()));
+
+    let status = ws.read_with(cx, |w, _| w.status.as_ref().map(ToString::to_string));
+    assert_eq!(status.as_deref(), Some("Could not eject work: The volume is in use. A terminal session is open in it."));
+    assert!(panel.read_with(cx, |p, _| p.active_follow().is_some()), "the session is not killed");
     close_terminal(&panel, cx);
 }

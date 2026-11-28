@@ -19,7 +19,7 @@ use std::rc::Rc;
 use wayfold_core::fs::tags::Tag;
 use wayfold_core::fs::{Entry, stat_entry};
 use wayfold_core::platform::spotlight;
-use wayfold_core::pool::{self, CancelToken};
+use wayfold_core::pool::CancelToken;
 use wayfold_core::search::{self, ContentQuery, ScanOptions};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -276,7 +276,9 @@ fn start(
     let (done_tx, done_rx) = async_channel::bounded(1);
     let cancel = CancelToken::new();
     let c2 = cancel.clone();
-    pool::for_path(&root).execute(move || {
+    // Hits lie under `root`: a stalled share holds only its own pool, also when stating them.
+    let stat_pool = w.pool_for(&root);
+    stat_pool.execute(move || {
         let r = job(&c2, &tx);
         drop(tx);
         let _ = done_tx.send_blocking(r);
@@ -285,7 +287,7 @@ fn start(
         let _guard = CancelGuard(cancel);
         while let Ok(hit) = rx.recv().await {
             // Stat on the worker so the UI thread never touches the filesystem.
-            let entries = pool::local()
+            let entries = stat_pool
                 .run(move || match hit {
                     Hit::Paths(ps) => ps.iter().map(|p| (stat_entry(p), None)).collect::<Vec<_>>(),
                     Hit::Content(hs) => hs.into_iter().map(|h| (stat_entry(&h.path), Some((h.line, h.text)))).collect(),

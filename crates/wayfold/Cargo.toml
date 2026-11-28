@@ -4,6 +4,11 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+# Named like the app so the menu bar and Dock show "WayFold" also under `cargo run`.
+[[bin]]
+name = "WayFold"
+path = "src/main.rs"
+
 [dependencies]
 gpui-kit.workspace = true
 wayfold-core.workspace = true

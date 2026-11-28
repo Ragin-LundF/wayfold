@@ -1,7 +1,7 @@
 <component name="ProjectRunConfigurationManager">
-  <configuration default="false" name="Wayfold" type="CargoCommandRunConfiguration" factoryName="Cargo Command">
+  <configuration default="false" name="WayFold" type="CargoCommandRunConfiguration" factoryName="Cargo Command">
     <option name="buildProfileId" value="dev" />
-    <option name="command" value="run --package wayfold --bin wayfold" />
+    <option name="command" value="run --package wayfold --bin WayFold" />
     <option name="workingDirectory" value="file://$PROJECT_DIR$" />
     <envs>
       <env name="WAYFOLD_LOG" value="info" />

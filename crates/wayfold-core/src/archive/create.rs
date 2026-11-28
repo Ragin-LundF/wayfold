@@ -8,11 +8,13 @@ use std::io::{self, BufWriter, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-/// Archive `sources` (files or folders, stored under their own names) as `dest`.
+/// Archive `sources` (files or folders, stored under their own names) as `dest`. With
+/// `exclude_hidden`, dot-named items inside the folders are left out; `sources` are always kept.
 pub fn create_archive(
     sources: &[PathBuf],
     dest: &Path,
     format: ArchiveFormat,
+    exclude_hidden: bool,
     cancel: &CancelToken,
     progress: ProgressFn,
 ) -> Result<PathBuf, ArchiveError> {
@@ -22,7 +24,7 @@ pub fn create_archive(
     let dir = dest.parent().ok_or_else(|| ArchiveError::Io("invalid destination".into()))?;
     let name = dest.file_name().ok_or_else(|| ArchiveError::Io("invalid destination".into()))?;
     let temp = temp_path(dir);
-    let items = collect(sources, &temp)?;
+    let items = collect(sources, &temp, exclude_hidden)?;
     let result = write(&temp, &items, format, cancel, progress).and_then(|()| publish(&temp, dir, name));
     if result.is_err() {
         let _ = fs::remove_file(&temp);
@@ -37,7 +39,7 @@ struct Item {
 }
 
 /// All paths to store, parents before children, without following symlinks.
-fn collect(sources: &[PathBuf], skip: &Path) -> Result<Vec<Item>, ArchiveError> {
+fn collect(sources: &[PathBuf], skip: &Path, exclude_hidden: bool) -> Result<Vec<Item>, ArchiveError> {
     let mut items = Vec::new();
     for src in sources {
         let base = src.parent().unwrap_or(Path::new("/"));
@@ -53,6 +55,9 @@ fn collect(sources: &[PathBuf], skip: &Path) -> Result<Vec<Item>, ArchiveError> 
             }
             if ft.is_dir() {
                 let mut children: Vec<PathBuf> = fs::read_dir(&path)?.map(|e| e.map(|e| e.path())).collect::<io::Result<_>>()?;
+                if exclude_hidden {
+                    children.retain(|c| !c.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(b".")));
+                }
                 children.sort_by(|a, b| b.cmp(a));
                 stack.extend(children);
             }

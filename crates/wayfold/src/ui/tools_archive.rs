@@ -3,6 +3,9 @@
 //! the pools; the dialog shows progress and can stop them or let them finish in the
 //! background (the result is reported on the workspace either way).
 
+use crate::app::actions::{CompletePath, PATH_INPUT};
+use crate::app::settings_model::{Destination, Settings};
+use crate::app::state::resolve_input;
 use crate::ui::fileops::{field, footer};
 use crate::ui::theme::palette;
 use crate::ui::workspace::{CancelGuard, Workspace};
@@ -136,6 +139,197 @@ impl OwnDialog {
     }
 }
 
+// ----- "Ask each time" destination -----------------------------------------------------------
+
+pub(crate) const NO_FOLDER: &str = "This folder does not exist.";
+pub(crate) const CANNOT_WRITE: &str = "WayFold cannot write to this folder.";
+const HIDDEN_LEFT_OUT: &str = "Hidden files and folders are left out. Change this in Settings > Compression.";
+
+/// Folder field of the archive dialogs when Settings says "Ask each time" (spec 10 R14/R15). It starts
+/// at the tab's folder, Tab completes like the path bar and `Choose…` opens the folder picker. Every
+/// change of the text, and every return to the window, is checked off the UI thread; `problem` is the
+/// answer for the current text.
+pub(crate) struct DestField {
+    label: &'static str,
+    pub(crate) input: Entity<InputState>,
+    base: PathBuf,
+    home: PathBuf,
+    workspace: WeakEntity<Workspace>,
+    /// The text last shown for a real path (start folder, picked folder): that path is used as is,
+    /// since a path that is not valid UTF-8 does not survive the round trip through the text.
+    shown_path: (String, PathBuf),
+    /// Text at the last Tab; a second Tab that finds it unchanged moves on instead of completing.
+    tab_text: Option<String>,
+    /// Set by the dialog while its job runs: the field is locked then.
+    running: bool,
+    /// Text of the last check started and of the last one answered; cursor blinks also notify.
+    started_text: Option<String>,
+    checked_text: Option<String>,
+    problem: Option<&'static str>,
+    _check: Task<()>,
+    _subscriptions: [Subscription; 2],
+}
+
+impl DestField {
+    /// `None` while Settings says "Same folder".
+    fn ask(
+        destination: Destination,
+        label: &'static str,
+        base: &Path,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Entity<Self>> {
+        (destination == Destination::Ask).then(|| cx.new(|cx| Self::new(label, base.to_path_buf(), workspace, window, cx)))
+    }
+
+    fn new(label: &'static str, base: PathBuf, workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let shown = base.display().to_string();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(shown.clone()));
+        // Observed, not subscribed: completion and the picker set the text without an input event.
+        let observe = cx.observe(&input, |f, _, cx| f.check(cx));
+        // A folder made in Finder meanwhile becomes usable on return, without editing the text.
+        let activation = cx.observe_window_activation(window, |f, window, cx| {
+            if window.is_window_active() {
+                f.started_text = None;
+                f.check(cx);
+            }
+        });
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/".into());
+        let mut this = Self {
+            label,
+            input,
+            shown_path: (shown, base.clone()),
+            base,
+            home,
+            workspace,
+            tab_text: None,
+            running: false,
+            started_text: None,
+            checked_text: None,
+            problem: None,
+            _check: Task::ready(()),
+            _subscriptions: [observe, activation],
+        };
+        this.check(cx);
+        this
+    }
+
+    pub(crate) fn dir(&self, cx: &App) -> PathBuf {
+        let text = self.input.read(cx).value();
+        if text.as_ref() == self.shown_path.0 {
+            return self.shown_path.1.clone();
+        }
+        resolve_input(&text, &self.base, &self.home)
+    }
+
+    /// Why the folder cannot take the output; `None` while the current text is still being checked.
+    pub(crate) fn problem(&self, cx: &App) -> Option<&'static str> {
+        self.problem.filter(|_| self.is_checked(cx))
+    }
+
+    /// The confirm button waits for the check of the current text.
+    pub(crate) fn is_valid(&self, cx: &App) -> bool {
+        self.is_checked(cx) && self.problem.is_none()
+    }
+
+    /// Called from the dialog's render, which renders this field right after.
+    fn set_running(field: Option<&Entity<Self>>, running: bool, cx: &mut App) {
+        if let Some(f) = field {
+            f.update(cx, |f, _| f.running = running);
+        }
+    }
+
+    fn is_checked(&self, cx: &App) -> bool {
+        self.checked_text.as_deref() == Some(self.input.read(cx).value().as_ref())
+    }
+
+    fn check(&mut self, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value().to_string();
+        if self.tab_text.as_ref() != Some(&text) {
+            self.tab_text = None;
+        }
+        if self.started_text.as_ref() == Some(&text) {
+            return;
+        }
+        self.started_text = Some(text.clone());
+        let dir = self.dir(cx);
+        let fut = pool::for_path(&dir).run(move || {
+            if !dir.is_dir() {
+                Some(NO_FOLDER)
+            } else if !archive::can_write_into(&dir) {
+                Some(CANNOT_WRITE)
+            } else {
+                None
+            }
+        });
+        self._check = cx.spawn(async move |this, cx| {
+            let Some(problem) = fut.await else { return };
+            let _ = this.update(cx, |f, cx| {
+                (f.checked_text, f.problem) = (Some(text), problem);
+                cx.notify();
+            });
+        });
+    }
+
+    fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let Some(dir) = paths.into_iter().next() else { return };
+            let _ = this.update_in(cx, |f, window, cx| {
+                let shown = dir.display().to_string();
+                f.shown_path = (shown.clone(), dir);
+                f.input.update(cx, |i, cx| i.set_value(shown, window, cx));
+            });
+        })
+        .detach();
+    }
+
+    /// Tab completes the folder; with nothing left to complete it moves focus on (design focus order).
+    fn tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value().to_string();
+        let complete_folder = text.ends_with('/') && self.is_valid(cx);
+        if complete_folder || self.tab_text.as_ref() == Some(&text) {
+            self.tab_text = None;
+            cx.propagate();
+            return;
+        }
+        self.tab_text = Some(text);
+        let hidden = self.workspace.upgrade().is_some_and(|w| w.read(cx).filters.show_hidden);
+        crate::ui::path_complete::complete(&self.input, &self.base, &self.home, hidden, window, cx);
+    }
+}
+
+impl Render for DestField {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let problem = self.problem(cx);
+        let running = self.running;
+        v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().text_sm().child(self.label))
+                    .child(
+                        div()
+                            .flex_1()
+                            .key_context(PATH_INPUT)
+                            .on_action(cx.listener(|f, _: &CompletePath, window, cx| f.tab(window, cx)))
+                            .child(Input::new(&self.input).aria_label(self.label).disabled(running)),
+                    )
+                    .child(
+                        Button::new("arc-dest-choose")
+                            .label("Choose…")
+                            .disabled(running)
+                            .on_click(cx.listener(|f, _, window, cx| f.choose(window, cx))),
+                    ),
+            )
+            .when_some(problem, |d, e| d.child(div().text_xs().text_color(p.danger).child(format!("⚠ {e}"))))
+    }
+}
+
 fn name_of(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
@@ -148,6 +342,9 @@ pub struct CreateArchiveView {
     workspace: WeakEntity<Workspace>,
     name: Entity<InputState>,
     format: ArchiveFormat,
+    /// "Ask each time": the folder field; `None` saves into `dest_dir`.
+    pub(crate) ask: Option<Entity<DestField>>,
+    exclude_hidden: bool,
     job: Option<JobState>,
     pub(crate) own_dialog: OwnDialog,
     error: Option<String>,
@@ -166,7 +363,28 @@ impl CreateArchiveView {
             _ => "Archive".to_string(),
         };
         let name = cx.new(|cx| InputState::new(window, cx).default_value(default));
-        Self { sources, dest_dir, workspace, name, format: ArchiveFormat::Zip, job: None, own_dialog: OwnDialog::default(), error: None }
+        let settings = cx.global::<Settings>();
+        let exclude_hidden = settings.exclude_hidden;
+        let ask = DestField::ask(settings.archive_destination, "Save in", &dest_dir, workspace.clone(), window, cx);
+        if let Some(f) = &ask {
+            cx.observe(f, |_, _, cx| cx.notify()).detach();
+        }
+        Self {
+            sources,
+            dest_dir,
+            workspace,
+            name,
+            format: ArchiveFormat::Zip,
+            ask,
+            exclude_hidden,
+            job: None,
+            own_dialog: OwnDialog::default(),
+            error: None,
+        }
+    }
+
+    fn target_dir(&self, cx: &App) -> PathBuf {
+        self.ask.as_ref().map_or_else(|| self.dest_dir.clone(), |f| f.read(cx).dir(cx))
     }
 
     fn file_name(&self, cx: &App) -> OsString {
@@ -182,13 +400,18 @@ impl CreateArchiveView {
             cx.notify();
             return;
         }
+        if self.ask.as_ref().is_some_and(|f| !f.read(cx).is_valid(cx)) {
+            return;
+        }
         self.error = None;
+        let dir = self.target_dir(cx);
         let job = archive::start_create(archive::CreateRequest {
             sources: self.sources.clone(),
-            dest: self.dest_dir.join(name),
+            dest: dir.join(name),
             format: self.format,
+            exclude_hidden: self.exclude_hidden,
         });
-        let (dir, ws) = (self.dest_dir.clone(), self.workspace.clone());
+        let ws = self.workspace.clone();
         watch_job(self, job, "Archive created", dir, ws, window, cx);
     }
 }
@@ -217,6 +440,7 @@ impl Render for CreateArchiveView {
         self.own_dialog.close_if_pending(window, cx);
         let p = palette(cx);
         let running = self.job.is_some();
+        DestField::set_running(self.ask.as_ref(), running, cx);
         let current = self.format;
         let shown: Vec<String> = self.sources.iter().take(8).map(|s| name_of(s)).collect();
         let more = self.sources.len().saturating_sub(shown.len());
@@ -231,11 +455,14 @@ impl Render for CreateArchiveView {
                     },
                 ))
             })))
-            .child(div().text_sm().text_color(p.muted).child(format!(
-                "Will be saved as {} in {}",
-                self.file_name(cx).to_string_lossy(),
-                self.dest_dir.display()
-            )))
+            .map(|d| match &self.ask {
+                Some(f) => d.child(f.clone()),
+                None => d.child(div().debug_selector(|| "arc-saved-as".into()).text_sm().text_color(p.muted).child(format!(
+                    "Will be saved as {} in {}",
+                    self.file_name(cx).to_string_lossy(),
+                    self.dest_dir.display()
+                ))),
+            })
             .child(
                 v_flex()
                     .p_2()
@@ -248,6 +475,9 @@ impl Render for CreateArchiveView {
                     .children(shown.into_iter().map(|n| div().truncate().child(n)))
                     .when(more > 0, |d| d.child(div().text_color(p.muted).child(format!("and {more} more")))),
             )
+            .when(self.exclude_hidden, |d| {
+                d.child(div().debug_selector(|| "arc-hidden-note".into()).text_xs().text_color(p.muted).child(HIDDEN_LEFT_OUT))
+            })
             .when_some(self.job.as_ref(), |d, j| d.child(job_progress(j, None)))
             .when_some(self.error.clone(), |d, e| d.child(div().text_color(p.danger).child(format!("⚠ {e}"))))
             .child(
@@ -267,6 +497,7 @@ impl Render for CreateArchiveView {
                             Button::new("arc-create")
                                 .primary()
                                 .label("Create")
+                                .disabled(self.ask.as_ref().is_some_and(|f| !f.read(cx).is_valid(cx)))
                                 .on_click(cx.listener(|v, _, window, cx| v.create(window, cx))),
                         )
                     }),
@@ -286,6 +517,8 @@ pub struct ExtractArchiveView {
     archive: PathBuf,
     format: Option<ArchiveFormat>,
     dest_dir: PathBuf,
+    /// "Ask each time": the folder field; `None` expands into `dest_dir`.
+    pub(crate) ask: Option<Entity<DestField>>,
     workspace: WeakEntity<Workspace>,
     name: Entity<InputState>,
     password: Entity<InputState>,
@@ -306,10 +539,15 @@ impl ExtractArchiveView {
         let out = archive::output_name(&archive).to_string_lossy().into_owned();
         let name = cx.new(|cx| InputState::new(window, cx).default_value(out));
         let password = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Password"));
+        let ask = DestField::ask(cx.global::<Settings>().extract_destination, "Expand in", &dest_dir, workspace.clone(), window, cx);
+        if let Some(f) = &ask {
+            cx.observe(f, |_, _, cx| cx.notify()).detach();
+        }
         let mut this = Self {
             format: ArchiveFormat::detect(&archive),
             archive,
             dest_dir,
+            ask,
             workspace,
             name,
             password,
@@ -397,15 +635,19 @@ impl ExtractArchiveView {
             cx.notify();
             return;
         }
+        if self.ask.as_ref().is_some_and(|f| !f.read(cx).is_valid(cx)) {
+            return;
+        }
         self.error = None;
+        let dir = self.ask.as_ref().map_or_else(|| self.dest_dir.clone(), |f| f.read(cx).dir(cx));
         let job = archive::start_extract(archive::ExtractRequest {
             archive: self.archive.clone(),
-            dest_dir: self.dest_dir.clone(),
+            dest_dir: dir.clone(),
             name,
             password: self.password(cx),
             limits: Limits::default(),
         });
-        let (dir, ws) = (self.dest_dir.clone(), self.workspace.clone());
+        let ws = self.workspace.clone();
         watch_job(self, job, "Extracted", dir, ws, window, cx);
     }
 }
@@ -442,6 +684,7 @@ impl Render for ExtractArchiveView {
         self.own_dialog.close_if_pending(window, cx);
         let p = palette(cx);
         let running = self.job.is_some();
+        DestField::set_running(self.ask.as_ref(), running, cx);
         let count = self.entries().len();
         let total: u64 = self.entries().iter().filter_map(|e| e.size).sum();
         let list = uniform_list(
@@ -511,9 +754,20 @@ impl Render for ExtractArchiveView {
             )
             .child(div().text_xs().text_color(if listing_failed { p.danger } else { p.muted }).child(status))
             .child(field("Extract into a new folder named", Input::new(&self.name).disabled(running)))
-            .child(
-                div().text_xs().text_color(p.muted).child(format!("in {} (a free name is chosen if it exists)", self.dest_dir.display())),
-            )
+            .map(|d| match &self.ask {
+                Some(f) => d.child(f.clone()).child(
+                    div()
+                        .text_xs()
+                        .text_color(p.muted)
+                        .child(format!("A new folder named \"{}\" is created here.", self.name.read(cx).value().trim())),
+                ),
+                None => d.child(
+                    div()
+                        .text_xs()
+                        .text_color(p.muted)
+                        .child(format!("in {} (a free name is chosen if it exists)", self.dest_dir.display())),
+                ),
+            })
             .when(self.needs_password, |d| {
                 d.child(field(
                     "Password",
@@ -547,7 +801,7 @@ impl Render for ExtractArchiveView {
                             Button::new("arc-extract")
                                 .primary()
                                 .label("Extract")
-                                .disabled(self.format.is_none())
+                                .disabled(self.format.is_none() || self.ask.as_ref().is_some_and(|f| !f.read(cx).is_valid(cx)))
                                 .on_click(cx.listener(|v, _, window, cx| v.extract(window, cx))),
                         )
                     }),

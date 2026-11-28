@@ -8370,6 +8370,7 @@ dependencies = [
  "ammonia",
  "async-channel",
  "blake3",
+ "block2 0.6.2",
  "csv",
  "flate2",
  "imagesize 0.14.0",

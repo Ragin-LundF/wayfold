@@ -83,6 +83,8 @@ pub struct Tab {
     pub cursor: Option<PathBuf>,
     /// Bumped on every navigation; worker results carrying an older value are discarded.
     pub generation: u64,
+    /// `location` with symlinks resolved, filled off the UI thread after each navigation (T20).
+    pub resolved_location: Option<PathBuf>,
 }
 
 impl Tab {
@@ -99,6 +101,7 @@ impl Tab {
             anchor: None,
             cursor: None,
             generation: next_id(),
+            resolved_location: None,
         }
     }
 
@@ -145,6 +148,7 @@ impl Tab {
             self.selection.insert(s);
         }
         self.generation = next_id();
+        self.resolved_location = None;
     }
 
     /// Plain click / keyboard move: select exactly one.

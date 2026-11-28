@@ -18,7 +18,7 @@ trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null; rm -rf "$scratch"' EXIT
 
 for run in $(seq "$runs"); do
   log="$scratch/run$run.log"
-  WAYFOLD_DATA_DIR="$scratch/data$run" WAYFOLD_LOG=info target/release/wayfold 2>"$log" &
+  WAYFOLD_DATA_DIR="$scratch/data$run" WAYFOLD_LOG=info target/release/WayFold 2>"$log" &
   pid=$!
   for _ in $(seq 100); do grep -q "first frame" "$log" && break; sleep 0.1; done
   # tracing colors its fields, so strip ANSI codes before parsing

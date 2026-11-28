@@ -1,9 +1,17 @@
-//! Settings dialog (spec 09, T5). One section, "Default file manager"; later sections stack below it.
+//! Settings dialog (spec 10, T3): tabs General, Browser, Compression, Appearance. General holds the
+//! start folder (T6) and the "Default file manager" section of spec 09 (T5); the other sections live in
+//! `settings_tabs`.
 
+use crate::app::settings_model::Settings;
+use crate::app::state::resolve_input;
 use crate::ui::fileops::footer;
+use crate::ui::settings_tabs;
 use crate::ui::theme::palette;
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::InputState;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -12,13 +20,14 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 use wayfold_core::platform::FINDER_APP;
+use wayfold_core::pool;
 
 /// LaunchServices applies the change asynchronously; the handler is read again after this wait.
 const APPLY_WAIT: Duration = Duration::from_secs(1);
 const COPIED_FOR: Duration = Duration::from_secs(2);
 const RESTORE_COMMAND: &str = "duti -s com.apple.finder public.folder all";
-const HELP_BODY: &str = "Wayfold opens the folders that other apps open. Finder still handles open and save dialogs, the Dock, the Desktop and some \"Show in Finder\" calls from other apps.";
-const NO_BUNDLE_REASON: &str = "Only the installed Wayfold.app can become the default; this copy does not run from an app bundle.";
+const HELP_BODY: &str = "WayFold opens the folders that other apps open. Finder still handles open and save dialogs, the Dock, the Desktop and some \"Show in Finder\" calls from other apps.";
+const NO_BUNDLE_REASON: &str = "Only the installed WayFold.app can become the default; this copy does not run from an app bundle.";
 pub(crate) const LABEL_PENDING: &str = "Applying the change, please wait.";
 pub(crate) const LABEL_COPY: &str = "Copy the Terminal command to go back to Finder";
 
@@ -27,7 +36,7 @@ pub(crate) const LABEL_COPY: &str = "Copy the Terminal command to go back to Fin
 pub struct HandlerIo {
     pub read: Rc<dyn Fn() -> Option<PathBuf>>,
     pub write: Rc<dyn Fn(&Path)>,
-    /// Wayfold's own .app; `None` outside a bundle (cargo run), where LaunchServices cannot use it.
+    /// WayFold's own .app; `None` outside a bundle (cargo run), where LaunchServices cannot use it.
     pub own_bundle: Option<PathBuf>,
 }
 
@@ -62,7 +71,7 @@ pub(crate) fn use_test_handler_io(io: Option<HandlerIo>) {
     TEST_IO.with(|t| *t.borrow_mut() = io);
 }
 
-/// The .app that contains `exe` (…/Wayfold.app/Contents/MacOS/wayfold).
+/// The .app that contains `exe` (…/WayFold.app/Contents/MacOS/WayFold).
 pub(crate) fn bundle_of(exe: &Path) -> Option<PathBuf> {
     let macos = exe.parent()?;
     let contents = macos.parent()?;
@@ -76,11 +85,11 @@ pub(crate) fn app_name(app: Option<&Path>) -> String {
     app.and_then(Path::file_stem).map_or_else(|| "an unknown app".to_string(), |s| s.to_string_lossy().into_owned())
 }
 
-/// Also true for Finder duplicates such as "Wayfold 2.app", so Restore never stores a copy of
-/// Wayfold as the app to go back to (self-loop rule).
-/// shortcut: matches by name prefix; compare bundle ids if another app ever starts with "Wayfold".
+/// Also true for Finder duplicates such as "WayFold 2.app" and for bundles from before the rename
+/// ("Wayfold.app"), so Restore never stores a copy of WayFold as the app to go back to (self-loop rule).
+/// shortcut: matches by name prefix; compare bundle ids if another app ever starts with "WayFold".
 fn is_wayfold(app: Option<&Path>) -> bool {
-    app.and_then(Path::file_stem).is_some_and(|s| s.to_string_lossy().starts_with("Wayfold"))
+    app.and_then(Path::file_stem).is_some_and(|s| s.to_string_lossy().to_lowercase().starts_with("wayfold"))
 }
 
 fn restore_target(previous: Option<&Path>) -> PathBuf {
@@ -88,11 +97,11 @@ fn restore_target(previous: Option<&Path>) -> PathBuf {
 }
 
 pub(crate) fn label_make(current: &str) -> String {
-    format!("Make Wayfold the default file manager. Folders currently open in {current}.")
+    format!("Make WayFold the default file manager. Folders currently open in {current}.")
 }
 
 pub(crate) fn label_restore(previous: &str) -> String {
-    format!("Restore {previous} as the default file manager. Folders currently open in Wayfold.")
+    format!("Restore {previous} as the default file manager. Folders currently open in WayFold.")
 }
 
 pub(crate) fn label_help_toggle(expanded: bool) -> &'static str {
@@ -122,14 +131,14 @@ pub(crate) fn handler_row(handler: Option<&Path>, previous: Option<&Path>, pendi
     let (button, button_label) = match (pending, restoring) {
         (true, _) => ("Applying…".to_string(), LABEL_PENDING.to_string()),
         (false, true) => (format!("Restore {previous_name}"), label_restore(&previous_name)),
-        (false, false) => ("Make Wayfold the default".to_string(), label_make(&current)),
+        (false, false) => ("Make WayFold the default".to_string(), label_make(&current)),
     };
     let failure = (failed && !pending).then(|| {
         if restoring {
-            "Nothing changed. Folders still open in Wayfold. Use the Terminal line below.".to_string()
+            "Nothing changed. Folders still open in WayFold. Use the Terminal line below.".to_string()
         } else {
             format!(
-                "Nothing changed. Folders still open in {current}. Wayfold must be in /Applications and opened once. See \"About this setting\" for a Terminal fix."
+                "Nothing changed. Folders still open in {current}. WayFold must be in /Applications and opened once. See \"About this setting\" for a Terminal fix."
             )
         }
     });
@@ -145,7 +154,66 @@ pub(crate) fn handler_row(handler: Option<&Path>, previous: Option<&Path>, pendi
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SettingsTab {
+    #[default]
+    General,
+    Browser,
+    Compression,
+    Appearance,
+}
+
+impl SettingsTab {
+    const ALL: [Self; 4] = [Self::General, Self::Browser, Self::Compression, Self::Appearance];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Browser => "Browser",
+            Self::Compression => "Compression",
+            Self::Appearance => "Appearance",
+        }
+    }
+
+    fn step(self, by: isize) -> Self {
+        let n = Self::ALL.len() as isize;
+        Self::ALL[(self as isize + by).rem_euclid(n) as usize]
+    }
+}
+
+pub(crate) fn label_tab(tab: SettingsTab) -> String {
+    format!("{} settings", tab.title())
+}
+
+/// The tab a key press switches to: Cmd+1..4 anywhere in the dialog; Left/Right (wrapping),
+/// Home and End only while the tab strip has focus, where the strip moves its focus the same way.
+fn tab_for_key(current: SettingsTab, key: &Keystroke, in_strip: bool) -> Option<SettingsTab> {
+    let m = &key.modifiers;
+    if m.platform && !m.control && !m.alt && !m.shift {
+        let n: usize = key.key.parse().ok()?;
+        return SettingsTab::ALL.get(n.checked_sub(1)?).copied();
+    }
+    if m.modified() || !in_strip {
+        return None;
+    }
+    match key.key.as_str() {
+        "left" => Some(current.step(-1)),
+        "right" => Some(current.step(1)),
+        "home" => Some(SettingsTab::General),
+        "end" => Some(SettingsTab::Appearance),
+        _ => None,
+    }
+}
+
+/// The tab used last in this run; Cmd+, opens on it (not saved to disk).
+struct LastTab(SettingsTab);
+impl Global for LastTab {}
+
 pub struct SettingsView {
+    tab: SettingsTab,
+    /// Contains the tabs' own focus handles: arrows switch tabs only while one of them has focus.
+    tab_strip: FocusHandle,
+    done_focus: FocusHandle,
     io: HandlerIo,
     workspace: WeakEntity<Workspace>,
     handler: Option<PathBuf>,
@@ -156,6 +224,16 @@ pub struct SettingsView {
     copied: bool,
     /// Shared by the make and restore buttons, so focus stays on the row when one replaces the other.
     action_focus: FocusHandle,
+    start_input: Entity<InputState>,
+    home: PathBuf,
+    /// The last checked start folder text does not name a folder.
+    start_missing: bool,
+    _start_check: Task<()>,
+    _start_observe: Subscription,
+    body_scroll: ScrollHandle,
+    /// One per body section, by position: focus entering a section scrolls it into view.
+    section_focus: Vec<FocusHandle>,
+    focused_section: Option<usize>,
 }
 
 /// Opens Settings (Cmd+,). Focus starts on Done: a focused button also fires on Return, and Return
@@ -166,35 +244,112 @@ pub fn open_settings(w: &mut Workspace, window: &mut Window, cx: &mut Context<Wo
     let workspace = cx.entity().downgrade();
     let action_focus = cx.focus_handle();
     let done_focus = cx.focus_handle();
-    let view = cx.new(|_| SettingsView {
-        handler: (io.read)(),
-        io,
-        workspace,
-        previous,
-        pending: false,
-        failed: false,
-        help_open: false,
-        copied: false,
-        action_focus: action_focus.clone(),
+    let start_text = cx.global::<Settings>().start_folder.clone();
+    let start_input = cx.new(|cx| InputState::new(window, cx).default_value(start_text.clone()));
+    let home = w.home.clone();
+    let view = cx.new(|cx| {
+        // Observed, not subscribed: the folder picker sets the text without an input event.
+        let start_observe = cx.observe(&start_input, |v: &mut SettingsView, _, cx| v.on_start_text(cx));
+        let mut view = SettingsView {
+            tab: cx.try_global::<LastTab>().map(|t| t.0).unwrap_or_default(),
+            tab_strip: cx.focus_handle(),
+            done_focus: done_focus.clone(),
+            handler: (io.read)(),
+            io,
+            workspace,
+            previous,
+            pending: false,
+            failed: false,
+            help_open: false,
+            copied: false,
+            action_focus: action_focus.clone(),
+            start_input,
+            home,
+            start_missing: false,
+            _start_check: Task::ready(()),
+            _start_observe: start_observe,
+            body_scroll: ScrollHandle::new(),
+            section_focus: Vec::new(),
+            focused_section: None,
+        };
+        view.check_start_folder(start_text, cx);
+        view
     });
     #[cfg(test)]
     {
         w.dialog_view = Some(AnyView::from(view.clone()).downgrade());
     }
     let first = Cell::new(true);
+    // Done lives in the view, not the dialog footer: Cmd+1..4 must reach the view from it.
     window.open_dialog(cx, move |dialog, window, cx| {
         if first.replace(false) {
             done_focus.focus(window, cx);
         }
-        dialog.title("Settings").w(px(560.)).child(view.clone()).footer(
-            footer(cx).child(
-                Button::new("settings-done").track_focus(&done_focus).label("Done").on_click(|_, window, cx| window.close_dialog(cx)),
-            ),
-        )
+        dialog.title("Settings").w(px(640.)).child(view.clone())
     });
 }
 
 impl SettingsView {
+    fn select(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        self.tab = tab;
+        cx.set_global(LastTab(tab));
+        cx.notify();
+    }
+
+    /// Scrolls the body section holding focus into view when focus moves into another section.
+    /// Checked at render: every focus change redraws the window.
+    fn follow_focus(&mut self, sections: usize, window: &Window, cx: &mut Context<Self>) {
+        while self.section_focus.len() < sections {
+            self.section_focus.push(cx.focus_handle());
+        }
+        let focused = self.section_focus[..sections].iter().position(|h| h.contains_focused(window, cx));
+        if focused != self.focused_section
+            && let Some(ix) = focused
+        {
+            // shortcut: a section taller than the body shows its top, not the focused control; fine while controls lead their sections.
+            self.body_scroll.scroll_to_item(ix);
+        }
+        self.focused_section = focused;
+    }
+
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = tab_for_key(self.tab, &event.keystroke, self.tab_strip.contains_focused(window, cx)) {
+            self.select(tab, cx);
+        }
+    }
+
+    /// Saves a changed start folder at once (R2) and checks it; cursor blinks also notify, so an
+    /// unchanged text is ignored.
+    fn on_start_text(&mut self, cx: &mut Context<Self>) {
+        let text = self.start_input.read(cx).value().to_string();
+        if cx.global::<Settings>().start_folder == text {
+            return;
+        }
+        Settings::update(cx, |s| s.start_folder = text.clone());
+        self.check_start_folder(text, cx);
+    }
+
+    /// Off the UI thread: the path may sit on a slow network volume. An invalid folder is still
+    /// saved, as the start falls back to home (R5).
+    fn check_start_folder(&mut self, text: String, cx: &mut Context<Self>) {
+        // An empty field would resolve to home and look valid, yet names no folder.
+        if text.trim().is_empty() {
+            self._start_check = Task::ready(());
+            self.start_missing = true;
+            cx.notify();
+            return;
+        }
+        let dir = resolve_input(&text, &self.home, &self.home);
+        let is_dir = pool::for_path(&dir).run(move || dir.is_dir());
+        self._start_check = cx.spawn(async move |this, cx| {
+            let Some(is_dir) = is_dir.await else { return };
+            let _ = this.update(cx, |v, cx| {
+                v.start_missing = !is_dir;
+                cx.notify();
+            });
+        });
+    }
+
     fn row(&self) -> HandlerRow {
         handler_row(self.handler.as_deref(), self.previous.as_deref(), self.pending, self.failed, self.io.own_bundle.is_some())
     }
@@ -240,14 +395,13 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Stores the current handler so Restore returns to it; never Wayfold itself (self-loop rule).
+    /// Stores the current handler so Restore returns to it; never WayFold itself (self-loop rule).
     fn remember_previous(&mut self, cx: &mut Context<Self>) {
         // Prefs are JSON: a non-UTF-8 path would fail the whole prefs save.
         let Some(current) = self.handler.clone().filter(|h| !is_wayfold(Some(h)) && h.to_str().is_some()) else { return };
         self.previous = Some(current.clone());
-        let _ = self.workspace.update(cx, |w, _| {
-            w.prefs.previous_folder_handler = Some(current);
-            w.save_session();
+        let _ = self.workspace.update(cx, |w, cx| {
+            w.update_prefs(cx, |p| p.previous_folder_handler = Some(current));
         });
     }
 
@@ -267,7 +421,7 @@ impl SettingsView {
 
     fn help(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
-        v_flex().gap_2().pl_4().text_sm().text_color(p.muted).child(HELP_BODY).child("If Wayfold ever breaks, run this in Terminal:").child(
+        v_flex().gap_2().pl_4().text_sm().text_color(p.muted).child(HELP_BODY).child("If WayFold ever breaks, run this in Terminal:").child(
             h_flex()
                 .gap_2()
                 .child(
@@ -293,12 +447,63 @@ impl SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tabs = TabBar::new("settings-tabs")
+            .underline()
+            .selected_index(self.tab as usize)
+            .children(SettingsTab::ALL.map(|t| Tab::new().label(t.title()).aria_label(label_tab(t))))
+            .on_click(cx.listener(|v, ix: &usize, _, cx| v.select(SettingsTab::ALL[*ix], cx)));
+        let sections = match self.tab {
+            SettingsTab::General => vec![
+                settings_tabs::start_section(&self.start_input, self.start_missing, cx).into_any_element(),
+                self.render_default_manager(cx).into_any_element(),
+                settings_tabs::sidebar_section(cx).into_any_element(),
+                settings_tabs::terminal_section(cx).into_any_element(),
+            ],
+            SettingsTab::Browser => settings_tabs::browser_tab(cx),
+            SettingsTab::Appearance => settings_tabs::appearance_tab(cx),
+            SettingsTab::Compression => settings_tabs::compression_tab(cx),
+        };
+        self.follow_focus(sections.len(), window, cx);
+        let sections: Vec<_> =
+            sections.into_iter().zip(&self.section_focus).map(|(section, focus)| div().track_focus(focus).child(section)).collect();
+        // Capture phase: the strip stops the arrow keys after moving its focus.
+        v_flex()
+            .capture_key_down(cx.listener(Self::on_key))
+            .child(div().track_focus(&self.tab_strip).child(tabs))
+            // Large text or a big terminal sample can outgrow the fixed height: the body scrolls, the frame stays.
+            .child(
+                div()
+                    .relative()
+                    .h(px(360.))
+                    .child(
+                        v_flex()
+                            .id("settings-body")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.body_scroll)
+                            .pt_4()
+                            .children(sections),
+                    )
+                    .vertical_scrollbar(&self.body_scroll),
+            )
+            .child(footer(cx).child(
+                Button::new("settings-done").track_focus(&self.done_focus).label("Done").on_click(|_, window, cx| window.close_dialog(cx)),
+            ))
+    }
+}
+
+impl SettingsView {
+    fn render_default_manager(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         let row = self.row();
         let help_open = self.help_open;
         v_flex()
             .gap_2()
+            .mt_4()
+            .pt_4()
+            .border_t_1()
+            .border_color(p.line)
             .child(div().text_sm().font_weight(FontWeight::BOLD).child("Default file manager"))
             .child(
                 h_flex()
@@ -349,5 +554,17 @@ impl SettingsView {
 
     pub(crate) fn help_open(&self) -> bool {
         self.help_open
+    }
+
+    pub(crate) fn tab(&self) -> SettingsTab {
+        self.tab
+    }
+
+    pub(crate) fn start_input(&self) -> Entity<InputState> {
+        self.start_input.clone()
+    }
+
+    pub(crate) fn start_missing(&self) -> bool {
+        self.start_missing
     }
 }

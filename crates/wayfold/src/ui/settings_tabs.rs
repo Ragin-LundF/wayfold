@@ -1,0 +1,315 @@
+//! Settings tabs Browser, Compression and Appearance, and General's start, network and terminal sections
+//! (spec 10, T4-T7, T10). Every control writes the `Settings` global at once (R2); the dialog re-renders from it.
+
+use crate::app::settings_model::{
+    DEFAULT_TERMINAL_FONT_SIZE, Destination, FolderClick, MAX_TERMINAL_FONT_SIZE, MIN_TERMINAL_FONT_SIZE, Settings, StartMode, UiSize,
+};
+use crate::terminal_view::app_terminal_font;
+use crate::ui::fileops::{Segment, segmented};
+use crate::ui::theme::{self, palette};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::{Disableable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use wayfold_core::fs::{SizeBase, format_size_with};
+
+const START_MODES: [Segment<StartMode>; 3] = [
+    ("settings-start-session", "Last session", StartMode::LastSession),
+    ("settings-start-home", "Home folder", StartMode::Home),
+    ("settings-start-folder", "A folder", StartMode::Folder),
+];
+const FOLDER_CLICKS: [Segment<FolderClick>; 2] = [
+    ("settings-folder-tab", "Open in New Tab", FolderClick::NewTab),
+    ("settings-folder-window", "Open in New Window", FolderClick::NewWindow),
+];
+const SIZE_BASES: [Segment<SizeBase>; 2] =
+    [("settings-size-decimal", "1000: KB, MB, GB", SizeBase::Decimal), ("settings-size-binary", "1024: KiB, MiB, GiB", SizeBase::Binary)];
+const THEMES: [Segment<bool>; 2] = [("settings-theme-dark", "Dark", false), ("settings-theme-light", "Light", true)];
+const UI_SIZES: [Segment<UiSize>; 3] = [
+    ("settings-ui-small", "Small", UiSize::Small),
+    ("settings-ui-default", "Default", UiSize::Standard),
+    ("settings-ui-large", "Large", UiSize::Large),
+];
+const ARCHIVE_DESTINATIONS: [Segment<Destination>; 2] =
+    [("settings-archive-same", "Same folder", Destination::SameFolder), ("settings-archive-ask", "Ask each time", Destination::Ask)];
+const EXTRACT_DESTINATIONS: [Segment<Destination>; 2] =
+    [("settings-extract-same", "Same folder", Destination::SameFolder), ("settings-extract-ask", "Ask each time", Destination::Ask)];
+const SIZE_EXAMPLE_BYTES: u64 = 1_500_000;
+pub(crate) const LABEL_TERMINAL_RESET: &str = "Reset terminal text size to 12 points";
+pub(crate) const LABEL_START: &str = "When WayFold starts";
+pub(crate) const START_FOLDER_MISSING: &str = "⚠ This folder does not exist. WayFold will open your home folder.";
+pub(crate) const LABEL_FOLDER_CLICK: &str = "Right-click on a folder, extra menu item";
+pub(crate) const LABEL_SIZE_BASE: &str = "File size units";
+pub(crate) const LABEL_THEME: &str = "Theme";
+pub(crate) const LABEL_UI_SIZE: &str = "Interface text size";
+pub(crate) const LABEL_TERMINAL_FONT: &str = "Terminal font size";
+const LABEL_ARCHIVE_DESTINATION: &str = "Where new archives go";
+const LABEL_EXTRACT_DESTINATION: &str = "Where expanded archives go";
+
+/// The live preview line under the size units (Design T1).
+pub(crate) fn size_example(base: SizeBase) -> String {
+    format!("1,500,000 bytes shows as {}", format_size_with(SIZE_EXAMPLE_BYTES, base))
+}
+
+pub(crate) fn label_terminal_smaller(size: u8) -> String {
+    let end = if size <= MIN_TERMINAL_FONT_SIZE { ", smallest" } else { "" };
+    format!("Make terminal text smaller, now {size} points{end}")
+}
+
+pub(crate) fn label_terminal_larger(size: u8) -> String {
+    let end = if size >= MAX_TERMINAL_FONT_SIZE { ", largest" } else { "" };
+    format!("Make terminal text larger, now {size} points{end}")
+}
+
+/// A titled block; every block after the first is set off by a divider line.
+fn section(title: &'static str, first: bool, cx: &App) -> Div {
+    let p = palette(cx);
+    v_flex()
+        .gap_2()
+        .when(!first, |d| d.mt_4().pt_4().border_t_1().border_color(p.line))
+        .child(div().text_sm().font_weight(FontWeight::BOLD).child(title))
+}
+
+/// Names a button group for screen readers; the visible section title is not tied to it.
+fn group(label: &'static str, buttons: impl IntoElement) -> Stateful<Div> {
+    h_flex().id(label).role(Role::Group).aria_label(label).child(buttons)
+}
+
+fn hint(text: impl Into<SharedString>, cx: &App) -> Div {
+    div().text_sm().text_color(palette(cx).muted).child(text.into())
+}
+
+/// General tab, first section (spec 10, R5). The folder row shows only for "A folder"; `missing` is
+/// the answer of the last folder check, made by the dialog whenever the text changes.
+pub(crate) fn start_section(input: &Entity<InputState>, missing: bool, cx: &App) -> impl IntoElement {
+    let mode = cx.global::<Settings>().start;
+    let modes = segmented("settings-start", &START_MODES, mode, |_| false, cx, |m, _, cx| Settings::update(cx, |s| s.start = *m));
+    let input = input.clone();
+    section(LABEL_START, true, cx).child(group(LABEL_START, modes)).when(mode == StartMode::Folder, |d| {
+        d.child(
+            h_flex()
+                .gap_2()
+                .child(div().text_sm().child("Folder"))
+                .child(div().flex_1().child(Input::new(&input).aria_label("Start folder")))
+                .child(
+                    Button::new("settings-start-choose")
+                        .label("Choose…")
+                        .accessibility_label("Choose the start folder")
+                        .on_click(move |_, window, cx| choose_folder(input.clone(), window, cx)),
+                ),
+        )
+        .when(missing, |d| d.child(div().text_sm().text_color(palette(cx).warning).child(START_FOLDER_MISSING)))
+    })
+}
+
+/// Puts the folder picked in the system folder picker into `input`.
+fn choose_folder(input: Entity<InputState>, window: &mut Window, cx: &mut App) {
+    let picked = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
+    window
+        .spawn(cx, async move |cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let Some(dir) = paths.into_iter().next() else { return };
+            let _ = input.update_in(cx, |i, window, cx| i.set_value(dir.display().to_string(), window, cx));
+        })
+        .detach();
+}
+
+pub(crate) fn browser_tab(cx: &App) -> Vec<AnyElement> {
+    let settings = cx.global::<Settings>();
+    let folder_click = segmented(
+        "settings-folder-click",
+        &FOLDER_CLICKS,
+        settings.folder_click,
+        |_| false,
+        cx,
+        |click, _, cx| Settings::update(cx, |s| s.folder_click = *click),
+    );
+    let size_base = segmented(
+        "settings-size-base",
+        &SIZE_BASES,
+        settings.size_base,
+        |_| false,
+        cx,
+        |base, _, cx| Settings::update(cx, |s| s.size_base = *base),
+    );
+    vec![
+        section("Right-click on a folder", true, cx)
+            .child(h_flex().gap_2().child(div().text_sm().child("Extra menu item:")).child(group(LABEL_FOLDER_CLICK, folder_click)))
+            .child(hint("\"Open\" still opens the folder in the same tab.", cx))
+            .into_any_element(),
+        section("File size units", false, cx)
+            .child(group(LABEL_SIZE_BASE, size_base))
+            .child(hint(size_example(settings.size_base), cx))
+            .into_any_element(),
+    ]
+}
+
+/// General tab: what the sidebar shows (spec 10 R7, T18).
+pub(crate) fn sidebar_section(cx: &App) -> impl IntoElement {
+    let settings = cx.global::<Settings>();
+    section("Sidebar", false, cx)
+        .child(
+            Checkbox::new("settings-recent-folders")
+                .label("Show recent folders in the sidebar")
+                .checked(settings.show_recent_folders)
+                .on_click(|checked, _, cx| Settings::update(cx, |s| s.show_recent_folders = *checked)),
+        )
+        .child(
+            Checkbox::new("settings-network-devices")
+                .label("Show network devices in the sidebar")
+                .checked(settings.show_network_devices)
+                .on_click(|checked, _, cx| Settings::update(cx, |s| s.show_network_devices = *checked)),
+        )
+        .child(hint("Finds Macs, NAS and other servers on your network.", cx))
+}
+
+/// General tab, last section (spec 10 R8): the same opt-in as the palette command and the terminal
+/// header's "Turn on folder sync".
+pub(crate) fn terminal_section(cx: &App) -> impl IntoElement {
+    let on = cx.global::<Settings>().shell_integration;
+    section("Terminal", false, cx)
+        .child(
+            Checkbox::new("settings-shell-integration")
+                .label("Folder sync (shell integration)")
+                .checked(on)
+                .on_click(|checked, _, cx| Settings::update(cx, |s| s.shell_integration = *checked)),
+        )
+        .child(hint("The terminal follows the folder you browse.", cx))
+}
+
+pub(crate) fn compression_tab(cx: &App) -> Vec<AnyElement> {
+    let settings = cx.global::<Settings>();
+    let (archive_to, extract_to) = (settings.archive_destination, settings.extract_destination);
+    let archive = segmented(
+        "settings-archive-destination",
+        &ARCHIVE_DESTINATIONS,
+        archive_to,
+        |_| false,
+        cx,
+        |d, _, cx| Settings::update(cx, |s| s.archive_destination = *d),
+    );
+    let extract = segmented(
+        "settings-extract-destination",
+        &EXTRACT_DESTINATIONS,
+        extract_to,
+        |_| false,
+        cx,
+        |d, _, cx| Settings::update(cx, |s| s.extract_destination = *d),
+    );
+    vec![
+        section("When compressing", true, cx)
+            .child(
+                Checkbox::new("settings-exclude-hidden")
+                    .label("Skip hidden files and folders")
+                    .checked(settings.exclude_hidden)
+                    .on_click(|checked, _, cx| Settings::update(cx, |s| s.exclude_hidden = *checked)),
+            )
+            .child(hint(
+                "Names that start with a dot, such as .git and .DS_Store, are left out of folders. Items you select yourself are always kept.",
+                cx,
+            ))
+            .into_any_element(),
+        section(LABEL_ARCHIVE_DESTINATION, false, cx)
+            .child(group(LABEL_ARCHIVE_DESTINATION, archive))
+            .child(hint(
+                match archive_to {
+                    Destination::SameFolder => "The archive is saved in the folder you are viewing.",
+                    Destination::Ask => "Each time, you choose the folder in the Create Archive window.",
+                },
+                cx,
+            ))
+            .into_any_element(),
+        section(LABEL_EXTRACT_DESTINATION, false, cx)
+            .child(group(LABEL_EXTRACT_DESTINATION, extract))
+            .child(hint(
+                match extract_to {
+                    Destination::SameFolder => "Contents go into a new folder named after the archive, in the folder you are viewing.",
+                    Destination::Ask => "Each time, you choose the folder in the Extract Archive window.",
+                },
+                cx,
+            ))
+            .into_any_element(),
+    ]
+}
+
+pub(crate) fn appearance_tab(cx: &App) -> Vec<AnyElement> {
+    let settings = cx.global::<Settings>();
+    let theme = segmented(
+        "settings-theme",
+        &THEMES,
+        settings.light_theme,
+        |_| false,
+        cx,
+        |light, _, cx| {
+            Settings::update(cx, |s| s.light_theme = *light);
+            theme::apply(cx);
+        },
+    );
+    let ui_size = segmented(
+        "settings-ui-size",
+        &UI_SIZES,
+        settings.ui_size,
+        |_| false,
+        cx,
+        |size, _, cx| {
+            Settings::update(cx, |s| s.ui_size = *size);
+            theme::apply(cx);
+        },
+    );
+    vec![
+        section("Theme", true, cx).child(group(LABEL_THEME, theme)).into_any_element(),
+        section("Interface text size", false, cx)
+            .child(group(LABEL_UI_SIZE, ui_size))
+            .child(hint("Changes names, menus and labels in every part of WayFold.", cx))
+            .into_any_element(),
+        terminal_font_section(settings.terminal_font_size(), cx).into_any_element(),
+    ]
+}
+
+fn set_terminal_font_size(size: u8, cx: &mut App) {
+    Settings::update(cx, |s| s.terminal_font_size = size.clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE));
+}
+
+fn terminal_font_section(size: u8, cx: &App) -> impl IntoElement {
+    let p = palette(cx);
+    let stepper = h_flex()
+        .gap_2()
+        .items_center()
+        .child(
+            Button::new("settings-terminal-smaller")
+                .label("-")
+                .accessibility_label(label_terminal_smaller(size))
+                .disabled(size <= MIN_TERMINAL_FONT_SIZE)
+                .on_click(move |_, _, cx| set_terminal_font_size(size - 1, cx)),
+        )
+        .child(div().text_sm().child(format!("{size} pt")))
+        .child(
+            Button::new("settings-terminal-larger")
+                .label("+")
+                .accessibility_label(label_terminal_larger(size))
+                .disabled(size >= MAX_TERMINAL_FONT_SIZE)
+                .on_click(move |_, _, cx| set_terminal_font_size(size + 1, cx)),
+        )
+        .when(size != DEFAULT_TERMINAL_FONT_SIZE, |d| {
+            d.child(
+                Button::new("settings-terminal-reset")
+                    .label("Reset to 12")
+                    .accessibility_label(LABEL_TERMINAL_RESET)
+                    .on_click(|_, _, cx| set_terminal_font_size(DEFAULT_TERMINAL_FONT_SIZE, cx)),
+            )
+        });
+    let sample = div()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(p.line)
+        .bg(p.control)
+        .text_color(p.text)
+        .font_family(app_terminal_font(cx).family)
+        .text_size(px(f32::from(size)))
+        .child("~/Projects $ ls");
+    section("Terminal font size", false, cx).child(group(LABEL_TERMINAL_FONT, stepper)).child(sample)
+}

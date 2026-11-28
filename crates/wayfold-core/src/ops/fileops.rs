@@ -3,8 +3,8 @@
 use super::journal::{self, HOP_PREFIX, JournalOp, journaled};
 use super::trash::move_to_trash;
 use super::{
-    FileIdentity, ItemOutcome, ItemResult, RenamedItem, TransferHandle, TransferMode, TransferRequest, TrashedItem, UndoAction, identity,
-    next_id, rename_excl, start_transfer, validate_name,
+    CreatedItem, FileIdentity, ItemOutcome, ItemResult, RenamedItem, TransferHandle, TransferMode, TransferRequest, TrashedItem,
+    UndoAction, identity, next_id, rename_excl, start_transfer, validate_name,
 };
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -26,10 +26,10 @@ pub fn create_file(parent: &Path, name: &OsStr) -> io::Result<(PathBuf, UndoActi
 }
 
 /// Creates `link` pointing at `target` (stored as given, relative or absolute).
-pub fn create_symlink(target: &Path, link: &Path) -> io::Result<UndoAction> {
+pub fn create_symlink(target: &Path, link: &Path) -> io::Result<CreatedItem> {
     validate_name(link.file_name().unwrap_or_default()).map_err(|_| io::ErrorKind::InvalidInput)?;
     journaled(JournalOp::Symlink, target, link, || std::os::unix::fs::symlink(target, link))?;
-    created(link)
+    Ok(CreatedItem { path: link.to_path_buf(), identity: identity(link)? })
 }
 
 /// Renames within the same folder. Case-only renames work on case-insensitive volumes.
@@ -94,7 +94,7 @@ fn child(parent: &Path, name: &OsStr) -> io::Result<PathBuf> {
 }
 
 fn created(path: &Path) -> io::Result<UndoAction> {
-    Ok(UndoAction::Created { path: path.to_path_buf(), identity: identity(path)? })
+    Ok(UndoAction::Created(vec![CreatedItem { path: path.to_path_buf(), identity: identity(path)? }]))
 }
 
 /// Renames a set of items in two phases (each to a hop name, then to its target), which

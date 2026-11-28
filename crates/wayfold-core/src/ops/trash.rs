@@ -7,7 +7,7 @@ use std::sync::Mutex;
 static TEST_TRASH: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// Test seam: Move to Trash goes into `dir` instead of the user's Trash; `None` switches back.
-/// Only test code calls this, so a release binary always uses the real Trash.
+/// Only tests and demo mode (`WAYFOLD_DEMO`) call this; otherwise the real Trash is used.
 pub fn use_test_trash(dir: Option<PathBuf>) {
     *TEST_TRASH.lock().unwrap_or_else(|e| e.into_inner()) = dir;
 }

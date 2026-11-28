@@ -3,7 +3,7 @@
 
 use crate::ui::preview::render_preview;
 use crate::ui::theme::{NARROW_W, SIDEBAR_W};
-use crate::ui::workspace::Workspace;
+use crate::ui::workspace::{Prefs, Workspace};
 use gpui_kit::*;
 use std::time::Duration;
 
@@ -35,8 +35,7 @@ impl Workspace {
     /// Switches between side pane and panel window; the mode is saved until switched back.
     pub fn toggle_preview_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let from_panel = self.is_preview_panel(window);
-        self.prefs.preview_window = !self.prefs.preview_window;
-        self.save_session();
+        self.update_prefs(cx, |p| p.preview_window = !p.preview_window);
         self.sync_preview_window(cx);
         if !from_panel {
             // The side pane's mode button may have had focus; arrows must keep moving the cursor.
@@ -59,23 +58,27 @@ impl Workspace {
     }
 
     pub fn resize_side_preview(&mut self, width: f32, viewport_w: f32, cx: &mut Context<Self>) {
-        self.prefs.preview_width = width.clamp(PREVIEW_MIN_W, max_side_preview_width(viewport_w));
-        self.save_session_soon(cx);
+        let width = width.clamp(PREVIEW_MIN_W, max_side_preview_width(viewport_w));
+        self.update_prefs_soon(cx, |p| p.preview_width = width);
         cx.notify();
     }
 
-    /// Saves once the burst of changes (drag moves, panel moves) has paused; a newer call
-    /// replaces the pending save. Survives the mouse being released outside the window.
-    pub fn save_session_soon(&mut self, cx: &mut Context<Self>) {
+    /// `update_prefs` for bursts of changes (drag moves, panel moves): shared at once, saved once
+    /// the burst has paused; a newer call replaces the pending save. Survives the mouse being
+    /// released outside the window; closing the window or quitting saves at once.
+    pub fn update_prefs_soon(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Prefs)) {
+        change(&mut self.prefs);
+        // Shared at once, so another window's save in the meantime cannot drop this change.
+        cx.set_global(self.prefs.clone());
         self.pending_save = Some(cx.spawn(async move |ws, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
-            ws.update(cx, |w, _| w.save_session()).ok();
+            ws.update(cx, |w, cx| w.save_session(cx)).ok();
         }));
     }
 
     /// Opens or closes the panel window to match `preview_open` and the saved mode. Deferred:
     /// opening draws the panel at once, and its render reads this workspace.
-    fn sync_preview_window(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_preview_window(&mut self, cx: &mut Context<Self>) {
         let wanted = self.preview_open && self.prefs.preview_window;
         if !wanted && let Some(panel) = self.preview_window.take() {
             cx.defer(move |cx| {
@@ -149,9 +152,10 @@ impl PreviewPanel {
                 let saved = [b.origin.x, b.origin.y, b.size.width, b.size.height].map(|v| v.to_f64() as f32);
                 let display = window.display(cx).map(|d| u64::from(d.id()));
                 weak.update(cx, |w, cx| {
-                    w.prefs.preview_window_bounds = Some(saved);
-                    w.prefs.preview_window_display = display;
-                    w.save_session_soon(cx);
+                    w.update_prefs_soon(cx, |p| {
+                        p.preview_window_bounds = Some(saved);
+                        p.preview_window_display = display;
+                    });
                 })
                 .ok();
             }),
@@ -162,7 +166,7 @@ impl PreviewPanel {
                         if w.preview_window == Some(own) {
                             w.preview_window = None;
                             w.preview_open = false;
-                            w.save_session();
+                            w.save_session(cx);
                             cx.notify();
                         }
                     })

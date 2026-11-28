@@ -1,18 +1,19 @@
 //! Window chrome: toolbar, sidebar, status bar, optional panels and the overall layout.
 
 use crate::app::actions::*;
+use crate::app::settings_model::{Settings, SidebarSection};
 use crate::app::state::*;
-use crate::ui::browser::{icon, render_pane};
+use crate::ui::browser::{DragPreview, icon, render_pane};
 use crate::ui::theme::{NARROW_W, Palette, SIDEBAR_W, STATUS_H, TERMINAL_H, TOOLBAR_H, palette};
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use wayfold_core::fs::format_size;
 
 pub fn render_workspace(w: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
@@ -42,7 +43,7 @@ pub fn render_workspace(w: &mut Workspace, window: &mut Window, cx: &mut Context
         .size_full()
         .bg(p.canvas)
         .text_color(p.text)
-        .text_size(px(13.))
+        .text_size(rems(1.))
         .key_context(WORKSPACE)
         .child(render_toolbar(w, cx))
         .child(
@@ -119,7 +120,7 @@ fn render_toolbar(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElemen
             .text_sm()
             .truncate()
             .cursor_text()
-            .child(SharedString::from(tab.location.display().to_string()))
+            .child(SharedString::from(crate::demo::shown_path(&tab.location)))
             .on_click(cx.listener(|w, _, window, cx| w.start_path_edit(window, cx)))
             .into_any_element()
     };
@@ -239,11 +240,7 @@ pub(crate) fn label_remove_favorite(name: &str) -> String {
     format!("Remove {name} from Favorites")
 }
 
-fn sidebar_heading(p: &Palette, label: &'static str) -> impl IntoElement {
-    div().mt_3().mb_1().px_2().text_xs().text_color(p.muted).child(label)
-}
-
-fn sidebar_item(id: SharedString, ico: Icon, label: SharedString, on: bool, p: &Palette) -> Stateful<Div> {
+pub(crate) fn sidebar_item(id: SharedString, ico: Icon, label: SharedString, on: bool, p: &Palette) -> Stateful<Div> {
     h_flex()
         .id(id)
         .role(Role::Button)
@@ -262,21 +259,85 @@ fn sidebar_item(id: SharedString, ico: Icon, label: SharedString, on: bool, p: &
 
 use gpui_kit::component::Icon;
 
+/// Accessible name of a sidebar section heading (T19).
+pub(crate) fn label_section_heading(section: SidebarSection, collapsed: bool) -> String {
+    format!("{}, section, {}. Option Up or Down to move.", section.name(), if collapsed { "collapsed" } else { "expanded" })
+}
+
+/// Drag payload of a sidebar section heading.
+struct SectionDrag(SidebarSection);
+
+/// A section heading: a click (or Space/Return when focused) collapses or expands the section;
+/// right-click or Option+Up/Down on the focused heading moves it among the shown sections, the
+/// alternatives to dragging the heading onto another section (T19).
+fn sidebar_heading(
+    section: SidebarSection,
+    collapsed: bool,
+    prev: Option<SidebarSection>,
+    next: Option<SidebarSection>,
+    p: &Palette,
+) -> impl IntoElement {
+    let id = format!("sidebar-section-{}", section.name());
+    let preview_label = SharedString::from(section.name().to_uppercase());
+    let move_onto = move |onto: SidebarSection, cx: &mut App| Settings::update(cx, |s| s.move_sidebar_section(section, onto));
+    div()
+        .id(SharedString::from(id.clone()))
+        .debug_selector(move || id.clone())
+        .key_context(SIDEBAR_HEADING)
+        .when_some(prev, |d, prev| d.on_action(move |_: &MoveSectionUp, _, cx| move_onto(prev, cx)))
+        .when_some(next, |d, next| d.on_action(move |_: &MoveSectionDown, _, cx| move_onto(next, cx)))
+        .mt_3()
+        .mb_1()
+        .on_drag(SectionDrag(section), move |_, _, _, cx| cx.new(|_| DragPreview { label: preview_label.clone() }))
+        .child(
+            Button::new(SharedString::from(format!("sidebar-heading-{}", section.name())))
+                .ghost()
+                .xsmall()
+                .w_full()
+                .justify_start()
+                .text_color(p.muted)
+                .icon(icon(if collapsed { "chevron-right" } else { "chevron-down" }))
+                .label(section.name().to_uppercase())
+                .accessibility_label(label_section_heading(section, collapsed))
+                .on_click(move |_, _, cx| Settings::update(cx, |s| s.toggle_collapsed(section))),
+        )
+        .context_menu(move |menu, _, _| {
+            let move_item = |label: &'static str, onto: SidebarSection| {
+                PopupMenuItem::new(label).on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| move_onto(onto, cx))
+            };
+            menu.when_some(prev, |m, prev| m.item(move_item("Move Up", prev)))
+                .when_some(next, |m, next| m.item(move_item("Move Down", next)))
+                .separator()
+                .item(
+                    PopupMenuItem::new(if collapsed { "Expand" } else { "Collapse" })
+                        .on_click(move |_, _, cx| Settings::update(cx, |s| s.toggle_collapsed(section))),
+                )
+        })
+}
+
+fn navigate_on_click(path: PathBuf) -> impl Fn(&mut Workspace, &ClickEvent, &mut Window, &mut Context<Workspace>) {
+    move |w, _, window, cx| {
+        w.navigate(path.clone(), cx);
+        w.focus_browser(window, cx);
+    }
+}
+
 fn render_sidebar(w: &Workspace, narrow: bool, cx: &mut Context<Workspace>) -> impl IntoElement {
     let p = palette(cx);
     let loc = w.tab().location.clone();
     let width = if narrow { 140. } else { SIDEBAR_W };
-    let favorites = w.prefs.favorites.clone();
-    let recents: Vec<PathBuf> = w.prefs.recents.iter().filter(|r| !favorites.contains(r)).take(5).cloned().collect();
+    let recents: Vec<PathBuf> = w.prefs.recents.iter().filter(|r| !w.prefs.favorites.contains(r)).take(5).cloned().collect();
+    let settings = cx.global::<Settings>();
+    // Recents are still recorded while hidden (T18); an empty RECENT section is not shown at all.
+    let show_recent = settings.show_recent_folders && !recents.is_empty();
+    let sections: Vec<(SidebarSection, bool)> = settings
+        .sidebar_order()
+        .into_iter()
+        .filter(|s| *s != SidebarSection::Recent || show_recent)
+        .map(|s| (s, settings.is_collapsed(s)))
+        .collect();
 
-    let nav = |path: PathBuf| {
-        move |w: &mut Workspace, _: &ClickEvent, window: &mut Window, cx: &mut Context<Workspace>| {
-            w.navigate(path.clone(), cx);
-            w.focus_browser(window, cx);
-        }
-    };
-
-    v_flex()
+    let mut sidebar = v_flex()
         .id("sidebar")
         .w(px(width))
         .flex_none()
@@ -286,21 +347,89 @@ fn render_sidebar(w: &Workspace, narrow: bool, cx: &mut Context<Workspace>) -> i
         .bg(p.panel)
         .border_r_1()
         .border_color(p.line)
-        .overflow_y_scroll()
-        .child(sidebar_heading(&p, "FAVORITES"))
-        .children(favorites.into_iter().map(|f| {
+        .overflow_y_scroll();
+    for (ix, &(section, collapsed)) in sections.iter().enumerate() {
+        let prev = ix.checked_sub(1).map(|i| sections[i].0);
+        let next = sections.get(ix + 1).map(|s| s.0);
+        let items = if collapsed { Vec::new() } else { section_items(w, section, &loc, &recents, &p, cx) };
+        sidebar = sidebar.child(
+            v_flex()
+                .id(SharedString::from(format!("sidebar-block-{}", section.name())))
+                .rounded_md()
+                .drag_over::<SectionDrag>(move |s, _, _, _| s.bg(p.hover))
+                .on_drop(move |d: &SectionDrag, _, cx| {
+                    if d.0 != section {
+                        Settings::update(cx, |s| s.move_sidebar_section(d.0, section));
+                    }
+                })
+                .child(sidebar_heading(section, collapsed, prev, next, &p))
+                .children(items),
+        );
+    }
+    sidebar
+}
+
+fn section_items(
+    w: &Workspace,
+    section: SidebarSection,
+    loc: &Path,
+    recents: &[PathBuf],
+    p: &Palette,
+    cx: &mut Context<Workspace>,
+) -> Vec<AnyElement> {
+    match section {
+        SidebarSection::Favorites => favorite_items(w, loc, p, cx),
+        SidebarSection::Recent => recents
+            .iter()
+            .map(|r| {
+                sidebar_item(format!("recent-{}", r.display()).into(), icon("clock"), display_name(r).into(), loc == r, p)
+                    .on_click(cx.listener(navigate_on_click(r.clone())))
+                    .into_any_element()
+            })
+            .collect(),
+        SidebarSection::Tags => tag_items(w, p, cx),
+        SidebarSection::Locations => w
+            .volumes
+            .iter()
+            .filter(|m| m.local)
+            .map(|m| {
+                sidebar_item(format!("vol-{}", m.path.display()).into(), icon("hard-drive"), m.name().into(), loc == m.path, p)
+                    .on_click(cx.listener(navigate_on_click(m.path.clone())))
+                    .children(m.ejectable.then(|| crate::ui::network::eject_button(m, cx)))
+                    .into_any_element()
+            })
+            .collect(),
+        SidebarSection::Network => {
+            let mut items = crate::ui::network::network_items(w, loc, p, cx);
+            items.push(
+                sidebar_item("connect".into(), icon("plus"), "Connect to server…".into(), false, p)
+                    .text_color(p.muted)
+                    .on_click(|_, w, cx| w.dispatch_action(Box::new(ConnectToServer), cx))
+                    .into_any_element(),
+            );
+            items
+        }
+    }
+}
+
+fn favorite_items(w: &Workspace, loc: &Path, p: &Palette, cx: &mut Context<Workspace>) -> Vec<AnyElement> {
+    let mut items: Vec<AnyElement> = w
+        .prefs
+        .favorites
+        .iter()
+        .map(|f| {
             let missing = !f.exists();
-            let label: SharedString = if f == w.home { "Home".into() } else { display_name(&f).into() };
+            let label: SharedString = if *f == w.home { "Home".into() } else { display_name(f).into() };
             let remove = f.clone();
             sidebar_item(
                 format!("fav-{}", f.display()).into(),
-                icon(if f == w.home { "house" } else { "folder" }),
+                icon(if *f == w.home { "house" } else { "folder" }),
                 label.clone(),
                 loc == f,
-                &p,
+                p,
             )
             .when(missing, |d| d.opacity(0.5))
-            .on_click(cx.listener(nav(f.clone())))
+            .on_click(cx.listener(navigate_on_click(f.clone())))
             .child(
                 div()
                     .id(SharedString::from(format!("fav-rm-{}", remove.display())))
@@ -321,21 +450,24 @@ fn render_sidebar(w: &Workspace, narrow: bool, cx: &mut Context<Workspace>) -> i
                         w.remove_favorite(&remove, cx);
                     })),
             )
-        }))
-        .child(
-            sidebar_item("fav-add".into(), icon("plus"), "Add favorite".into(), false, &p)
-                .text_color(p.muted)
-                .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Add the selected or current folder").build(window, cx))
-                .on_click(cx.listener(|w, _, _, cx| w.add_favorite(cx))),
-        )
-        .when(!recents.is_empty(), |d| {
-            d.child(sidebar_heading(&p, "RECENT")).children(recents.into_iter().map(|r| {
-                sidebar_item(format!("recent-{}", r.display()).into(), icon("clock"), display_name(&r).into(), loc == r, &p)
-                    .on_click(cx.listener(nav(r.clone())))
-            }))
+            .into_any_element()
         })
-        .child(sidebar_heading(&p, "TAGS"))
-        .children(w.standard_tags.iter().map(|(name, color, _)| {
+        .collect();
+    items.push(
+        sidebar_item("fav-add".into(), icon("plus"), "Add favorite".into(), false, p)
+            .debug_selector(|| "fav-add".into())
+            .text_color(p.muted)
+            .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Add the selected or current folder").build(window, cx))
+            .on_click(cx.listener(|w, _, _, cx| w.add_favorite(cx)))
+            .into_any_element(),
+    );
+    items
+}
+
+fn tag_items(w: &Workspace, p: &Palette, cx: &mut Context<Workspace>) -> Vec<AnyElement> {
+    w.standard_tags
+        .iter()
+        .map(|(name, color, _)| {
             // The English name stays the filter key; Finder's localized name is shown (D-3).
             let on = w.tag_filter.as_deref() == Some(*name);
             let (name, label) = (*name, w.tag_label(name));
@@ -354,26 +486,13 @@ fn render_sidebar(w: &Workspace, narrow: bool, cx: &mut Context<Workspace>) -> i
                 .child(div().size(px(10.)).rounded_full().bg(rgb(*color)))
                 .child(SharedString::from(label))
                 .on_click(cx.listener(move |w, _, _, cx| w.toggle_tag_filter(name, cx)))
-        }))
-        .child(sidebar_heading(&p, "LOCATIONS"))
-        .children(w.volumes.iter().filter(|m| m.local).map(|m| {
-            sidebar_item(format!("vol-{}", m.path.display()).into(), icon("hard-drive"), m.name().into(), loc == m.path, &p)
-                .on_click(cx.listener(nav(m.path.clone())))
-        }))
-        .child(sidebar_heading(&p, "NETWORK"))
-        .children(w.volumes.iter().filter(|m| !m.local).map(|m| {
-            sidebar_item(format!("net-{}", m.path.display()).into(), icon("network"), m.name().into(), loc == m.path, &p)
-                .on_click(cx.listener(nav(m.path.clone())))
-        }))
-        .child(
-            sidebar_item("connect".into(), icon("plus"), "Connect to server…".into(), false, &p)
-                .text_color(p.muted)
-                .on_click(|_, w, cx| w.dispatch_action(Box::new(ConnectToServer), cx)),
-        )
+                .into_any_element()
+        })
+        .collect()
 }
 
-fn render_status(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
-    let p = palette(cx);
+/// The status bar's left text: item count, then the selection and its size.
+pub(crate) fn status_info(w: &Workspace) -> String {
     let rows = w.rows();
     let sel = w.tab().selected(&rows);
     let sel_bytes: u64 = sel.iter().filter_map(|e| e.size).sum();
@@ -384,6 +503,12 @@ fn render_status(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement
             info.push_str(&format!(" · {}", format_size(sel_bytes)));
         }
     }
+    info
+}
+
+fn render_status(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let p = palette(cx);
+    let info = status_info(w);
     let clip: SharedString = match &w.clipboard {
         Some(c) => {
             format!("{} {} · clear", if c.mode == crate::ui::clipboard::ClipMode::Cut { "✂ Cut" } else { "⧉ Copied" }, c.sources.len())

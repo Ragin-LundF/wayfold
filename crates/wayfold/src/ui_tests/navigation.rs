@@ -5,7 +5,7 @@ use super::folders_first::env_with_dirs;
 use super::harness::{keys, names, open, settle, settle_until};
 use crate::app::actions::{AddFavorite, SortBySize, ToggleSystem};
 use crate::app::state::{Session, SortKey, ViewMode};
-use crate::ui::workspace::{Prefs, Workspace};
+use crate::ui::workspace::{Prefs, Start, Workspace};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext};
 use std::path::{Path, PathBuf};
@@ -213,7 +213,9 @@ fn reopen(cx: &mut VisualTestContext) -> (Entity<Workspace>, &mut VisualTestCont
     use gpui_kit::{AppContext as _, WindowOptions};
     let app: &mut TestAppContext = cx;
     let (handle, ws) = app
-        .update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| cx.new(|cx| Workspace::new(window, cx))))
+        .update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| cx.new(|cx| Workspace::new(Start::Restore, window, cx)))
+        })
         .expect("open second window");
     let vcx = VisualTestContext::from_window(handle, app).into_mut();
     settle(&ws, vcx);

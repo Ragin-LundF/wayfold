@@ -9,10 +9,11 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use crate::app::settings_model::Settings;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
-use gpui_kit::component::{Disableable as _, IndexPath, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, IndexPath, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use wayfold_core::pool;
@@ -30,8 +31,6 @@ mod colors {
     pub const ACCENT: u32 = 0x78a9ff;
 }
 
-const FONT_SIZE: f32 = 12.;
-const LINE_HEIGHT: f32 = 16.;
 /// Preferred terminal fonts, best first; the Nerd Font builds also carry the powerline glyphs of
 /// shell prompts. Without any of them the theme's monospace font is used.
 const PREFERRED_FAMILIES: [&str; 3] = ["JetBrainsMono Nerd Font Mono", "JetBrainsMono Nerd Font", "JetBrains Mono"];
@@ -117,6 +116,9 @@ impl TerminalPanel {
 
     /// The user's opt-in for shell integration; applies to sessions opened afterwards.
     pub fn set_shell_integration(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.shell_integration == enabled {
+            return;
+        }
         self.shell_integration = enabled;
         cx.notify();
     }
@@ -126,14 +128,21 @@ impl TerminalPanel {
         cx.notify();
     }
 
-    /// "Turn on folder sync": switches the opt-in on (through the Workspace, which owns the pref)
-    /// and opens a session with the hooks. The old session stays: it may be running something.
+    /// "Turn on folder sync": switches the opt-in on in Settings and opens a session with the
+    /// hooks. The old session stays: it may be running something.
     fn enable_folder_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.shell_integration {
-            self.shell_integration = true;
-            window.dispatch_action(Box::new(crate::app::actions::ToggleShellIntegration), cx);
+        if !cx.global::<Settings>().shell_integration {
+            Settings::update(cx, |s| s.shell_integration = true);
+            window.push_notification(shell_integration_notice(true), cx);
         }
+        // The Workspace's Settings observer runs only after this update, too late for this spawn.
+        self.shell_integration = true;
         self.add_session(true, window, cx);
+    }
+
+    /// True when a session last reported a folder inside `dir` (known only with shell integration).
+    pub fn has_session_in(&self, dir: &Path) -> bool {
+        self.tabs.iter().any(|t| t.follow.cwd().is_some_and(|cwd| cwd.starts_with(dir)))
     }
 
     /// The bound pane moved; the active session follows it unless independent.
@@ -282,7 +291,8 @@ impl TerminalPanel {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        self.scroll_remainder += event.delta.pixel_delta(px(LINE_HEIGHT)).y / px(LINE_HEIGHT);
+        let line_height = line_height(terminal_font_size(cx));
+        self.scroll_remainder += event.delta.pixel_delta(line_height).y / line_height;
         let lines = self.scroll_remainder.trunc();
         if lines != 0. {
             self.scroll_remainder -= lines;
@@ -395,7 +405,7 @@ impl TerminalPanel {
             )
     }
 
-    fn render_grid(&self) -> impl IntoElement {
+    fn render_grid(&self, font_size: Pixels) -> impl IntoElement {
         let grid = div().id("terminal-grid").flex_1().min_h_0().overflow_hidden().px_2().py_1();
         let Some(tab) = self.tabs.get(self.active) else {
             return grid;
@@ -403,27 +413,28 @@ impl TerminalPanel {
         let snapshot = tab.session.snapshot();
         let session = Rc::clone(&tab.session);
         let font = self.font.clone();
+        let line_height = line_height(font_size);
         grid.child(
             canvas(
                 move |bounds, window, _| {
                     let text_system = window.text_system();
-                    let cell_width = cell_width(text_system, &font);
+                    let cell_width = cell_width(text_system, &font, font_size);
                     let cols = (bounds.size.width / cell_width).floor().max(1.) as u16;
-                    let rows = (bounds.size.height / px(LINE_HEIGHT)).floor().max(1.) as u16;
+                    let rows = (bounds.size.height / line_height).floor().max(1.) as u16;
                     session.resize(rows, cols);
-                    shape_rows(&snapshot, &font, cell_width, text_system)
+                    shape_rows(&snapshot, &font, font_size, cell_width, text_system)
                 },
-                |bounds, rows, window, cx| {
+                move |bounds, rows, window, cx| {
                     for (index, row) in rows.iter().enumerate() {
-                        let origin = point(bounds.origin.x, bounds.origin.y + px(LINE_HEIGHT) * index as f32);
+                        let origin = point(bounds.origin.x, bounds.origin.y + line_height * index as f32);
                         for (span, color) in &row.backgrounds {
                             let span_bounds = Bounds::from_corners(
                                 point(origin.x + span.start, origin.y),
-                                point(origin.x + span.end, origin.y + px(LINE_HEIGHT)),
+                                point(origin.x + span.end, origin.y + line_height),
                             );
                             window.paint_quad(fill(span_bounds, *color));
                         }
-                        row.line.paint(origin, px(LINE_HEIGHT), TextAlign::Left, None, window, cx).ok();
+                        row.line.paint(origin, line_height, TextAlign::Left, None, window, cx).ok();
                     }
                 },
             )
@@ -445,7 +456,7 @@ impl Render for TerminalPanel {
                 .on_key_down(cx.listener(Self::on_key_down))
                 .on_scroll(cx.listener(Self::on_scroll))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus_handle.focus(window, cx)))
-                .child(self.render_grid()),
+                .child(self.render_grid(terminal_font_size(cx))),
         )
     }
 }
@@ -494,10 +505,25 @@ pub(crate) fn terminal_font(installed: &[String], fallback: SharedString) -> Fon
     Font { features: FontFeatures::disable_ligatures(), ..font(family) }
 }
 
+/// The notice shown when the shell-integration opt-in changes.
+pub fn shell_integration_notice(on: bool) -> &'static str {
+    if on { "Shell integration on: new terminal sessions can follow the browser" } else { "Shell integration off" }
+}
+
+/// The terminal font size from Settings (R19); read at every draw, so open terminals follow a change.
+pub(crate) fn terminal_font_size(cx: &App) -> Pixels {
+    px(f32::from(cx.global::<Settings>().terminal_font_size()))
+}
+
+/// Grid line height: about 1.33 x the font size, whole pixels (16 at 12 pt).
+pub(crate) fn line_height(font_size: Pixels) -> Pixels {
+    (font_size * (4. / 3.)).round()
+}
+
 /// The grid's column width: the advance of the font actually used.
-pub(crate) fn cell_width(text_system: &WindowTextSystem, font: &Font) -> Pixels {
+pub(crate) fn cell_width(text_system: &WindowTextSystem, font: &Font, font_size: Pixels) -> Pixels {
     let font_id = text_system.resolve_font(font);
-    text_system.advance(font_id, px(FONT_SIZE), 'M').map_or(px(7.), |size| size.width)
+    text_system.advance(font_id, font_size, 'M').map_or(font_size * 0.6, |size| size.width)
 }
 
 /// One grid row ready to paint: the cell backgrounds as `x` spans from the row start, then the text.
@@ -506,7 +532,13 @@ pub(crate) struct ShapedRow {
     pub(crate) line: ShapedLine,
 }
 
-fn shape_rows(snapshot: &TerminalSnapshot, font: &Font, cell_width: Pixels, text_system: &WindowTextSystem) -> Vec<ShapedRow> {
+fn shape_rows(
+    snapshot: &TerminalSnapshot,
+    font: &Font,
+    font_size: Pixels,
+    cell_width: Pixels,
+    text_system: &WindowTextSystem,
+) -> Vec<ShapedRow> {
     let cursor = snapshot.cursor.filter(|_| !snapshot.exited);
     snapshot
         .rows
@@ -514,7 +546,7 @@ fn shape_rows(snapshot: &TerminalSnapshot, font: &Font, cell_width: Pixels, text
         .enumerate()
         .map(|(row_index, row)| {
             let cursor_col = cursor.filter(|(row, _)| *row == row_index).map(|(_, col)| col);
-            shape_row(row, cursor_col, font, cell_width, text_system)
+            shape_row(row, cursor_col, font, font_size, cell_width, text_system)
         })
         .collect()
 }
@@ -529,6 +561,7 @@ pub(crate) fn shape_row(
     row: &[SnapshotCell],
     cursor_col: Option<usize>,
     font: &Font,
+    font_size: Pixels,
     cell_width: Pixels,
     text_system: &WindowTextSystem,
 ) -> ShapedRow {
@@ -575,7 +608,7 @@ pub(crate) fn shape_row(
             .into_iter()
             .map(|(cols, bg)| (cell_width * cols.start as f32..cell_width * cols.end as f32, rgb(bg).into()))
             .collect(),
-        line: text_system.shape_line(text.into(), px(FONT_SIZE), &runs, Some(cell_width)),
+        line: text_system.shape_line(text.into(), font_size, &runs, Some(cell_width)),
     }
 }
 
@@ -639,6 +672,12 @@ impl TerminalPanel {
             steps += 1;
         }
         lines.join("\n")
+    }
+
+    /// `(rows, columns)` of the active session's grid, as the last draw sized it.
+    pub(crate) fn active_grid_size(&self) -> Option<(usize, usize)> {
+        let snapshot = self.tabs.get(self.active)?.session.snapshot();
+        Some((snapshot.rows.len(), snapshot.rows.first().map_or(0, Vec::len)))
     }
 
     /// Drops every session (killing its shell) without spawning a new one, unlike closing the last tab.

@@ -3,7 +3,7 @@
 
 use crate::ui::browser::{format_time, icon, size_text, tag_dots};
 use crate::ui::theme::palette;
-use crate::ui::workspace::Workspace;
+use crate::ui::workspace::{CancelGuard, Workspace};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::text::TextView;
@@ -12,8 +12,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::PathBuf;
 use wayfold_core::fs::{Entry, format_size};
+use wayfold_core::platform;
+use wayfold_core::pool::CancelToken;
 use wayfold_core::preview::{self, Preview};
-use wayfold_core::{platform, pool};
 
 #[derive(Default)]
 pub struct PreviewState {
@@ -28,7 +29,8 @@ fn thumb_dir() -> PathBuf {
 }
 
 impl Workspace {
-    /// Start decoding when the focused file changed. Dropping the old task discards its result.
+    /// Start decoding when the focused file changed. Dropping the old task discards its result and
+    /// stops its Quick Look thumbnail.
     fn request_preview(&mut self, e: &Entry, cx: &mut Context<Self>) {
         if self.preview.path.as_ref() == Some(&e.path) && self.preview.modified == e.modified {
             return;
@@ -44,9 +46,13 @@ impl Workspace {
             return;
         }
         let path = e.path.clone();
-        let fut = pool::for_path(&path).run(move || preview::load(&path, &thumb_dir()));
+        // Dropping the task (the next preview) cancels a running Quick Look thumbnail.
+        let guard = CancelGuard(CancelToken::new());
+        let cancel = guard.0.clone();
+        let fut = self.pool_for(&path).run(move || preview::load(&path, &thumb_dir(), &cancel));
         let expected = e.path.clone();
         self.preview.task = Some(cx.spawn(async move |this, cx| {
+            let _guard = guard;
             let Some(content) = fut.await else { return };
             this.update(cx, |w, cx| {
                 if w.preview.path.as_ref() == Some(&expected) {
@@ -56,6 +62,15 @@ impl Workspace {
             })
             .ok();
         }));
+    }
+}
+
+/// The preview's size line: the folder size state, or a file's formatted and exact size.
+pub(crate) fn preview_size(w: &Workspace, e: &Entry) -> SharedString {
+    if e.is_dir() {
+        size_text(w, e)
+    } else {
+        e.size.map(|s| format!("{} · {} bytes", format_size(s), s)).unwrap_or_else(|| "—".into()).into()
     }
 }
 
@@ -83,13 +98,11 @@ pub fn render_preview(w: &mut Workspace, _window: &mut Window, cx: &mut Context<
         )));
 
     let body: AnyElement = match entry {
-        None => div().p_4().text_color(p.muted).child("Select a file to preview.").into_any_element(),
+        None => {
+            div().debug_selector(|| "preview-empty".into()).p_4().text_color(p.muted).child("Select a file to preview.").into_any_element()
+        }
         Some(e) => {
-            let size: SharedString = if e.is_dir() {
-                size_text(w, &e)
-            } else {
-                e.size.map(|s| format!("{} · {} bytes", format_size(s), s)).unwrap_or_else(|| "—".into()).into()
-            };
+            let size = preview_size(w, &e);
             let meta = v_flex()
                 .gap_1()
                 .child(
@@ -100,7 +113,7 @@ pub fn render_preview(w: &mut Workspace, _window: &mut Window, cx: &mut Context<
                 )
                 .child(div().text_sm().text_color(p.muted).child(SharedString::from(format!("{} · {}", e.kind_label(), size))))
                 .child(div().text_sm().text_color(p.muted).child(SharedString::from(format!("Modified {}", format_time(e.modified)))))
-                .child(div().text_xs().text_color(p.muted).child(SharedString::from(e.path.display().to_string())))
+                .child(div().text_xs().text_color(p.muted).child(SharedString::from(crate::demo::shown_path(&e.path))))
                 .when_some(e.error.clone(), |d, err| d.child(div().text_sm().text_color(p.danger).child(SharedString::from(err))));
             let content: AnyElement = if e.is_dir() {
                 folder_body(w, &e, cx)

@@ -234,6 +234,8 @@ pub struct CreateRequest {
     /// Wanted archive path; a free name is chosen if it exists.
     pub dest: PathBuf,
     pub format: ArchiveFormat,
+    /// Leave out dot-named items inside the selected folders (spec 10 R13).
+    pub exclude_hidden: bool,
 }
 
 pub fn start_extract(req: ExtractRequest) -> ArchiveJob {
@@ -245,7 +247,15 @@ pub fn start_extract(req: ExtractRequest) -> ArchiveJob {
 
 pub fn start_create(req: CreateRequest) -> ArchiveJob {
     let dir = req.dest.parent().map(PathBuf::from).unwrap_or_default();
-    spawn_job(&dir, move |cancel, progress| create_archive(&req.sources, &req.dest, req.format, cancel, progress))
+    spawn_job(&dir, move |cancel, progress| create_archive(&req.sources, &req.dest, req.format, req.exclude_hidden, cancel, progress))
+}
+
+/// True when `dir` is a folder this process may create entries in (follows symlinks). Blocking.
+pub fn can_write_into(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return false };
+    // SAFETY: `c` is a valid NUL-terminated path for the duration of the call.
+    dir.is_dir() && unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) } == 0
 }
 
 type ProgressFn<'a> = &'a (dyn Fn(Progress) + Sync);

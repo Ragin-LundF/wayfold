@@ -38,6 +38,45 @@ pub fn save_in<T: Serialize>(dir: &Path, name: &str, value: &T) -> io::Result<()
     write_atomic(&dir.join(format!("{name}.json")), &bytes)
 }
 
+/// Order for background saves: taken on the caller's thread when the value changes, so a worker
+/// that runs late cannot overwrite a newer snapshot of the same file with an older one.
+pub struct SaveTicket {
+    dir: PathBuf,
+    name: String,
+    n: u64,
+}
+
+static NEXT_TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static LATEST: std::sync::Mutex<Vec<(PathBuf, u64)>> = std::sync::Mutex::new(Vec::new());
+static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn latest() -> std::sync::MutexGuard<'static, Vec<(PathBuf, u64)>> {
+    LATEST.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A ticket for saving `name` in `dir`; it supersedes every earlier ticket for that file.
+pub fn ticket(dir: &Path, name: &str) -> SaveTicket {
+    let n = NEXT_TICKET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = dir.join(format!("{name}.json"));
+    let mut latest = latest();
+    match latest.iter_mut().find(|(p, _)| *p == path) {
+        Some(entry) => entry.1 = n,
+        None => latest.push((path, n)),
+    }
+    SaveTicket { dir: dir.to_path_buf(), name: name.to_owned(), n }
+}
+
+/// Saves `value` unless a newer ticket for the same file exists (its save then wins). Writes run
+/// one at a time, so the newest snapshot is always the last one renamed into place.
+pub fn save_if_latest<T: Serialize>(ticket: &SaveTicket, value: &T) -> io::Result<()> {
+    let _one_at_a_time = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let path = ticket.dir.join(format!("{}.json", ticket.name));
+    if latest().iter().any(|(p, n)| *p == path && *n != ticket.n) {
+        return Ok(());
+    }
+    save_in(&ticket.dir, &ticket.name, value)
+}
+
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     // Unique per call: two saves of the same file at once must not share (and tear) one temp file.
     let tmp = path.with_extension(format!("tmp-{}-{}", std::process::id(), crate::ops::next_id()));
@@ -125,6 +164,19 @@ mod tests {
         write_atomic(&f, b"2").unwrap();
         assert_eq!(fs::read(&f).unwrap(), b"2");
         assert_eq!(fs::read_dir(t.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_late_save_of_an_older_ticket_does_not_overwrite_a_newer_one() {
+        let t = tempfile::tempdir().unwrap();
+        let older = ticket(t.path(), "settings");
+        let newer = ticket(t.path(), "settings");
+        save_if_latest(&newer, &2).unwrap();
+        save_if_latest(&older, &1).unwrap(); // the worker of the older change ran last
+        assert_eq!(fs::read_to_string(t.path().join("settings.json")).unwrap(), "2");
+        let other = ticket(t.path(), "session"); // tickets are per file
+        save_if_latest(&other, &3).unwrap();
+        assert_eq!(fs::read_to_string(t.path().join("session.json")).unwrap(), "3");
     }
 
     #[test]

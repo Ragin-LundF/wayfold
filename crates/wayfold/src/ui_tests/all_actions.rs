@@ -8,9 +8,13 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::{Action, Entity, TestAppContext, VisualTestContext};
 use std::ffi::OsString;
 use std::panic::AssertUnwindSafe;
+use wayfold_core::fs::Mount;
 use wayfold_core::ops::{self, UndoAction};
 
 /// Bound actions that are checked for reachability but not run: they leave the test sandbox.
+/// Handled by an app-level listener (`windows::init`), so it runs with any focus, even no window.
+const APP_LEVEL: [&str; 1] = ["wayfold::NewWindow"];
+
 const NOT_RUN: [(&str, &str); 2] =
     [("wayfold::OpenItems", "opens files with their default macOS app"), ("wayfold::Quit", "quits the test app")];
 
@@ -30,6 +34,8 @@ fn u29_every_bound_action_is_reachable_and_runs_without_a_panic(cx: &mut TestApp
     let trashed = || test_trash.read_dir().map(|d| d.count()).unwrap_or(0);
 
     let (ws, cx) = open(cx, &env);
+    // App-level handlers (New Window) live in `windows::init`, as in `main`.
+    cx.update(|_, cx| crate::ui::windows::init(cx));
     let _shells = ShellGuard::new(ws.clone(), cx);
     let mut actions: Vec<Box<dyn Action>> = cx.update(|_, cx| {
         cx.key_bindings()
@@ -45,6 +51,19 @@ fn u29_every_bound_action_is_reachable_and_runs_without_a_panic(cx: &mut TestApp
 
     for action in actions {
         let name = action.name();
+        // Bound only inside an ejectable volume: the work folder becomes one (the eject goes to the test seam).
+        if name == "wayfold::EjectVolume" {
+            ws.update(cx, |w, _| {
+                w.volumes.push(Mount {
+                    path: work.clone(),
+                    fs_type: "smbfs".into(),
+                    source: "//nas/work".into(),
+                    local: false,
+                    user_visible: true,
+                    ejectable: true,
+                })
+            });
+        }
         // Each action starts from the work folder with its first row selected and the browser focused.
         ws.update_in(cx, |w, window, cx| {
             w.navigate(work.clone(), cx);
@@ -57,7 +76,13 @@ fn u29_every_bound_action_is_reachable_and_runs_without_a_panic(cx: &mut TestApp
         if name == "wayfold::CompletePath" {
             cx.dispatch_action(FocusPath);
         }
-        let reachable = cx.update(|window, cx| window.is_action_available(action.as_ref(), cx));
+        // Bound only on a focused sidebar heading; Tags has a section before and after it.
+        if name == "wayfold::MoveSectionUp" || name == "wayfold::MoveSectionDown" {
+            super::sidebar::focus_heading(cx, crate::app::settings_model::SidebarSection::Tags);
+        }
+        // `is_action_available` sees only the window's dispatch path, not app-level handlers.
+        let app_level = APP_LEVEL.contains(&name);
+        let reachable = app_level || cx.update(|window, cx| window.is_action_available(action.as_ref(), cx));
         assert!(reachable, "{name} is bound but not reachable from the keyboard focus");
         if NOT_RUN.iter().any(|(n, _)| *n == name) {
             continue;

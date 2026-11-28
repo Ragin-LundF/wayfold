@@ -29,8 +29,8 @@ const MODES: [Segment<CompareMode>; 2] =
 
 pub struct CompareView {
     workspace: WeakEntity<Workspace>,
-    left: Entity<InputState>,
-    right: Entity<InputState>,
+    pub(crate) left: Entity<InputState>,
+    pub(crate) right: Entity<InputState>,
     pub(crate) mode: CompareMode,
     pub(crate) rows: Vec<(DiffRow, Direction)>,
     hide_same: bool,
@@ -249,7 +249,7 @@ impl Render for CompareView {
             "cmp-mode",
             &MODES,
             self.mode,
-            running,
+            |_| running,
             cx,
             cx.listener(|v, m: &CompareMode, _, cx| {
                 v.mode = *m;

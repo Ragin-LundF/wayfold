@@ -1,6 +1,7 @@
 //! Bounded preview decoding (P01/P02). Every reader is capped: text bytes, CSV rows, image
 //! pixels, one PDF page. HTML and Markdown are sanitized: no scripts, no remote resources.
 
+use crate::pool::CancelToken;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -63,8 +64,8 @@ pub fn sanitize_markdown(md: &str) -> String {
 }
 
 /// Decode a preview for `path`. Blocking; run on the CPU/IO pool. `thumb_dir` receives
-/// Quick Look PNGs.
-pub fn load(path: &Path, thumb_dir: &Path) -> Preview {
+/// Quick Look PNGs; `cancel` stops a running Quick Look thumbnail.
+pub fn load(path: &Path, thumb_dir: &Path, cancel: &CancelToken) -> Preview {
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let text = |cap| match read_capped(path, cap) {
         Ok((b, _)) if is_binary(&b) => Err("Binary file".to_string()),
@@ -87,7 +88,7 @@ pub fn load(path: &Path, thumb_dir: &Path) -> Preview {
             Err(e) => Preview::Unsupported(format!("Unreadable image: {e}")),
         },
         "pdf" | "heic" | "svg" | "key" | "pages" | "numbers" | "docx" | "xlsx" | "pptx" | "rtf" | "mov" | "mp4" => {
-            match crate::platform::quick_look_thumbnail(path, 900, thumb_dir) {
+            match crate::platform::quick_look_thumbnail(path, 900, thumb_dir, cancel) {
                 Ok(png) => Preview::Thumbnail(png),
                 Err(e) => Preview::Unsupported(e.to_string()),
             }
@@ -152,18 +153,20 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let big = t.path().join("big.txt");
         fs::write(&big, vec![b'a'; (MAX_TEXT_BYTES + 10) as usize]).unwrap();
-        match load(&big, t.path()) {
+        match load(&big, t.path(), &CancelToken::new()) {
             Preview::Text { text, truncated } => assert!(truncated && text.len() as u64 == MAX_TEXT_BYTES),
             p => panic!("{p:?}"),
         }
         let bin = t.path().join("x.dat");
         fs::write(&bin, b"\x00\x01\x02").unwrap();
-        assert!(matches!(load(&bin, t.path()), Preview::Unsupported(_)));
+        assert!(matches!(load(&bin, t.path(), &CancelToken::new()), Preview::Unsupported(_)));
         let csv = t.path().join("a.csv");
         fs::write(&csv, (0..600).map(|i| format!("{i},x\n")).collect::<String>()).unwrap();
-        assert!(matches!(load(&csv, t.path()), Preview::Csv { truncated: true, ref rows } if rows.len() == MAX_CSV_ROWS));
+        assert!(
+            matches!(load(&csv, t.path(), &CancelToken::new()), Preview::Csv { truncated: true, ref rows } if rows.len() == MAX_CSV_ROWS)
+        );
         let bad_png = t.path().join("bad.png");
         fs::write(&bad_png, b"not a png").unwrap();
-        assert!(matches!(load(&bad_png, t.path()), Preview::Unsupported(_)));
+        assert!(matches!(load(&bad_png, t.path(), &CancelToken::new()), Preview::Unsupported(_)));
     }
 }

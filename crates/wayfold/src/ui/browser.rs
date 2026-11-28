@@ -2,11 +2,13 @@
 //! All views are virtualized (`uniform_list`) so 100k-entry folders stay smooth.
 
 use crate::app::actions::*;
+use crate::app::settings_model::Settings;
 use crate::app::state::*;
+use crate::ui::entry_menu::{MenuItem, background_menu, entry_menu};
 use crate::ui::theme::{self, HEADER_H, Palette, ROW_H, TABSTRIP_H, palette};
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::menu::ContextMenuExt;
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu};
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -52,7 +54,7 @@ pub struct DraggedEntries {
 }
 
 pub struct DragPreview {
-    label: SharedString,
+    pub label: SharedString,
 }
 
 impl Render for DragPreview {
@@ -352,31 +354,61 @@ fn click_entry(w: &mut Workspace, ix: usize, path: &Path, ev: &ClickEvent, windo
     cx.notify();
 }
 
-fn entry_context_menu<E: ContextMenuExt + 'static>(el: E) -> gpui_kit::component::menu::ContextMenu<E> {
-    el.context_menu(|menu, _, _| {
-        menu.menu("Open", Box::new(OpenItems))
-            .menu("Open With…", Box::new(OpenWith))
-            .menu("Show Original", Box::new(RevealOriginal))
-            .separator()
-            .menu("Copy", Box::new(CopyItems))
-            .menu("Cut", Box::new(CutItems))
-            .menu("Paste", Box::new(PasteItems))
-            .menu("Copy Path", Box::new(CopyPath))
-            .separator()
-            .menu("Rename", Box::new(RenameItem))
-            .menu("Batch Rename…", Box::new(BatchRename))
-            .menu("Duplicate", Box::new(DuplicateItems))
-            .menu("Make Alias", Box::new(MakeAlias))
-            .menu("Tags…", Box::new(EditTags))
-            .menu("Add to Favorites", Box::new(AddFavorite))
-            .separator()
-            .menu("Get Info / Folder Size", Box::new(GetInfo))
-            .menu("Compress…", Box::new(CreateArchive))
-            .menu("Extract…", Box::new(ExtractArchive))
-            .menu("Compare Folders…", Box::new(CompareFolders))
-            .menu("Analyze Disk Usage…", Box::new(AnalyzeDiskUsage))
-            .separator()
-            .menu("Move to Trash", Box::new(TrashItems))
+/// The menu is built when it opens, after `select_for_context`, from the selection it acts on (T16).
+fn entry_context_menu<E: ContextMenuExt + 'static>(el: E, ws: WeakEntity<Workspace>) -> gpui_kit::component::menu::ContextMenu<E> {
+    el.context_menu(move |menu, _, cx| {
+        let Some(ws) = ws.upgrade() else { return menu };
+        let w = ws.read(cx);
+        fill_menu(menu, entry_menu(&w.selected_entries(), w.paste_sources().is_some(), cx.global::<Settings>().folder_click))
+    })
+}
+
+/// Background menu (T16). A right-click on empty space first clears the selection, as Finder does, so
+/// the items act on the pane's current folder. `el` needs an element id: the menu's state is keyed by it.
+/// Column rows have no menu of their own (it would not draw once the columns shift): their right-click
+/// selects the row and prevents the default, so this menu then shows the entry menu for that selection.
+fn background_context_menu<E: ContextMenuExt + 'static>(
+    el: E,
+    ix: usize,
+    cx: &mut Context<Workspace>,
+) -> gpui_kit::component::menu::ContextMenu<E> {
+    let ws = cx.entity().downgrade();
+    el.on_mouse_down(
+        MouseButton::Right,
+        cx.listener(move |w, _, window, cx| {
+            if !window.default_prevented() {
+                select_background(w, ix, window, cx);
+            }
+        }),
+    )
+    .context_menu(move |menu, _, cx| {
+        let Some(ws) = ws.upgrade() else { return menu };
+        let w = ws.read(cx);
+        let (selection, clipboard_has_items) = (w.selected_entries(), w.paste_sources().is_some());
+        let folder_click = cx.global::<Settings>().folder_click;
+        fill_menu(
+            menu,
+            if selection.is_empty() {
+                background_menu(clipboard_has_items)
+            } else {
+                entry_menu(&selection, clipboard_has_items, folder_click)
+            },
+        )
+    })
+}
+
+fn select_background(w: &mut Workspace, ix: usize, window: &mut Window, cx: &mut Context<Workspace>) {
+    if w.active_pane != ix {
+        w.activate_pane(ix, window, cx);
+    }
+    w.tab_mut().selection.clear();
+    cx.notify();
+}
+
+fn fill_menu(menu: PopupMenu, groups: Vec<Vec<MenuItem>>) -> PopupMenu {
+    groups.into_iter().enumerate().fold(menu, |menu, (i, group)| {
+        let menu = if i > 0 { menu.separator() } else { menu };
+        group.into_iter().fold(menu, |menu, (label, action)| menu.menu(label, action))
     })
 }
 
@@ -415,6 +447,7 @@ fn render_list(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
     let tab = w.panes[ix].tab();
     let count = display_items(&w.rows_for(tab), tab.sort.group_kind).len();
     let scroll = w.scroll.get(&tab.id).cloned().unwrap_or_default();
+    let ws = cx.entity().downgrade();
     let cols = w.columns;
     let sort = tab.sort;
     let header_cell = |label: &'static str, key: SortKey, width: f32, col: usize, cx: &mut Context<Workspace>| {
@@ -508,6 +541,7 @@ fn render_list(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
                     let path2 = e.path.clone();
                     let row = h_flex()
                         .id(SharedString::from(e.path.to_string_lossy().into_owned()))
+                        .debug_selector(|| format!("list-row-{}", e.name.to_string_lossy()))
                         .role(Role::Row)
                         .aria_label(a11y_label(w, e))
                         .aria_selected(sel)
@@ -550,7 +584,7 @@ fn render_list(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
                         );
                     let row = drag_source(row, w, e);
                     let row = drop_target(row, e, ix, cx);
-                    entry_context_menu(row).into_any_element()
+                    entry_context_menu(row, ws.clone()).into_any_element()
                 })
                 .collect::<Vec<_>>()
         }),
@@ -558,23 +592,12 @@ fn render_list(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
     .track_scroll(&scroll)
     .flex_1();
 
-    v_flex()
-        .size_full()
-        .child(header)
-        .child(if count == 0 { empty_folder(&p).into_any_element() } else { list.into_any_element() })
-        .context_menu(|menu, _, _| {
-            menu.menu("New Folder", Box::new(NewFolder))
-                .menu("New File", Box::new(NewFile))
-                .menu("Paste", Box::new(PasteItems))
-                .separator()
-                .menu("as Icons", Box::new(ViewIcons))
-                .menu("as List", Box::new(ViewList))
-                .menu("as Columns", Box::new(ViewColumns))
-                .separator()
-                .menu("Get Info / Folder Size", Box::new(GetInfo))
-                .menu("Add to Favorites", Box::new(AddFavorite))
-                .menu("Analyze Disk Usage…", Box::new(AnalyzeDiskUsage))
-        })
+    let view = v_flex().id(("list-background", ix)).size_full().child(header).child(if count == 0 {
+        empty_folder(&p).into_any_element()
+    } else {
+        list.into_any_element()
+    });
+    background_context_menu(view, ix, cx)
 }
 
 #[derive(Clone)]
@@ -658,7 +681,8 @@ pub fn size_text(w: &Workspace, e: &Entry) -> SharedString {
 }
 
 const TILE_W: f32 = 108.;
-const TILE_H: f32 = 96.;
+/// Fits a two-line name and the tag/clipboard row at the Large text size (R18, about 112 pt).
+const TILE_H: f32 = 114.;
 /// Height of one row of icon tiles, gap included.
 pub const ICON_ROW_H: f32 = TILE_H + 8.;
 
@@ -673,12 +697,25 @@ fn render_icons(w: &Workspace, ix: usize, window: &mut Window, cx: &mut Context<
     let per_row = ((pane_w / (TILE_W + 8.)) as usize).max(1);
     w.icons_per_row.set(per_row);
     let row_count = count.div_ceil(per_row);
-    let scroll = w.scroll.get(&tab.id).cloned().unwrap_or_default();
-    if count == 0 {
-        return empty_folder(&p).into_any_element();
-    }
+    let body = if count == 0 {
+        empty_folder(&p).into_any_element()
+    } else {
+        let scroll = w.scroll.get(&tab.id).cloned().unwrap_or_default();
+        icon_rows(tab.id, &scroll, row_count, per_row, ix, cx).into_any_element()
+    };
+    background_context_menu(v_flex().id(("icons-background", ix)).size_full().child(body), ix, cx)
+}
+
+fn icon_rows(
+    tab_id: TabId,
+    scroll: &UniformListScrollHandle,
+    row_count: usize,
+    per_row: usize,
+    ix: usize,
+    cx: &mut Context<Workspace>,
+) -> impl IntoElement {
     uniform_list(
-        ("icons", tab.id.0),
+        ("icons", tab_id.0),
         row_count,
         cx.processor(move |w: &mut Workspace, range: std::ops::Range<usize>, _window, cx| {
             let p = palette(cx);
@@ -694,6 +731,7 @@ fn render_icons(w: &Workspace, ix: usize, window: &mut Window, cx: &mut Context<
                         let path2 = e.path.clone();
                         let tile = v_flex()
                             .id(SharedString::from(e.path.to_string_lossy().into_owned()))
+                            .debug_selector(|| format!("icon-tile-{}", e.name.to_string_lossy()))
                             .role(Role::ListItem)
                             .aria_label(a11y_label(w, e))
                             .aria_selected(sel)
@@ -707,26 +745,40 @@ fn render_icons(w: &Workspace, ix: usize, window: &mut Window, cx: &mut Context<
                             .when(!sel, |d| d.hover(|s| s.bg(p.hover)))
                             .when(cut, |d| d.opacity(0.5))
                             .child(entry_icon(e).size(px(36.)).text_color(if e.is_dir() { p.accent } else { p.muted }))
-                            .child(div().text_xs().text_center().line_clamp(2).child(shown_name(w, e)))
-                            .child(h_flex().gap_1().child(tag_dots(e)).children(clip_mark(w, e, &p)))
+                            .child(
+                                div()
+                                    .debug_selector(|| format!("icon-name-{}", e.name.to_string_lossy()))
+                                    .text_xs()
+                                    .text_center()
+                                    .line_clamp(2)
+                                    .child(shown_name(w, e)),
+                            )
+                            .child(
+                                h_flex()
+                                    .debug_selector(|| format!("icon-marks-{}", e.name.to_string_lossy()))
+                                    .gap_1()
+                                    .child(tag_dots(e))
+                                    .children(clip_mark(w, e, &p)),
+                            )
                             .on_click(cx.listener(move |w, ev, window, cx| click_entry(w, ix, &path, ev, window, cx)))
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |w, _, window, cx| select_for_context(w, ix, &path2, window, cx)),
                             );
                         let tile = drag_source(tile, w, e);
-                        entry_context_menu(drop_target(tile, e, ix, cx))
+                        entry_context_menu(drop_target(tile, e, ix, cx), cx.entity().downgrade())
                     }))
                 })
                 .collect::<Vec<_>>()
         }),
     )
-    .track_scroll(&scroll)
+    .track_scroll(scroll)
     .size_full()
-    .into_any_element()
 }
 
-/// Miller columns: ancestors on the left, current folder, then the selected subfolder.
+/// Miller columns: ancestors on the left, current folder, then the selected subfolder. One menu covers
+/// all columns: on empty space it acts on the current folder, on a row on that row (see
+/// `background_context_menu`); a menu per column or row would not draw once the columns shift.
 fn render_columns(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
     let p = palette(cx);
     let tab = w.panes[ix].tab();
@@ -735,7 +787,7 @@ fn render_columns(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl
         dirs.push(c.clone());
     }
     let n = dirs.len();
-    h_flex().size_full().children(dirs.into_iter().enumerate().map(|(k, dir)| {
+    let columns = h_flex().id(("columns-background", ix)).size_full().children(dirs.into_iter().enumerate().map(|(k, dir)| {
         let is_current = dir == tab.location;
         let entries: Vec<Entry> = w
             .cache
@@ -753,7 +805,8 @@ fn render_columns(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl
         let entries = std::rc::Rc::new(entries);
         let count = entries.len();
         let dir_for_list = dir.clone();
-        div().flex_1().min_w(px(160.)).h_full().when(k + 1 < n, |d| d.border_r_1().border_color(p.line)).child(
+        let column = div().flex_1().min_w(px(160.)).h_full().when(k + 1 < n, |d| d.border_r_1().border_color(p.line));
+        column.child(
             uniform_list(
                 SharedString::from(format!("col-{ix}-{}", dir.display())),
                 count,
@@ -781,6 +834,20 @@ fn render_columns(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl
                                 .child(div().flex_1().truncate().child(e.display_name()))
                                 .child(tag_dots(e))
                                 .when(e.is_dir(), |d| d.child(icon("chevron-right").xsmall().text_color(p.muted)))
+                                .on_mouse_down(MouseButton::Right, {
+                                    let (path, dir) = (path.clone(), dir.clone());
+                                    cx.listener(move |w, _, window, cx| {
+                                        window.prevent_default();
+                                        if w.active_pane != ix {
+                                            w.activate_pane(ix, window, cx);
+                                        }
+                                        // The actions act on the current folder's rows: make the row's column current.
+                                        if w.tab().location != dir {
+                                            w.navigate(dir.clone(), cx);
+                                        }
+                                        select_for_context(w, ix, &path, window, cx);
+                                    })
+                                })
                                 .on_click(cx.listener(move |w, ev: &ClickEvent, window, cx| {
                                     if w.tab().location != dir {
                                         // Clicking in another column moves the current folder there.
@@ -795,7 +862,8 @@ fn render_columns(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl
             )
             .size_full(),
         )
-    }))
+    }));
+    background_context_menu(columns, ix, cx)
 }
 
 impl Workspace {

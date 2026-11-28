@@ -106,9 +106,25 @@ impl TransferHandle {
     }
 }
 
+thread_local! {
+    static SLOW_TEST_TRANSFERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test seam: transfers started on this thread from now on copy in 4 KiB steps with a pause after
+/// each, so they stay `Running` for a while; `false` switches back. Only test code calls this.
+#[doc(hidden)]
+pub fn slow_test_transfers(on: bool) {
+    SLOW_TEST_TRANSFERS.set(on);
+}
+
 /// Starts a transfer on the network pool if any path is on a network mount, else the local pool.
 pub fn start_transfer(req: TransferRequest) -> TransferHandle {
-    start_with(req, Tuning::default())
+    let tuning = if SLOW_TEST_TRANSFERS.get() {
+        Tuning { chunk: 4096, chunk_delay: Duration::from_millis(20), ..Tuning::default() }
+    } else {
+        Tuning::default()
+    };
+    start_with(req, tuning)
 }
 
 /// Internal knobs; tests use them to slow copies down and inject failures.

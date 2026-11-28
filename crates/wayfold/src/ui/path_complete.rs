@@ -66,6 +66,34 @@ pub fn common_prefix(paths: &[PathBuf]) -> Option<String> {
     Some(first.chars().take(len).collect())
 }
 
+/// Tab in a path field: completes `input` to the longest common prefix of the matching folders.
+pub fn complete<T: 'static>(
+    input: &Entity<InputState>,
+    base: &Path,
+    home: &Path,
+    show_hidden: bool,
+    window: &mut Window,
+    cx: &mut Context<T>,
+) {
+    let text = input.read(cx).value().to_string();
+    let (dir, prefix) = split_query(&text, base, home);
+    let input = input.clone();
+    let fut = pool::for_path(&dir).run({
+        let dir = dir.clone();
+        move || matches(&dir, &prefix, show_hidden)
+    });
+    cx.spawn_in(window, async move |_, cx| {
+        let m = fut.await.unwrap_or_default();
+        let Some(common) = common_prefix(&m) else { return };
+        let mut out = dir.join(common).display().to_string();
+        if m.len() == 1 {
+            out.push('/');
+        }
+        let _ = input.update_in(cx, |i, window, cx| i.set_value(out, window, cx));
+    })
+    .detach();
+}
+
 impl ListDelegate for PathCompletion {
     type Item = ListItem;
 

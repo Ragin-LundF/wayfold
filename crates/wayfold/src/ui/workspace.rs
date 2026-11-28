@@ -2,6 +2,7 @@
 
 use crate::app::actions::*;
 use crate::app::listing::ListingCache;
+use crate::app::settings_model::{Settings, StartMode};
 use crate::app::state::*;
 use crate::terminal_view::{TerminalPanel, TerminalPanelEvent};
 use crate::ui::theme;
@@ -25,17 +26,13 @@ impl Drop for CancelGuard {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+/// One copy for all main windows (a gpui Global); each Workspace keeps a mirror in `prefs` (spec 10, R28).
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct Prefs {
     #[serde(with = "paths_bytes", default)]
     pub favorites: Vec<PathBuf>,
     #[serde(with = "paths_bytes", default)]
     pub recents: Vec<PathBuf>,
-    #[serde(default)]
-    pub light_theme: bool,
-    /// T02 opt-in: shell integration scripts enable terminal follow modes.
-    #[serde(default)]
-    pub shell_integration: bool,
     #[serde(default)]
     pub folder_views: Vec<FolderPref>,
     /// N04: show file name extensions (default on) and which optional columns are hidden.
@@ -71,13 +68,27 @@ fn yes() -> bool {
     true
 }
 
+impl Global for Prefs {}
+
+impl Prefs {
+    fn push_recent(&mut self, path: PathBuf) {
+        self.recents.retain(|p| p != &path);
+        self.recents.insert(0, path);
+        self.recents.truncate(MAX_RECENTS);
+    }
+
+    fn remember_folder_view(&mut self, pref: FolderPref) {
+        self.folder_views.retain(|f| f.path != pref.path);
+        self.folder_views.insert(0, pref);
+        self.folder_views.truncate(MAX_FOLDER_PREFS);
+    }
+}
+
 impl Default for Prefs {
     fn default() -> Self {
         Self {
             favorites: vec![],
             recents: vec![],
-            light_theme: false,
-            shell_integration: false,
             folder_views: vec![],
             show_extensions: true,
             hidden_columns: vec![],
@@ -92,7 +103,7 @@ impl Default for Prefs {
 }
 
 /// Per-folder view preference (N02).
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct FolderPref {
     #[serde(with = "wayfold_core::storage::path_bytes")]
     pub path: PathBuf,
@@ -107,6 +118,8 @@ type RowCache = HashMap<TabId, (RowKey, std::rc::Rc<Vec<usize>>)>;
 
 const MAX_RECENTS: usize = 12;
 const MAX_FOLDER_PREFS: usize = 500;
+/// "Open in New Window" on more folders than this asks first.
+const MAX_WINDOWS_UNASKED: usize = 10;
 /// Listing cache bound (entries across all cached folders).
 const CACHE_ENTRIES: usize = 300_000;
 
@@ -121,6 +134,8 @@ pub struct Workspace {
     pub path_input: Entity<InputState>,
     pub path_list: Entity<gpui_kit::component::list::ListState<crate::ui::path_complete::PathCompletion>>,
     pub path_editing: bool,
+    /// Mirror of the `Prefs` Global. Change it only through `update_prefs` (or `update_prefs_soon`),
+    /// which share the change with every window; a direct write is lost at the next Global update.
     pub prefs: Prefs,
     pub volumes: Vec<Mount>,
     pub tag_filter: Option<String>,
@@ -133,13 +148,17 @@ pub struct Workspace {
     pub main_window: AnyWindowHandle,
     /// Debounced prefs save while the side pane is dragged or the panel moves.
     pub(crate) pending_save: Option<Task<()>>,
+    /// A secondary window (`Start::Folder`) does not write `session.json`; prefs are shared and saved by every window.
+    secondary: bool,
+    /// The "Close this window?" alert is showing.
+    close_alert_open: bool,
     pub terminal_open: bool,
     pub queue_open: bool,
     pub terminal: Option<Entity<TerminalPanel>>,
     type_buffer: (String, Instant),
     pub status: Option<SharedString>,
     watcher: Option<notify::RecommendedWatcher>,
-    watched: HashSet<PathBuf>,
+    pub(crate) watched: HashSet<PathBuf>,
     pub home: PathBuf,
     /// List view column widths (Name, Size, Kind, Modified); adjustable by dragging (N02).
     pub columns: [f32; 4],
@@ -153,6 +172,9 @@ pub struct Workspace {
     pub size_tasks: Vec<Task<()>>,
     pub preview: crate::ui::preview::PreviewState,
     pub search: crate::ui::search::SearchState,
+    pub(crate) discovery: crate::ui::network::Discovery,
+    /// Tabs whose location is being resolved (`resolve_visible_tabs`).
+    pub(crate) resolving: HashSet<TabId>,
     /// Sorted/filtered row order per tab; recomputed only when its key changes (100k rows).
     row_cache: std::cell::RefCell<RowCache>,
     /// Tiles per row from the last icons layout; all panes share one width.
@@ -164,43 +186,120 @@ pub struct Workspace {
     pub(crate) dialog_view: Option<AnyWeakView>,
 }
 
-impl Workspace {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/".into());
-        let prefs: Prefs = storage::load("prefs");
-        let session: Session = storage::load("session");
-        let mut panes: Vec<Pane> = session
-            .panes
-            .iter()
-            .map(|sp| {
-                let mut p = Pane::new(home.clone());
-                p.tabs = sp
-                    .tabs
-                    .iter()
-                    .map(|st| {
-                        let loc = if st.location.is_dir() { st.location.clone() } else { home.clone() };
-                        let mut t = Tab::new(loc);
-                        t.view = st.view;
-                        t.sort = st.sort;
-                        t
-                    })
-                    .collect();
-                if p.tabs.is_empty() {
-                    p.tabs.push(Tab::new(home.clone()));
-                }
-                p.active = sp.active.min(p.tabs.len() - 1);
-                p
-            })
-            .take(2)
-            .collect();
-        if panes.is_empty() {
-            panes.push(Pane::new(home.clone()));
+/// Where a main window starts (spec 10, R28).
+pub enum Start {
+    /// The primary window: honours the start setting (R5), loads prefs and saves the session.
+    Restore,
+    /// A secondary window: one tab at the folder; it does not save the session.
+    Folder(PathBuf),
+}
+
+/// The folder Settings asks to start in (spec 10, R5); `None` restores the last session. A folder
+/// that is gone falls back to home.
+fn start_folder(settings: &Settings, home: &Path) -> Option<PathBuf> {
+    match settings.start {
+        StartMode::LastSession => None,
+        StartMode::Home => Some(home.to_path_buf()),
+        StartMode::Folder => {
+            let dir = resolve_input(&settings.start_folder, home, home);
+            Some(if dir.is_dir() { dir } else { home.to_path_buf() })
         }
-        let active_pane = session.active_pane.min(panes.len() - 1);
-        let favorites = if prefs.favorites.is_empty() {
-            ["", "Desktop", "Documents", "Downloads"].iter().map(|s| home.join(s)).filter(|p| p.is_dir()).collect()
-        } else {
-            prefs.favorites.clone()
+    }
+}
+
+/// `prefs.json`; without saved favorites the sidebar starts with home and its usual folders.
+fn load_prefs(home: &Path) -> Prefs {
+    let prefs: Prefs = storage::load("prefs");
+    if !prefs.favorites.is_empty() {
+        return prefs;
+    }
+    let favorites = ["", "Desktop", "Documents", "Downloads"].iter().map(|s| home.join(s)).filter(|p| p.is_dir()).collect();
+    Prefs { favorites, ..prefs }
+}
+
+/// One pane with one tab at `dir`, in the view and sort saved for that folder.
+fn start_pane(dir: PathBuf, prefs: &Prefs) -> Pane {
+    let pref = prefs.folder_views.iter().find(|f| f.path == dir).cloned();
+    let mut pane = Pane::new(dir);
+    if let Some(pref) = pref {
+        pane.tabs[0].view = pref.view;
+        pane.tabs[0].sort = pref.sort;
+    }
+    pane
+}
+
+/// Panes and tabs of `session.json` (at most two panes); a missing folder falls back to home.
+fn restore_panes(session: &Session, home: &Path) -> (Vec<Pane>, usize) {
+    let mut panes: Vec<Pane> = session
+        .panes
+        .iter()
+        .map(|sp| {
+            let mut p = Pane::new(home.to_path_buf());
+            p.tabs = sp
+                .tabs
+                .iter()
+                .map(|st| {
+                    let loc = if st.location.is_dir() { st.location.clone() } else { home.to_path_buf() };
+                    let mut t = Tab::new(loc);
+                    t.view = st.view;
+                    t.sort = st.sort;
+                    t
+                })
+                .collect();
+            if p.tabs.is_empty() {
+                p.tabs.push(Tab::new(home.to_path_buf()));
+            }
+            p.active = sp.active.min(p.tabs.len() - 1);
+            p
+        })
+        .take(2)
+        .collect();
+    if panes.is_empty() {
+        panes.push(Pane::new(home.to_path_buf()));
+    }
+    let active = session.active_pane.min(panes.len() - 1);
+    (panes, active)
+}
+
+/// Writes the session (if any), then the prefs, in one job: tests use the prefs save as the
+/// probe. The data dir and save tickets are taken now, so a later save always wins.
+pub(crate) fn save_job(prefs: &Prefs, session: Option<Session>) -> impl FnOnce() + Send + 'static {
+    let prefs = serde_json::to_value(prefs).ok();
+    let dir = storage::data_dir();
+    let session = session.map(|s| (storage::ticket(&dir, "session"), s));
+    let prefs_ticket = storage::ticket(&dir, "prefs");
+    move || {
+        if let Some((ticket, session)) = session
+            && let Err(e) = storage::save_if_latest(&ticket, &session)
+        {
+            tracing::warn!("saving session failed: {e}");
+        }
+        if let Some(p) = prefs
+            && let Err(e) = storage::save_if_latest(&prefs_ticket, &p)
+        {
+            tracing::warn!("saving prefs failed: {e}");
+        }
+    }
+}
+
+impl Workspace {
+    pub fn new(start: Start, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/".into());
+        // The Global stays the newest prefs while the app runs, even with no window open.
+        if !cx.has_global::<Prefs>() {
+            cx.set_global(load_prefs(&home));
+        }
+        let prefs = cx.global::<Prefs>().clone();
+        // Session saving goes on in every start mode; only "Reopen last session" reads its tabs back.
+        let session: Session = storage::load("session");
+        let secondary = matches!(start, Start::Folder(_));
+        let dir = match start {
+            Start::Restore => start_folder(cx.global::<Settings>(), &home),
+            Start::Folder(dir) => Some(dir),
+        };
+        let (panes, active_pane) = match dir {
+            Some(dir) => (vec![start_pane(dir, &prefs)], 0),
+            None => restore_panes(&session, &home),
         };
 
         let path_input = cx.new(|cx| InputState::new(window, cx).placeholder("Go to folder (~, /, relative)"));
@@ -222,14 +321,16 @@ impl Workspace {
             path_input,
             path_list,
             path_editing: false,
-            prefs: Prefs { favorites, ..prefs },
-            volumes: wfs::mounts(),
+            prefs,
+            volumes: vec![],
             tag_filter: None,
             standard_tags: theme::TAGS.iter().filter_map(|&(name, rgb)| Some((name, rgb, wfs::tags::standard(name)?))).collect(),
             preview_open: false,
             preview_window: None,
             main_window: window.window_handle(),
             pending_save: None,
+            secondary,
+            close_alert_open: false,
             terminal_open: false,
             queue_open: false,
             terminal: None,
@@ -248,6 +349,8 @@ impl Workspace {
             size_tasks: vec![],
             preview: Default::default(),
             search: Default::default(),
+            discovery: Default::default(),
+            resolving: HashSet::new(),
             row_cache: Default::default(),
             icons_per_row: std::cell::Cell::new(1),
             _tasks: vec![],
@@ -260,13 +363,40 @@ impl Workspace {
             this._tasks.push(t);
         }
         this._tasks.push(Self::poll_volumes(cx));
+        Self::load_volumes(cx);
         subs.push(cx.observe_window_activation(window, |_, window, cx| {
             // External clipboard and mounted volumes may change while the app is inactive.
             if window.is_window_active() {
+                crate::ui::windows::remember_active(cx);
                 cx.notify();
             }
         }));
+        subs.push(cx.observe_global::<Prefs>(|w, cx| {
+            // Every save shares the prefs, mostly unchanged (navigation): skip the redraw then.
+            if w.prefs == *cx.global::<Prefs>() {
+                return;
+            }
+            w.prefs = cx.global::<Prefs>().clone();
+            w.sync_preview_window(cx);
+            cx.notify();
+        }));
+        let workspace = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| workspace.update(cx, |w, cx| w.may_close(window, cx)).unwrap_or(true));
+        // A debounced prefs save still pending when the window goes is written now. The last main
+        // window writes on this thread, so a window reopened right away reads its session.
+        subs.push(cx.on_release(|w, cx| {
+            if crate::ui::windows::main_workspaces(cx).is_empty() {
+                save_job(&w.prefs, w.session())();
+            } else if w.pending_save.take().is_some() {
+                w.save_session(cx);
+            }
+        }));
+        subs.push(cx.observe_global::<Settings>(|w, cx| {
+            w.sync_discovery(cx);
+            w.sync_shell_integration(cx);
+        }));
         this._subscriptions = subs;
+        this.sync_discovery(cx);
         this.refresh_visible(cx);
         let focus = this.pane_focus[this.active_pane].clone();
         window.focus(&focus, cx);
@@ -363,6 +493,7 @@ impl Workspace {
         // Loads of folders no longer visible are dropped first, so `dirs` covers every running load.
         self.loads.retain(|p, _| dirs.contains(p));
         self.cache.evict(&dirs);
+        self.resolve_visible_tabs(cx);
         self.update_watches(&dirs);
     }
 
@@ -377,7 +508,7 @@ impl Workspace {
         let (done_tx, done_rx) = async_channel::bounded::<Option<String>>(1);
         let cancel = CancelToken::new();
         let (worker_dir, worker_cancel) = (dir.clone(), cancel.clone());
-        pool::for_path(&dir).execute(move || {
+        self.pool_for(&dir).execute(move || {
             let r = wfs::list_dir(&worker_dir, &worker_cancel, |b| tx.send_blocking(b).is_ok());
             let _ = done_tx.send_blocking(r.err().map(|e| e.to_string()));
         });
@@ -419,14 +550,15 @@ impl Workspace {
 
     fn update_watches(&mut self, dirs: &HashSet<PathBuf>) {
         use notify::Watcher as _;
+        let new = dirs.iter().filter(|d| !self.watched.contains(*d) && self.may_watch(d)).cloned().collect::<Vec<_>>();
         let Some(w) = self.watcher.as_mut() else { return };
         for gone in self.watched.difference(dirs).cloned().collect::<Vec<_>>() {
             let _ = w.unwatch(&gone);
             self.watched.remove(&gone);
         }
-        for d in dirs {
-            if !self.watched.contains(d) && w.watch(d, notify::RecursiveMode::NonRecursive).is_ok() {
-                self.watched.insert(d.clone());
+        for d in new {
+            if w.watch(&d, notify::RecursiveMode::NonRecursive).is_ok() {
+                self.watched.insert(d);
             }
         }
     }
@@ -482,18 +614,46 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(3)).await;
-                let Some(v) = pool::local().run(wfs::refresh_mounts).await else { return };
-                let r = this.update(cx, |w, cx| {
-                    if w.volumes != v {
-                        w.volumes = v;
-                        cx.notify();
-                    }
-                });
-                if r.is_err() {
+                if !Self::refresh_volumes(&this, cx).await {
                     return;
                 }
             }
         })
+    }
+
+    /// Fills the volume list at start on the worker pool: the first mount table read asks NSURL per volume.
+    fn load_volumes(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let Some(v) = pool::local().run(wfs::mounts).await.map(crate::ui::network::sidebar_mounts) else { return };
+            // Only an empty list: a refresh (or a test) may have filled it already.
+            let _ = this.update(cx, |w, cx| {
+                if w.volumes.is_empty() {
+                    w.volumes = v;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Reads the mount table once, without waiting for the next poll.
+    pub(crate) fn refresh_volumes_now(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            Self::refresh_volumes(&this, cx).await;
+        })
+        .detach();
+    }
+
+    /// False when the workspace or the worker pool is gone.
+    async fn refresh_volumes(this: &WeakEntity<Self>, cx: &mut AsyncApp) -> bool {
+        let Some(v) = pool::local().run(wfs::refresh_mounts).await.map(crate::ui::network::sidebar_mounts) else { return false };
+        this.update(cx, |w, cx| {
+            if w.volumes != v {
+                w.volumes = v;
+                cx.notify();
+            }
+        })
+        .is_ok()
     }
 
     // ----- navigation ------------------------------------------------------------------
@@ -505,14 +665,17 @@ impl Workspace {
         }
         let pref = self.prefs.folder_views.iter().find(|f| f.path == path).cloned();
         let t = self.tab_mut();
-        if t.navigate(path.clone()) {
-            if let Some(pref) = pref {
-                t.view = pref.view;
-                t.sort = pref.sort;
-            }
-            self.push_recent(path);
+        if !t.navigate(path.clone()) {
+            self.after_location_change(cx);
+            return;
         }
-        self.after_location_change(cx);
+        if let Some(pref) = pref {
+            t.view = pref.view;
+            t.sort = pref.sort;
+        }
+        // Saves the session too, so the location change only needs showing.
+        self.update_prefs(cx, |p| p.push_recent(path));
+        self.show_location(cx);
     }
 
     /// Shows a folder, or a file selected in its folder. False when the path does not exist.
@@ -537,20 +700,90 @@ impl Workspace {
         }
     }
 
-    fn push_recent(&mut self, path: PathBuf) {
-        self.prefs.recents.retain(|p| p != &path);
-        self.prefs.recents.insert(0, path);
-        self.prefs.recents.truncate(MAX_RECENTS);
+    /// "Open in New Tab" (spec 10, R10): every selected folder in a new tab of the active pane, the
+    /// last one active. Files in the selection are skipped.
+    pub fn open_in_new_tab(&mut self, cx: &mut Context<Self>) {
+        let folders = self.selected_entries().into_iter().filter(Entry::is_dir).map(|e| e.path).collect();
+        self.open_external(folders, cx);
+    }
+
+    /// "Open in New Window" (spec 10, R11): every selected folder in a new main window. Files are
+    /// skipped; more than `MAX_WINDOWS_UNASKED` folders ask first.
+    pub fn open_in_new_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dirs: Vec<PathBuf> = self.selected_entries().into_iter().filter(Entry::is_dir).map(|e| e.path).collect();
+        if dirs.len() <= MAX_WINDOWS_UNASKED {
+            crate::ui::windows::open_folder_windows(dirs, cx);
+            return;
+        }
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let dirs = dirs.clone();
+            alert
+                .confirm()
+                .title(format!("Open {} windows?", dirs.len()))
+                .description("Each selected folder opens in its own window.")
+                .ok_text("Open Windows")
+                .on_ok(move |_, _, cx| {
+                    crate::ui::windows::open_folder_windows(dirs.clone(), cx);
+                    true
+                })
+        });
+    }
+
+    pub fn is_primary(&self) -> bool {
+        !self.secondary
+    }
+
+    /// Takes over session saving when the primary window has closed.
+    pub fn become_primary(&mut self, cx: &mut Context<Self>) {
+        self.secondary = false;
+        self.save_session(cx);
+    }
+
+    /// Closing a window stops its transfers, so a window with running ones asks first.
+    fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let running = self.active_transfer_count();
+        if running == 0 {
+            return true;
+        }
+        // Clicking close again while the alert shows must not stack a second one. Other dialogs
+        // (a conflict question) do not count; the flag alone could be stale.
+        if self.close_alert_open && window.has_active_dialog(cx) {
+            return false;
+        }
+        self.close_alert_open = true;
+        let what = if running == 1 { "1 transfer is".to_string() } else { format!("{running} transfers are") };
+        let workspace = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (workspace, on_close) = (workspace.clone(), workspace.clone());
+            alert
+                .confirm()
+                .title("Close this window?")
+                .description(format!("{what} still running. Closing the window stops them."))
+                .ok_text("Close Window")
+                .on_ok(move |_, window, cx| {
+                    workspace.update(cx, |w, _| w.cancel_transfers()).ok();
+                    window.remove_window();
+                    true
+                })
+                .on_close(move |_, _, cx| {
+                    on_close.update(cx, |w, _| w.close_alert_open = false).ok();
+                })
+        });
+        false
     }
 
     pub fn after_location_change(&mut self, cx: &mut Context<Self>) {
+        self.show_location(cx);
+        self.save_session(cx);
+    }
+
+    fn show_location(&mut self, cx: &mut Context<Self>) {
         self.path_editing = false;
         self.refresh_visible(cx);
         let loc = self.tab().location.clone();
         if let Some(term) = &self.terminal {
             term.update(cx, |t, cx| t.browser_location_changed(loc, cx));
         }
-        self.save_session();
         cx.notify();
     }
 
@@ -560,7 +793,7 @@ impl Workspace {
             self.navigate(e.path.clone(), cx);
         } else {
             let path = e.path.clone();
-            pool::local().execute(move || {
+            self.pool_for(&path).execute(move || {
                 if let Err(err) = wayfold_core::platform::open_default(&path) {
                     tracing::warn!("open failed: {err}");
                 }
@@ -629,31 +862,28 @@ impl Workspace {
 
     /// Tab in the path field: complete to the longest common prefix of matching folders.
     pub fn complete_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use crate::ui::path_complete::{common_prefix, matches, split_query};
-        let text = self.path_input.read(cx).value().to_string();
-        let (dir, prefix) = split_query(&text, &self.tab().location, &self.home);
-        let hidden = self.filters.show_hidden;
-        let input = self.path_input.clone();
-        let fut = pool::for_path(&dir).run({
-            let dir = dir.clone();
-            move || matches(&dir, &prefix, hidden)
-        });
-        cx.spawn_in(window, async move |_, cx| {
-            let m = fut.await.unwrap_or_default();
-            let Some(common) = common_prefix(&m) else { return };
-            let mut out = dir.join(common).display().to_string();
-            if m.len() == 1 {
-                out.push('/');
-            }
-            let _ = input.update_in(cx, |i, window, cx| i.set_value(out, window, cx));
-        })
-        .detach();
+        let (input, base) = (self.path_input.clone(), self.tab().location.clone());
+        crate::ui::path_complete::complete(&input, &base, &self.home, self.filters.show_hidden, window, cx);
     }
 
     // ----- persistence -----------------------------------------------------------------
 
-    pub fn save_session(&self) {
-        let session = Session {
+    /// Changes the prefs, shares them with every window and saves them (with the session).
+    pub fn update_prefs(&mut self, cx: &mut App, change: impl FnOnce(&mut Prefs)) {
+        change(&mut self.prefs);
+        self.save_session(cx);
+    }
+
+    /// Shares this window's prefs with every window and saves them; the primary window also saves
+    /// its panes and tabs.
+    pub fn save_session(&self, cx: &mut App) {
+        cx.set_global(self.prefs.clone());
+        pool::local().execute(save_job(&self.prefs, self.session()));
+    }
+
+    /// Panes and tabs to save; `None` in a secondary window.
+    pub fn session(&self) -> Option<Session> {
+        (!self.secondary).then(|| Session {
             panes: self
                 .panes
                 .iter()
@@ -664,28 +894,14 @@ impl Workspace {
                 .collect(),
             active_pane: self.active_pane,
             filters: self.filters,
-        };
-        // Tiny files; written off the UI thread. The dir is resolved now, not when the job runs.
-        let prefs = serde_json::to_value(&self.prefs).ok();
-        let dir = storage::data_dir();
-        pool::local().execute(move || {
-            if let Err(e) = storage::save_in(&dir, "session", &session) {
-                tracing::warn!("saving session failed: {e}");
-            }
-            if let Some(p) = prefs
-                && let Err(e) = storage::save_in(&dir, "prefs", &p)
-            {
-                tracing::warn!("saving prefs failed: {e}");
-            }
-        });
+        })
     }
 
-    fn remember_folder_view(&mut self) {
+    /// Remembers the tab's view and sort for its folder (N02) and saves.
+    fn remember_folder_view(&mut self, cx: &mut App) {
         let t = self.tab();
         let pref = FolderPref { path: t.location.clone(), view: t.view, sort: t.sort };
-        self.prefs.folder_views.retain(|f| f.path != pref.path);
-        self.prefs.folder_views.insert(0, pref);
-        self.prefs.folder_views.truncate(MAX_FOLDER_PREFS);
+        self.update_prefs(cx, |p| p.remember_folder_view(pref));
     }
 
     pub fn notify_status(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -696,6 +912,14 @@ impl Workspace {
     // ----- action handlers -------------------------------------------------------------
 
     pub fn register_actions<E: InteractiveElement>(&self, el: E, cx: &mut Context<Self>) -> E {
+        // Registered only inside an ejectable volume, so File > Eject and Cmd+E are disabled elsewhere (T20).
+        let el = match self.location_volume() {
+            Some(volume) => {
+                let volume = volume.path.clone();
+                el.on_action(cx.listener(move |w, _: &EjectVolume, _, cx| w.eject(&volume, cx)))
+            }
+            None => el,
+        };
         el.on_action(cx.listener(|w, _: &GoBack, _, cx| {
             if w.tab_mut().go_back() {
                 w.after_location_change(cx);
@@ -722,13 +946,16 @@ impl Workspace {
             w.panes[w.active_pane].new_tab();
             w.after_location_change(cx);
         }))
-        .on_action(cx.listener(|w, _: &CloseTab, _, cx| {
+        .on_action(cx.listener(|w, _: &CloseTab, window, cx| {
             let id = w.tab().id;
             if w.panes[w.active_pane].close_tab(id) {
                 w.after_location_change(cx);
             } else if w.panes.len() > 1 {
                 // Closing the last tab of the second pane closes the split.
                 w.close_pane(w.active_pane, cx);
+            } else if w.may_close(window, cx) {
+                // The last tab of a single pane closes the window, asking like its close button.
+                window.remove_window();
             }
         }))
         .on_action(cx.listener(|w, _: &NextTab, _, cx| {
@@ -756,12 +983,12 @@ impl Workspace {
         .on_action(cx.listener(|w, _: &SortByModified, _, cx| w.set_sort(SortKey::Modified, cx)))
         .on_action(cx.listener(|w, _: &ToggleHidden, _, cx| {
             w.filters.show_hidden = !w.filters.show_hidden;
-            w.save_session();
+            w.save_session(cx);
             cx.notify();
         }))
         .on_action(cx.listener(|w, _: &ToggleSystem, _, cx| {
             w.filters.show_system = !w.filters.show_system;
-            w.save_session();
+            w.save_session(cx);
             cx.notify();
         }))
         .on_action(cx.listener(|w, _: &TogglePreview, _, cx| w.set_preview_open(!w.preview_open, cx)))
@@ -807,6 +1034,8 @@ impl Workspace {
                 w.open_entry(&e, cx);
             }
         }))
+        .on_action(cx.listener(|w, _: &OpenInNewTab, _, cx| w.open_in_new_tab(cx)))
+        .on_action(cx.listener(|w, _: &OpenInNewWindow, window, cx| w.open_in_new_window(window, cx)))
         .on_action(cx.listener(|w, _: &OpenCommandPalette, window, cx| w.open_palette(window, cx)))
         .on_action(cx.listener(|w, _: &AddFavorite, _, cx| w.add_favorite(cx)))
         .on_action(cx.listener(|w, _: &CopyPath, _, cx| {
@@ -815,43 +1044,34 @@ impl Workspace {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             w.notify_status("Path copied", cx);
         }))
-        .on_action(cx.listener(|w, _: &ToggleTheme, _, cx| {
-            w.prefs.light_theme = !w.prefs.light_theme;
-            theme::apply(!w.prefs.light_theme, cx);
-            w.save_session();
+        .on_action(cx.listener(|_, _: &ToggleTheme, _, cx| {
+            Settings::update(cx, |s| s.light_theme = !s.light_theme);
+            theme::apply(cx);
             cx.notify();
         }))
         .on_action(cx.listener(|w, _: &Search, window, cx| w.open_search(window, cx)))
         .on_action(cx.listener(|w, _: &ToggleGroupByKind, _, cx| {
             let s = &mut w.tab_mut().sort;
             s.group_kind = !s.group_kind;
-            w.remember_folder_view();
-            w.save_session();
+            w.remember_folder_view(cx);
             cx.notify();
         }))
         .on_action(cx.listener(|w, _: &ToggleExtensions, _, cx| {
-            w.prefs.show_extensions = !w.prefs.show_extensions;
-            w.save_session();
+            w.update_prefs(cx, |p| p.show_extensions = !p.show_extensions);
             cx.notify();
         }))
         .on_action(cx.listener(|w, _: &ToggleFoldersFirst, _, cx| {
-            w.prefs.folders_first = !w.prefs.folders_first;
-            w.save_session();
+            w.update_prefs(cx, |p| p.folders_first = !p.folders_first);
             w.scroll_cursor_into_view(cx);
         }))
         .on_action(cx.listener(|w, _: &ToggleSizeColumn, _, cx| w.toggle_column("Size", cx)))
         .on_action(cx.listener(|w, _: &ToggleKindColumn, _, cx| w.toggle_column("Kind", cx)))
         .on_action(cx.listener(|w, _: &ToggleModifiedColumn, _, cx| w.toggle_column("Modified", cx)))
         .on_action(cx.listener(|w, _: &OpenSettings, window, cx| crate::ui::settings::open_settings(w, window, cx)))
-        .on_action(cx.listener(|w, _: &ToggleShellIntegration, window, cx| {
-            w.prefs.shell_integration = !w.prefs.shell_integration;
-            let on = w.prefs.shell_integration;
-            if let Some(t) = &w.terminal {
-                t.update(cx, |t, cx| t.set_shell_integration(on, cx));
-            }
-            w.save_session();
-            let msg = if on { "Shell integration on: new terminal sessions can follow the browser" } else { "Shell integration off" };
-            window.push_notification(msg, cx);
+        .on_action(cx.listener(|_, _: &ToggleShellIntegration, window, cx| {
+            Settings::update(cx, |s| s.shell_integration = !s.shell_integration);
+            let on = cx.global::<Settings>().shell_integration;
+            window.push_notification(crate::terminal_view::shell_integration_notice(on), cx);
         }))
     }
 
@@ -877,6 +1097,15 @@ impl Workspace {
         }
     }
 
+    /// The terminal panel keeps its own copy of the opt-in; Settings, the palette and the header
+    /// button all change the `Settings` global (spec 10 R8).
+    fn sync_shell_integration(&mut self, cx: &mut Context<Self>) {
+        let on = cx.global::<Settings>().shell_integration;
+        if let Some(t) = &self.terminal {
+            t.update(cx, |t, cx| t.set_shell_integration(on, cx));
+        }
+    }
+
     pub fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.terminal_open = !self.terminal_open;
         if self.terminal_open && self.terminal.is_none() {
@@ -894,17 +1123,19 @@ impl Workspace {
                         // Two-way mode: update the bound pane; the panel suppresses the echo.
                         let p = p.clone();
                         w.tag_filter = None;
-                        if w.tab_mut().navigate(p.clone()) {
-                            w.push_recent(p);
-                        }
+                        let moved = w.tab_mut().navigate(p.clone());
                         w.path_editing = false;
                         w.refresh_visible(cx);
-                        w.save_session();
+                        if moved {
+                            w.update_prefs(cx, |prefs| prefs.push_recent(p));
+                        } else {
+                            w.save_session(cx);
+                        }
                         cx.notify();
                     }
                 }
             }));
-            let integration = self.prefs.shell_integration;
+            let integration = cx.global::<Settings>().shell_integration;
             panel.update(cx, |t, cx| {
                 t.set_shell_integration(integration, cx);
                 t.set_binding_label(format!("Pane {}", self.active_pane + 1).into(), cx);
@@ -922,9 +1153,8 @@ impl Workspace {
 
     pub fn set_view(&mut self, v: ViewMode, cx: &mut Context<Self>) {
         self.tab_mut().view = v;
-        self.remember_folder_view();
         self.refresh_visible(cx);
-        self.save_session();
+        self.remember_folder_view(cx);
         cx.notify();
     }
 
@@ -933,12 +1163,14 @@ impl Workspace {
     }
 
     fn toggle_column(&mut self, name: &str, cx: &mut Context<Self>) {
-        if self.column_visible(name) {
-            self.prefs.hidden_columns.push(name.to_string());
-        } else {
-            self.prefs.hidden_columns.retain(|c| c != name);
-        }
-        self.save_session();
+        let hide = self.column_visible(name);
+        self.update_prefs(cx, |p| {
+            if hide {
+                p.hidden_columns.push(name.to_string());
+            } else {
+                p.hidden_columns.retain(|c| c != name);
+            }
+        });
         cx.notify();
     }
 
@@ -950,8 +1182,7 @@ impl Workspace {
             s.key = key;
             s.ascending = key == SortKey::Name || key == SortKey::Kind;
         }
-        self.remember_folder_view();
-        self.save_session();
+        self.remember_folder_view(cx);
         self.scroll_cursor_into_view(cx);
     }
 
@@ -1058,8 +1289,7 @@ impl Workspace {
         let target =
             self.selected_entries().into_iter().find(|e| e.is_dir()).map(|e| e.path).unwrap_or_else(|| self.tab().location.clone());
         if !self.prefs.favorites.contains(&target) {
-            self.prefs.favorites.push(target);
-            self.save_session();
+            self.update_prefs(cx, |p| p.favorites.push(target));
         }
         cx.notify();
     }
@@ -1088,8 +1318,7 @@ impl Workspace {
 
     pub fn remove_favorite(&mut self, path: &Path, cx: &mut Context<Self>) {
         // Removes the sidebar reference only; the folder is untouched.
-        self.prefs.favorites.retain(|p| p != path);
-        self.save_session();
+        self.update_prefs(cx, |p| p.favorites.retain(|f| f != path));
         cx.notify();
     }
 
