@@ -6,6 +6,7 @@ use crate::ui::browser::a11y_label;
 use crate::ui::chrome::label_remove_favorite;
 use crate::ui::clipboard::{ClipMode, FileClipboard};
 use crate::ui::fileops::label_tag_chip;
+use crate::ui::settings::{LABEL_COPY, LABEL_PENDING, label_help_toggle, label_make, label_restore};
 use gpui_kit::TestAppContext;
 use wayfold_core::fs::tags::{self, Tag};
 
@@ -33,4 +34,14 @@ fn u40_favorite_remove_label_names_the_favorite() {
 fn u40_tag_chip_label_says_what_a_click_does() {
     assert_eq!(label_tag_chip("Blau", false), "Add tag Blau");
     assert_eq!(label_tag_chip("Blau", true), "Remove tag Blau");
+}
+
+#[test]
+fn t5_settings_labels_name_the_action_and_the_current_handler() {
+    assert_eq!(label_make("Finder"), "Make Wayfold the default file manager. Folders currently open in Finder.");
+    assert_eq!(label_restore("Path Finder"), "Restore Path Finder as the default file manager. Folders currently open in Wayfold.");
+    assert_eq!(LABEL_PENDING, "Applying the change, please wait.");
+    assert_eq!(label_help_toggle(false), "About this setting, collapsed");
+    assert_eq!(label_help_toggle(true), "About this setting, expanded");
+    assert_eq!(LABEL_COPY, "Copy the Terminal command to go back to Finder");
 }

@@ -11,6 +11,7 @@ mod keys;
 mod navigation;
 mod preview;
 mod regressions;
+mod settings;
 mod tags;
 mod terminal;
 mod theme;

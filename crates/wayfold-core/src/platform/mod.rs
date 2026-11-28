@@ -46,6 +46,26 @@ pub fn list_open_with(path: &Path) -> Vec<PathBuf> {
     apps
 }
 
+/// Finder, the system's folder handler and the way back from Wayfold (spec 09).
+pub const FINDER_APP: &str = "/System/Library/CoreServices/Finder.app";
+
+/// Any plain folder that exists on every Mac: LaunchServices picks handlers by content type, and
+/// this one is `public.folder` (unlike `/`, a volume).
+const FOLDER_SAMPLE: &str = "/Applications";
+
+/// The app that opens folders now, e.g. Finder.app (spec 09, R3). Read-only.
+pub fn folder_handler() -> Option<PathBuf> {
+    let url = NSURL::from_file_path(Path::new(FOLDER_SAMPLE))?;
+    NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&url)?.to_file_path()
+}
+
+/// Asks LaunchServices to open folders with `app` from now on. This changes a system setting, so
+/// call it only on an explicit click (R4). Asynchronous: read `folder_handler` again for the result.
+pub fn set_folder_handler(app: &Path) {
+    let (Some(app), Some(sample)) = (NSURL::from_file_path(app), NSURL::from_file_path(Path::new(FOLDER_SAMPLE))) else { return };
+    NSWorkspace::sharedWorkspace().setDefaultApplicationAtURL_toOpenContentTypeOfFileAtURL_completionHandler(&app, &sample, None);
+}
+
 /// Resolve a symlink or Finder alias to its original (F05 "reveal original").
 pub fn resolve_original(path: &Path) -> Option<PathBuf> {
     let md = std::fs::symlink_metadata(path).ok()?;
@@ -107,6 +127,14 @@ mod tests {
         std::os::unix::fs::symlink("orig", t.path().join("link")).unwrap();
         assert_eq!(resolve_original(&t.path().join("link")), Some(t.path().join("orig")));
         assert_eq!(resolve_original(&t.path().join("orig")), None);
+    }
+
+    /// Read-only against the real system; `set_folder_handler` is never called in tests (spec 09 T4).
+    #[test]
+    fn folder_handler_names_an_installed_app() {
+        let app = folder_handler().expect("macOS always has a folder handler");
+        assert!(app.extension().is_some_and(|e| e == "app") && app.is_dir(), "{}", app.display());
+        assert!(Path::new(FINDER_APP).is_dir());
     }
 
     #[test]

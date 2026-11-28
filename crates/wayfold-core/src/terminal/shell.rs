@@ -128,6 +128,10 @@ fn hex_escape(byte: u8) -> [u8; 4] {
     [b'\\', b'x', HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 0xf)]]
 }
 
+/// The reason a session gives when it was started while the user's opt-in was off; the panel
+/// offers to turn integration on instead of only showing it.
+pub const INTEGRATION_OFF: &str = "Shell integration is turned off.";
+
 /// Builds the command for `shell`, with integration hooks if `enabled` and supported. The
 /// hooks sign every marker with `nonce`, so output of other programs cannot forge them.
 pub fn shell_command(shell: &Path, enabled: bool, nonce: &str) -> (CommandBuilder, Integration) {
@@ -139,7 +143,7 @@ pub fn shell_command(shell: &Path, enabled: bool, nonce: &str) -> (CommandBuilde
     };
     if !enabled {
         command.arg("-l");
-        return (command, Integration::Unsupported("Shell integration is turned off.".into()));
+        return (command, Integration::Unsupported(INTEGRATION_OFF.into()));
     }
     let dir = match integration_dir() {
         Ok(dir) => dir,

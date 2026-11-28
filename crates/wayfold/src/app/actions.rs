@@ -93,6 +93,7 @@ actions!(
         // App
         ToggleTheme,
         ToggleShellIntegration,
+        OpenSettings,
         Quit,
     ]
 );
@@ -134,6 +135,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-alt-c", CopyPath, w),
         KeyBinding::new("cmd-ctrl-t", EditTags, w),
         KeyBinding::new("cmd-shift-k", ConnectToServer, w),
+        KeyBinding::new("cmd-,", OpenSettings, w),
         // Browser-focused only, so inputs and the terminal keep these keys.
         KeyBinding::new("cmd-a", SelectAll, b),
         KeyBinding::new("down", SelectNext, b),
@@ -175,6 +177,8 @@ pub fn set_menus(cx: &mut App) {
             items: vec![
                 MenuItem::action("Toggle Light/Dark", ToggleTheme),
                 MenuItem::action("Terminal Shell Integration", ToggleShellIntegration),
+                MenuItem::separator(),
+                MenuItem::action("Settings…", OpenSettings),
                 MenuItem::separator(),
                 MenuItem::action("Quit Wayfold", Quit),
             ],
@@ -327,6 +331,7 @@ pub fn palette_commands() -> Vec<(&'static str, Box<dyn gpui_kit::Action>)> {
         ("Create Archive…", Box::new(CreateArchive)),
         ("Extract Archive…", Box::new(ExtractArchive)),
         ("Refresh", Box::new(Refresh)),
+        ("Settings…", Box::new(OpenSettings)),
         ("Toggle Light/Dark Theme", Box::new(ToggleTheme)),
         ("Terminal: Enable/Disable Shell Integration (folder sync)", Box::new(ToggleShellIntegration)),
     ]

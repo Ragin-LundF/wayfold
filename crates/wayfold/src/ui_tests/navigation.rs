@@ -219,3 +219,22 @@ fn reopen(cx: &mut VisualTestContext) -> (Entity<Workspace>, &mut VisualTestCont
     settle(&ws, vcx);
     (ws, vcx)
 }
+
+/// Spec 09 R2: each folder macOS asks us to open gets a new tab, a file is selected in its folder,
+/// and the tab the user was in keeps its place.
+#[gpui_kit::test]
+fn opened_folders_and_files_get_their_own_tab(cx: &mut TestAppContext) {
+    let env = env_with_dirs(&["a.txt"], &["sub"]);
+    let (work, sub) = (env.work(), env.work().join("sub"));
+    let (ws, cx) = open(cx, &env);
+    let file = work.join("a.txt");
+
+    ws.update(cx, |w, cx| w.open_external(vec![sub.clone(), file.clone(), work.join("gone")], cx));
+    settle(&ws, cx);
+    assert_eq!(ws.read_with(cx, |w, _| w.pane().tabs.len()), 3, "one tab per existing path, none for a missing one");
+    assert_eq!((path(&ws, cx), selected(&ws, cx)), (work.clone(), vec![file]));
+    keys(&ws, cx, "ctrl-shift-tab");
+    assert_eq!(path(&ws, cx), sub);
+    keys(&ws, cx, "ctrl-shift-tab");
+    assert_eq!(path(&ws, cx), work, "the original tab kept its folder");
+}

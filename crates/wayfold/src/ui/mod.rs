@@ -9,6 +9,7 @@ pub mod path_complete;
 pub mod preview;
 pub mod preview_window;
 pub mod search;
+pub mod settings;
 pub mod theme;
 pub mod tools;
 pub mod tools_archive;

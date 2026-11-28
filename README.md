@@ -8,7 +8,15 @@ Wayfold is built in Rust with GPUI, using a native application interface. It is 
 
 **This is an intermediate development version.** The application is running, but behavior and design are still being refined. In-app verification, accessibility checks, performance measurements and release preparation remain in progress. The specification describes a wider scope than this introduction; it should not be read as a list of finished, release-ready features.
 
-To try the current version, build it from source on a Mac. You will need Rust through rustup and the Xcode/Metal build tools. The repository pins its Rust toolchain in `rust-toolchain.toml`.
+To install the latest release on an Apple Silicon Mac with Homebrew:
+
+```sh
+brew install --cask ragin-lundf/tap/wayfold
+```
+
+The app is not signed with an Apple developer certificate yet. On first launch, macOS refuses it: open **System Settings › Privacy & Security** and choose **Open Anyway**.
+
+To try the current version from source, build it on a Mac. You will need Rust through rustup and the Xcode/Metal build tools. The repository pins its Rust toolchain in `rust-toolchain.toml`.
 
 From the repository folder, run:
 

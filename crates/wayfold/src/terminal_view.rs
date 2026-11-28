@@ -17,8 +17,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use wayfold_core::pool;
 use wayfold_core::terminal::{
-    CellStyle, FollowController, FollowMode, Integration, KeyMods, PromptState, Session, SessionConfig, SnapshotCell, TerminalSnapshot,
-    encode_key,
+    CellStyle, FollowController, FollowMode, INTEGRATION_OFF, Integration, KeyMods, PromptState, Session, SessionConfig, SnapshotCell,
+    TerminalSnapshot, encode_key,
 };
 
 mod colors {
@@ -124,6 +124,16 @@ impl TerminalPanel {
     pub fn set_binding_label(&mut self, label: SharedString, cx: &mut Context<Self>) {
         self.binding_label = label;
         cx.notify();
+    }
+
+    /// "Turn on folder sync": switches the opt-in on (through the Workspace, which owns the pref)
+    /// and opens a session with the hooks. The old session stays: it may be running something.
+    fn enable_folder_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.shell_integration {
+            self.shell_integration = true;
+            window.dispatch_action(Box::new(crate::app::actions::ToggleShellIntegration), cx);
+        }
+        self.add_session(true, window, cx);
     }
 
     /// The bound pane moved; the active session follows it unless independent.
@@ -305,10 +315,37 @@ impl TerminalPanel {
             .child(div().min_w_0().truncate().text_color(rgb(colors::MUTED)).child(cwd))
             .child(div().flex_1())
             .when_some(self.error.clone(), |row, error| row.child(div().text_color(rgb(colors::MUTED)).child(error)))
-            .when_some(unsupported.clone(), |row, reason| row.child(div().truncate().text_color(rgb(colors::MUTED)).child(reason)))
+            .when_some(unsupported.clone(), |row, reason| {
+                if reason == INTEGRATION_OFF {
+                    // Follow and Sync need the shell hooks; offer them here instead of a cut-off reason.
+                    row.child(
+                        Button::new("terminal-enable-sync")
+                            .small()
+                            // Once the opt-in is on (e.g. from the menu), only a new session is left to do.
+                            .label(if self.shell_integration { "New synced session" } else { "Turn on folder sync" })
+                            .tooltip("Starts a new shell session that can follow the browser (shell integration)")
+                            .on_click(cx.listener(|this, _, window, cx| this.enable_folder_sync(window, cx))),
+                    )
+                } else {
+                    row.child(
+                        div()
+                            .id("terminal-unsupported")
+                            .truncate()
+                            .text_color(rgb(colors::MUTED))
+                            .child(reason.clone())
+                            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(reason.clone()).build(window, cx)),
+                    )
+                }
+            })
             .child(div().text_color(rgb(colors::ACCENT)).child(status))
             .child(div().text_color(rgb(colors::MUTED)).child(format!("Bound to {}", self.binding_label)))
-            .child(Select::new(&self.mode_select).small().w(px(140.)).accessibility_label("Follow mode").disabled(unsupported.is_some()))
+            // The Select fills its parent's height; a content-sized wrapper keeps it centred in the row.
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(140.))
+                    .child(Select::new(&self.mode_select).small().accessibility_label("Follow mode").disabled(unsupported.is_some())),
+            )
             .child(
                 Button::new("terminal-sync-now")
                     .small()

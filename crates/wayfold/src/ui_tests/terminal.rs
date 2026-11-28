@@ -8,6 +8,7 @@ use super::harness::{Env, keys, open, settle, settle_until};
 use crate::terminal_view::{TerminalPanel, app_terminal_font, cell_width, register_bundled_fonts, shape_row, terminal_font};
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Entity, Hsla, SharedString, TestAppContext, VisualTestContext, rgb};
 use std::path::{Path, PathBuf};
 use wayfold_core::terminal::{CellStyle, FollowMode, PromptState, SnapshotCell};
@@ -262,4 +263,58 @@ fn t231_backgrounds_and_cursor_cover_exactly_their_cells(cx: &mut TestAppContext
     assert_eq!(cursor_spans, cursor_swapped, "the cursor cell shows its foreground as background");
     let wide_swapped = vec![(x(0.)..x(1.), color(0x0000bb)), (x(1.)..x(3.), color(0xaa0000)), (x(3.)..x(4.), color(0x0000bb))];
     assert_eq!(wide_cursor_spans, wide_swapped, "a cursor on the second half of a wide char covers the whole wide cell");
+}
+
+/// With the opt-in off, Follow and Sync are disabled; the header offers "Turn on folder sync",
+/// which turns the pref on and opens a session whose hooks report the prompt and cwd.
+#[gpui_kit::test]
+fn turn_on_folder_sync_enables_the_pref_and_starts_a_synced_session(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    // SAFETY: serialized by the Env lock, as in `open_terminal`.
+    unsafe {
+        std::env::set_var("SHELL", "/bin/zsh");
+        std::env::remove_var("ZDOTDIR");
+    }
+    let (ws, cx) = open(cx, &env);
+    ws.update_in(cx, |w, window, cx| w.toggle_terminal(window, cx));
+    let panel = ws.read_with(cx, |w, _| w.terminal.clone().expect("terminal panel"));
+    settle_until(&ws, cx, "a shell without integration", |cx| panel.read_with(cx, |p, _| p.active_follow().is_some()));
+    assert!(!ws.read_with(cx, |w, _| w.prefs.shell_integration));
+
+    cx.update(|window, cx| window.click("terminal-enable-sync", cx));
+    let work = env.work();
+    settle_until(&ws, cx, "a synced session at an idle prompt in the work folder", |cx| {
+        panel.read_with(cx, |p, _| p.active_follow().is_some_and(|f| f.prompt_state() == PromptState::Idle && f.cwd() == Some(&work)))
+    });
+    assert!(ws.read_with(cx, |w, _| w.prefs.shell_integration), "the pref was turned on");
+    cx.update(|window, cx| window.render_frame(cx));
+    assert!(cx.update(|window, _| window.try_find("terminal-enable-sync")).is_none(), "the offer is gone for the synced session");
+    close_terminal(&panel, cx);
+}
+
+/// The opt-in was turned on from the menu while an old session runs: its button only opens a
+/// synced session and must not toggle the pref back off.
+#[gpui_kit::test]
+fn new_synced_session_keeps_the_pref_on_when_it_was_already_on(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    // SAFETY: serialized by the Env lock, as in `open_terminal`.
+    unsafe {
+        std::env::set_var("SHELL", "/bin/zsh");
+        std::env::remove_var("ZDOTDIR");
+    }
+    let (ws, cx) = open(cx, &env);
+    ws.update_in(cx, |w, window, cx| w.toggle_terminal(window, cx));
+    let panel = ws.read_with(cx, |w, _| w.terminal.clone().expect("terminal panel"));
+    settle_until(&ws, cx, "a shell without integration", |cx| panel.read_with(cx, |p, _| p.active_follow().is_some()));
+    cx.dispatch_action(crate::app::actions::ToggleShellIntegration);
+    settle(&ws, cx);
+    assert!(ws.read_with(cx, |w, _| w.prefs.shell_integration));
+
+    cx.update(|window, cx| window.click("terminal-enable-sync", cx));
+    let work = env.work();
+    settle_until(&ws, cx, "a synced session at an idle prompt in the work folder", |cx| {
+        panel.read_with(cx, |p, _| p.active_follow().is_some_and(|f| f.prompt_state() == PromptState::Idle && f.cwd() == Some(&work)))
+    });
+    assert!(ws.read_with(cx, |w, _| w.prefs.shell_integration), "the click turned the pref off again");
+    close_terminal(&panel, cx);
 }

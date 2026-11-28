@@ -39,11 +39,19 @@ pub fn save_in<T: Serialize>(dir: &Path, name: &str, value: &T) -> io::Result<()
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    let mut f = fs::File::create(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    fs::rename(&tmp, path)
+    // Unique per call: two saves of the same file at once must not share (and tear) one temp file.
+    let tmp = path.with_extension(format!("tmp-{}-{}", std::process::id(), crate::ops::next_id()));
+    let result = (|| {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        // Every call has its own temp name, so a failed save (e.g. disk full) must not leave it behind.
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Serde helper keeping paths byte-exact (non-UTF-8 names survive a round trip).
@@ -117,5 +125,20 @@ mod tests {
         write_atomic(&f, b"2").unwrap();
         assert_eq!(fs::read(&f).unwrap(), b"2");
         assert_eq!(fs::read_dir(t.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn concurrent_writes_of_one_file_all_succeed_and_leave_one_whole_file() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("prefs.json");
+        let payloads: Vec<Vec<u8>> = (0..8u8).map(|i| vec![b'a' + i; 64 * 1024]).collect();
+        std::thread::scope(|s| {
+            for p in &payloads {
+                let f = &f;
+                s.spawn(move || (0..20).for_each(|_| write_atomic(f, p).unwrap()));
+            }
+        });
+        assert!(payloads.contains(&fs::read(&f).unwrap()), "the file holds one writer's whole payload");
+        assert_eq!(fs::read_dir(t.path()).unwrap().count(), 1, "no temp file left behind");
     }
 }

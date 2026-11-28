@@ -8358,6 +8358,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "url",
  "wayfold-core",
 ]
 

@@ -58,6 +58,9 @@ pub struct Prefs {
     /// Display the panel bounds belong to; the bounds are relative to it.
     #[serde(default)]
     pub preview_window_display: Option<u64>,
+    /// The folder handler before Wayfold became the default; Settings restores it (spec 09). Never Wayfold.
+    #[serde(default)]
+    pub previous_folder_handler: Option<PathBuf>,
 }
 
 fn default_preview_width() -> f32 {
@@ -83,6 +86,7 @@ impl Default for Prefs {
             preview_window: false,
             preview_window_bounds: None,
             preview_window_display: None,
+            previous_folder_handler: None,
         }
     }
 }
@@ -511,6 +515,28 @@ impl Workspace {
         self.after_location_change(cx);
     }
 
+    /// Shows a folder, or a file selected in its folder. False when the path does not exist.
+    fn reveal(&mut self, target: PathBuf, cx: &mut Context<Self>) -> bool {
+        if target.is_dir() {
+            self.navigate(target, cx);
+        } else if let Some(parent) = target.parent().filter(|_| target.exists()) {
+            self.navigate(parent.to_path_buf(), cx);
+            self.tab_mut().select_only(&target);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Paths macOS asked us to open (spec 09, R2): each in a new tab of the active pane, so the
+    /// user's current place is kept, like Finder opening a new window.
+    pub fn open_external(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        for path in paths.into_iter().filter(|p| p.exists()) {
+            self.panes[self.active_pane].new_tab();
+            self.reveal(path, cx);
+        }
+    }
+
     fn push_recent(&mut self, path: PathBuf) {
         self.prefs.recents.retain(|p| p != &path);
         self.prefs.recents.insert(0, path);
@@ -568,15 +594,7 @@ impl Workspace {
             InputEvent::PressEnter { .. } => {
                 let text = input.read(cx).value().to_string();
                 let target = resolve_input(&text, &self.tab().location, &self.home);
-                if target.is_dir() {
-                    self.navigate(target, cx);
-                    self.focus_browser(window, cx);
-                } else if target.exists() {
-                    // A file path reveals it in its folder.
-                    if let Some(parent) = target.parent() {
-                        self.navigate(parent.to_path_buf(), cx);
-                        self.tab_mut().select_only(&target);
-                    }
+                if self.reveal(target.clone(), cx) {
                     self.focus_browser(window, cx);
                 } else {
                     self.status = Some(format!("No such folder: {}", target.display()).into());
@@ -824,6 +842,7 @@ impl Workspace {
         .on_action(cx.listener(|w, _: &ToggleSizeColumn, _, cx| w.toggle_column("Size", cx)))
         .on_action(cx.listener(|w, _: &ToggleKindColumn, _, cx| w.toggle_column("Kind", cx)))
         .on_action(cx.listener(|w, _: &ToggleModifiedColumn, _, cx| w.toggle_column("Modified", cx)))
+        .on_action(cx.listener(|w, _: &OpenSettings, window, cx| crate::ui::settings::open_settings(w, window, cx)))
         .on_action(cx.listener(|w, _: &ToggleShellIntegration, window, cx| {
             w.prefs.shell_integration = !w.prefs.shell_integration;
             let on = w.prefs.shell_integration;
