@@ -1,8 +1,11 @@
 //! Preview modes (T-233): the side pane or a floating panel window, like Quick Look. The panel
-//! never takes focus and renders the same preview as the side pane for the main window's cursor.
+//! never takes focus and renders the same preview as the side pane for the main window's cursor;
+//! a PDF it shows in PDFKit's reader (T-244), which keeps the keyboard when clicked until Esc or until
+//! the PDF goes away.
 
-use crate::ui::preview::render_preview;
-use crate::ui::theme::{NARROW_W, SIDEBAR_W};
+use crate::ui::pdf_reader::{PdfReader, pdf_key};
+use crate::ui::preview::{render_pdf_reader, render_preview};
+use crate::ui::theme::{NARROW_W, SIDEBAR_W, palette};
 use crate::ui::workspace::{Prefs, Workspace};
 use gpui_kit::*;
 use std::time::Duration;
@@ -28,6 +31,9 @@ impl Workspace {
     /// Shows or hides the preview in the saved mode.
     pub fn set_preview_open(&mut self, open: bool, cx: &mut Context<Self>) {
         self.preview_open = open;
+        if !open {
+            self.forget_preview(cx);
+        }
         self.sync_preview_window(cx);
         cx.notify();
     }
@@ -130,6 +136,10 @@ fn saved_panel_bounds(w: &Workspace, cx: &App) -> Option<(Bounds<Pixels>, Option
 /// Root view of the floating panel window.
 pub struct PreviewPanel {
     workspace: WeakEntity<Workspace>,
+    main: AnyWindowHandle,
+    pub(crate) reader: PdfReader,
+    /// Focused while a PDF is read, so Esc reaches the panel even after a click on its header.
+    focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -141,10 +151,16 @@ impl PreviewPanel {
         let subscriptions = vec![
             cx.observe_release_in(&ws, window, |_, _, window, _| window.remove_window()),
             // Like Quick Look the panel never keeps the keyboard: a click on it makes it the key
-            // window, so hand that straight back and arrows keep browsing the main window.
-            cx.observe_window_activation(window, move |_, window, cx| {
-                if window.is_window_active() {
-                    main.update(cx, |_, main, _| main.activate_window()).ok();
+            // window, so hand that straight back and arrows keep browsing the main window. A PDF
+            // being read keeps it, for scrolling, selecting and Cmd+C; Esc hands it back.
+            cx.observe_window_activation(window, |panel: &mut Self, window, cx| {
+                if !window.is_window_active() {
+                    return;
+                }
+                if panel.reader.state.is_reading() {
+                    window.focus(&panel.focus, cx);
+                } else {
+                    panel.hand_back_keyboard(cx);
                 }
             }),
             cx.observe_window_bounds(window, move |_, window, cx| {
@@ -166,6 +182,7 @@ impl PreviewPanel {
                         if w.preview_window == Some(own) {
                             w.preview_window = None;
                             w.preview_open = false;
+                            w.forget_preview(cx);
                             w.save_session(cx);
                             cx.notify();
                         }
@@ -173,12 +190,45 @@ impl PreviewPanel {
                     .ok();
             }),
         ];
-        Self { workspace: ws.downgrade(), _subscriptions: subscriptions }
+        Self { workspace: ws.downgrade(), main, reader: PdfReader::default(), focus: cx.focus_handle(), _subscriptions: subscriptions }
+    }
+
+    /// Makes the main window the key window again. Deferred: also called while the panel renders.
+    fn hand_back_keyboard(&self, cx: &mut App) {
+        let main = self.main;
+        cx.defer(move |cx| {
+            main.update(cx, |_, main, _| main.activate_window()).ok();
+        });
+    }
+
+    fn on_escape(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "escape" {
+            self.hand_back_keyboard(cx);
+        }
     }
 }
 
 impl Render for PreviewPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.workspace.update(cx, |w, cx| render_preview(w, window, cx).into_any_element()).unwrap_or_else(|_| div().into_any_element())
+        let Some(ws) = self.workspace.upgrade() else { return div().into_any_element() };
+        let wanted = ws.read(cx).focused_entry().as_ref().and_then(pdf_key);
+        let was_reading = self.reader.state.is_reading();
+        self.reader.sync(wanted.as_ref(), &ws, window, cx);
+        if was_reading && !self.reader.state.is_reading() && window.is_window_active() {
+            // The PDF went away (deleted, changed, deselected): the keyboard must not stay on an unpainted view.
+            self.hand_back_keyboard(cx);
+        }
+        let opening = wanted.as_ref().is_some_and(|key| self.reader.state.is_loading(key));
+        let reader = self.reader.shown_view(wanted.as_ref());
+        let preview = ws.update(cx, |w, cx| match reader {
+            Some(reader) => render_pdf_reader(w, reader, cx).into_any_element(),
+            // No Quick Look thumbnail while the reader opens the file; after a failed open the normal preview shows.
+            None if opening => {
+                let note = div().debug_selector(|| "preview-pdf-opening".into()).p_4().text_color(palette(cx).muted).child("Opening PDF…");
+                render_pdf_reader(w, note, cx).into_any_element()
+            }
+            None => render_preview(w, window, cx).into_any_element(),
+        });
+        div().size_full().track_focus(&self.focus).on_key_down(cx.listener(Self::on_escape)).child(preview).into_any_element()
     }
 }

@@ -135,6 +135,7 @@ impl Workspace {
             .on_action(cx.listener(|w, _: &BatchRename, window, cx| w.batch_rename_dialog(window, cx)))
             .on_action(cx.listener(|w, _: &OpenWith, window, cx| w.open_with_dialog(window, cx)))
             .on_action(cx.listener(|w, _: &RevealOriginal, _, cx| w.reveal_original(cx)))
+            .on_action(cx.listener(|w, _: &ShowInEnclosingFolder, _, cx| w.show_in_enclosing_folder(cx)))
             .on_action(cx.listener(|w, _: &GetInfo, _, cx| w.compute_sizes(cx)))
             .on_action(cx.listener(|w, _: &EditTags, window, cx| w.tags_dialog(window, cx)))
             .on_action(cx.listener(|w, _: &ConnectToServer, window, cx| w.connect_dialog(window, cx)))
@@ -238,13 +239,16 @@ impl Workspace {
             return;
         }
         let dir = self.tab().location.clone();
-        self.run_op(dir, cx, move || ops::trash(&paths));
+        self.run_op(dir, false, cx, move || ops::trash(&paths));
     }
 
     /// Run a blocking op on the right pool, then refresh, record undo and report failures.
+    /// `renames`: the op's `Done(to)` results are renames (an undone rename), which search results follow
+    /// like the renames of the op's undo record.
     fn run_op(
         &mut self,
         refresh: PathBuf,
+        renames: bool,
         cx: &mut Context<Self>,
         f: impl FnOnce() -> (Vec<ops::ItemResult>, Option<UndoAction>) + Send + 'static,
     ) {
@@ -264,6 +268,14 @@ impl Workspace {
                         ItemOutcome::Done(_) => None,
                     })
                     .collect();
+                let mut moved = undo.as_ref().map(crate::ui::search::renamed_pairs).unwrap_or_default();
+                if renames {
+                    moved.extend(results.iter().filter_map(|r| match &r.outcome {
+                        ItemOutcome::Done(to) => Some((r.path.clone(), to.clone())),
+                        _ => None,
+                    }));
+                }
+                crate::ui::search::refresh_results(w, &moved, cx);
                 if let Some(u) = undo {
                     w.undo_stack.push(u);
                 }
@@ -286,7 +298,8 @@ impl Workspace {
             return;
         };
         let dir = self.tab().location.clone();
-        self.run_op(dir, cx, move || (ops::undo(&action), None));
+        let renames = matches!(action, UndoAction::Renamed(_));
+        self.run_op(dir, renames, cx, move || (ops::undo(&action), None));
     }
 
     fn create(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -346,7 +359,7 @@ impl Workspace {
                 let dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
                 let _ = this.update(cx, |w, cx| {
                     let p2 = path.clone();
-                    w.run_op(dir, cx, move || match ops::rename(&p2, new.as_ref()) {
+                    w.run_op(dir, false, cx, move || match ops::rename(&p2, new.as_ref()) {
                         Ok(u) => (vec![], Some(u)),
                         Err(e) => (vec![ops::ItemResult { path: p2.clone(), outcome: ItemOutcome::Failed(e.to_string()) }], None),
                     });
@@ -377,7 +390,7 @@ impl Workspace {
     fn make_alias(&mut self, cx: &mut Context<Self>) {
         let entries = self.selected_entries();
         let dir = self.tab().location.clone();
-        self.run_op(dir, cx, move || {
+        self.run_op(dir, false, cx, move || {
             let mut out = vec![];
             let mut created = vec![];
             for e in entries {
@@ -407,6 +420,14 @@ impl Workspace {
             Some(orig) => self.notify_status(format!("Original not found: {}", orig.display()), cx),
             None => self.notify_status("Not an alias or symbolic link", cx),
         }
+    }
+
+    /// Search results' main action (Finder): ends the search and shows the item selected in its folder.
+    fn show_in_enclosing_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(e) = self.focused_entry() else { return };
+        let Some(parent) = e.path.parent() else { return };
+        self.navigate(parent.to_path_buf(), cx);
+        self.tab_mut().select_only(&e.path);
     }
 
     // ----- folder size (P03) -----------------------------------------------------------
@@ -550,7 +571,7 @@ impl Workspace {
                             let (entries, standard) = (entries.clone(), standard.clone());
                             let _ = this.update(cx, |w, cx| {
                                 let dir = w.tab().location.clone();
-                                w.run_op(dir, cx, move || {
+                                w.run_op(dir, false, cx, move || {
                                     let results = entries
                                         .iter()
                                         .filter_map(|e| {

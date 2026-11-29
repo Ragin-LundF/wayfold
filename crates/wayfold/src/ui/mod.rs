@@ -9,6 +9,7 @@ pub mod entry_menu;
 pub mod fileops;
 pub mod network;
 pub mod path_complete;
+pub mod pdf_reader;
 pub mod preview;
 pub mod preview_window;
 pub mod search;

@@ -5,11 +5,15 @@ pub mod app_icon;
 pub mod bonjour;
 pub mod clipboard;
 mod file_viewer;
+mod image_io;
 mod netfs;
+mod pdf;
 mod quicklook;
 pub mod spotlight;
 
 pub use file_viewer::{app_for_bundle_id, file_viewer, own_bundle_id, set_file_viewer};
+pub use image_io::{DecodedImage, decode_image};
+pub use pdf::{PdfDocument, PdfView};
 pub use quicklook::{close_quick_look, quick_look, quick_look_thumbnail};
 
 use objc2::rc::autoreleasepool;

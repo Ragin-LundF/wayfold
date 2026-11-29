@@ -183,7 +183,8 @@ impl FollowController {
 
 /// Lexical, never touching the disk (a stalled network mount would freeze the UI thread).
 /// `/tmp`, `/var` and `/etc` are the same directories as their `/private` targets on macOS.
-fn same_dir(a: &Path, b: &Path) -> bool {
+/// The same folder, lexically (`/private/tmp` = `/tmp`); never touches the disk.
+pub fn same_dir(a: &Path, b: &Path) -> bool {
     without_private_prefix(a) == without_private_prefix(b)
 }
 

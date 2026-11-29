@@ -653,3 +653,68 @@ fn t203_a_saved_shell_missing_from_the_list_says_automatic_is_used() {
     assert_eq!(chosen_shell_label(Some(Path::new("/bin/zsh")), Some(&listed)).as_ref(), "/bin/zsh");
     assert_eq!(chosen_shell_label(None, Some(&listed)).as_ref(), AUTOMATIC_SHELL);
 }
+
+fn painted(cx: &mut VisualTestContext, selector: &'static str) -> bool {
+    cx.update(|window, cx| window.render_frame(cx));
+    cx.debug_bounds(selector).is_some()
+}
+
+/// Left-clicks the bottom of the bar strip, which scrolls a list that overflows to its end.
+fn click_bar_bottom(ws: &Entity<Workspace>, cx: &mut VisualTestContext, bar: &'static str) {
+    cx.update(|window, cx| window.render_frame(cx));
+    let bounds = cx.debug_bounds(bar).expect("bar overlay is drawn");
+    cx.simulate_click(point(bounds.right() - px(4.), bounds.bottom() - px(4.)), Modifiers::none());
+    settle(ws, cx);
+}
+
+#[gpui_kit::test]
+fn t240_scroll_bars_are_drawn_in_every_view_and_the_browser_tab_turns_them_off(cx: &mut TestAppContext) {
+    let names: Vec<String> = (0..100).map(|i| format!("file-{i:03}.txt")).collect();
+    let env = Env::new(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let (ws, cx) = open(cx, &env);
+    for (view, bar) in [("cmd-1", "scrollbar-icons-0"), ("cmd-3", "scrollbar-col-0-0"), ("cmd-2", "scrollbar-list-0")] {
+        keys(&ws, cx, view);
+        assert!(painted(cx, bar), "{bar} is drawn by default");
+    }
+    assert!(painted(cx, "scrollbar-sidebar-bar"));
+
+    keys(&ws, cx, "cmd-, cmd-2");
+    assert_eq!(checked(cx, "settings-scrollbars"), Some(true));
+    click(&ws, cx, "settings-scrollbars");
+    saved_settings_match(&ws, cx, |s| !s.show_scrollbars);
+    assert!(!painted(cx, "scrollbar-list-0") && !painted(cx, "scrollbar-sidebar-bar"), "turned off: no bars");
+
+    click(&ws, cx, "settings-scrollbars");
+    saved_settings_match(&ws, cx, |s| s.show_scrollbars);
+    assert!(painted(cx, "scrollbar-list-0"));
+}
+
+#[gpui_kit::test]
+fn t240_a_click_on_the_bar_scrolls_a_long_list_and_column(cx: &mut TestAppContext) {
+    let names: Vec<String> = (0..100).map(|i| format!("file-{i:03}.txt")).collect();
+    let env = Env::new(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let (ws, cx) = open(cx, &env);
+    // (view, bar of the current folder, row selector prefix); the current column is the third (`column_dirs`).
+    for (view, bar, row) in [("cmd-2", "scrollbar-list-0", "list-row"), ("cmd-3", "scrollbar-col-0-2", "col-row")] {
+        keys(&ws, cx, view);
+        let (first, last) = (leak(format!("{row}-file-000.txt")), leak(format!("{row}-file-099.txt")));
+        assert!(painted(cx, first) && !painted(cx, last), "{view} starts at the top");
+        click_bar_bottom(&ws, cx, bar);
+        assert!(painted(cx, last) && !painted(cx, first), "{view}: the bar click scrolled to the end");
+    }
+}
+
+#[gpui_kit::test]
+fn t240_a_click_at_the_bar_spot_of_a_short_list_does_not_scroll(cx: &mut TestAppContext) {
+    let env = Env::new(&["a", "b"]);
+    let (ws, cx) = open(cx, &env);
+    keys(&ws, cx, "cmd-2");
+    click_bar_bottom(&ws, cx, "scrollbar-list-0");
+    assert!(painted(cx, "list-row-a"));
+    let offset = ws.read_with(cx, |w, _| w.scroll[&w.tab().id].0.borrow().base_handle.offset().y);
+    assert_eq!(offset, px(0.));
+}
+
+fn leak(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}

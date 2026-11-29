@@ -1,14 +1,21 @@
 //! Bounded preview decoding (P01/P02). Every reader is capped: text bytes, CSV rows, image
 //! pixels, one PDF page. HTML and Markdown are sanitized: no scripts, no remote resources.
 
+use crate::platform::{DecodedImage, decode_image};
 use crate::pool::CancelToken;
+use image::RgbaImage;
 use std::fs::File;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Once;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MAX_TEXT_BYTES: u64 = 512 * 1024;
 pub const MAX_CSV_ROWS: usize = 500;
-pub const MAX_IMAGE_PIXELS: u64 = 60_000_000;
+/// Longest side of a decoded preview image, whatever the pane size asks for.
+pub const MAX_PREVIEW_PX: u32 = 2048;
+/// Quick Look output older than this is a leftover (a thumbnail gives up after 20 s).
+const LEFTOVER_AGE: std::time::Duration = std::time::Duration::from_secs(120);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Preview {
@@ -23,12 +30,15 @@ pub enum Preview {
         rows: Vec<Vec<String>>,
         truncated: bool,
     },
+    /// `width` × `height` is the file's size as shown (EXIF-oriented); `pixels` is scaled down to fit
+    /// the requested size, in the straight-alpha BGRA GPUI draws.
     Image {
         width: usize,
         height: usize,
+        pixels: RgbaImage,
     },
-    /// Quick Look rendering (PDF first page, documents) as a PNG file.
-    Thumbnail(PathBuf),
+    /// Quick Look rendering (PDF first page, documents), scaled like `Image::pixels`.
+    Thumbnail(RgbaImage),
     Unsupported(String),
 }
 
@@ -63,9 +73,14 @@ pub fn sanitize_markdown(md: &str) -> String {
     html_img.replace_all(&s, "").into_owned()
 }
 
-/// Decode a preview for `path`. Blocking; run on the CPU/IO pool. `thumb_dir` receives
-/// Quick Look PNGs; `cancel` stops a running Quick Look thumbnail.
-pub fn load(path: &Path, thumb_dir: &Path, cancel: &CancelToken) -> Preview {
+/// Decode a preview for `path`. Blocking; run on the CPU/IO pool. Images come back fitted into
+/// `max_px` × `max_px` (at most `MAX_PREVIEW_PX`). `thumb_dir` receives Quick Look PNGs for the
+/// time of the call; `cancel` skips a job that is no longer wanted and stops a running thumbnail.
+pub fn load(path: &Path, thumb_dir: &Path, max_px: u32, cancel: &CancelToken) -> Preview {
+    if cancel.is_cancelled() {
+        return Preview::Unsupported("Preview cancelled".into());
+    }
+    let max_px = max_px.clamp(1, MAX_PREVIEW_PX);
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let text = |cap| match read_capped(path, cap) {
         Ok((b, _)) if is_binary(&b) => Err("Binary file".to_string()),
@@ -82,21 +97,56 @@ pub fn load(path: &Path, thumb_dir: &Path, cancel: &CancelToken) -> Preview {
             Err(e) => Preview::Unsupported(e),
         },
         "csv" | "tsv" => csv_preview(path, if ext == "tsv" { b'\t' } else { b',' }),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tiff" | "tif" | "ico" => match imagesize::size(path) {
-            Ok(d) if (d.width as u64) * (d.height as u64) <= MAX_IMAGE_PIXELS => Preview::Image { width: d.width, height: d.height },
-            Ok(d) => Preview::Unsupported(format!("Image too large to preview ({}×{})", d.width, d.height)),
-            Err(e) => Preview::Unsupported(format!("Unreadable image: {e}")),
+        // Animated GIF and WebP show their first frame only.
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tiff" | "tif" | "ico" | "heic" | "heif" | "avif" | "psd" | "dng" | "cr2"
+        | "cr3" | "nef" | "nrw" | "arw" | "raf" | "orf" | "rw2" | "pef" | "srw" => match decode_image(path, max_px) {
+            Ok(DecodedImage { width, height, pixels }) => Preview::Image { width, height, pixels },
+            Err(e) => Preview::Unsupported(e),
         },
-        "pdf" | "heic" | "svg" | "key" | "pages" | "numbers" | "docx" | "xlsx" | "pptx" | "rtf" | "mov" | "mp4" => {
-            match crate::platform::quick_look_thumbnail(path, 900, thumb_dir, cancel) {
-                Ok(png) => Preview::Thumbnail(png),
-                Err(e) => Preview::Unsupported(e.to_string()),
+        "pdf" | "svg" | "key" | "pages" | "numbers" | "docx" | "xlsx" | "pptx" | "rtf" | "mov" | "mp4" => {
+            match thumbnail(path, thumb_dir, max_px, cancel) {
+                Ok(pixels) => Preview::Thumbnail(pixels),
+                Err(e) => Preview::Unsupported(e),
             }
         }
         _ => match text(MAX_TEXT_BYTES) {
             Ok((text, truncated)) => Preview::Text { text, truncated },
             Err(e) => Preview::Unsupported(e),
         },
+    }
+}
+
+/// Quick Look PNG of `path` at `max_px`, decoded; the PNG's own folder is removed afterwards.
+fn thumbnail(path: &Path, thumb_dir: &Path, max_px: u32, cancel: &CancelToken) -> Result<RgbaImage, String> {
+    // Own folder per call: two files with the same name never share an output PNG.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let out_dir = thumb_dir.join(format!("{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    static CLEANUP: Once = Once::new();
+    CLEANUP.call_once(|| {
+        let thumb_dir = thumb_dir.to_path_buf();
+        crate::pool::preview().execute(move || remove_leftovers(&thumb_dir));
+    });
+    let pixels = crate::platform::quick_look_thumbnail(path, max_px, &out_dir, cancel)
+        .map_err(|e| e.to_string())
+        .and_then(|png| decode_image(&png, max_px).map(|decoded| decoded.pixels));
+    let _ = std::fs::remove_dir_all(&out_dir);
+    pixels
+}
+
+/// Removes what older builds or a crashed run left in `thumb_dir`: loose PNGs and output folders.
+/// Only stale ones: another running instance's thumbnail (at most `THUMBNAIL_PATIENCE` old) stays.
+/// Runs once, as its own job on the preview pool queued by the first thumbnail job.
+fn remove_leftovers(thumb_dir: &Path) {
+    let stale = |entry: &std::fs::DirEntry| {
+        entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > LEFTOVER_AGE))
+    };
+    for entry in std::fs::read_dir(thumb_dir).into_iter().flatten().flatten().filter(stale) {
+        let path = entry.path();
+        let _ = match entry.file_type() {
+            Ok(t) if t.is_dir() => std::fs::remove_dir_all(&path),
+            Ok(t) if t.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) => std::fs::remove_file(&path),
+            _ => Ok(()),
+        };
     }
 }
 
@@ -153,20 +203,71 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let big = t.path().join("big.txt");
         fs::write(&big, vec![b'a'; (MAX_TEXT_BYTES + 10) as usize]).unwrap();
-        match load(&big, t.path(), &CancelToken::new()) {
+        match load(&big, t.path(), 4096, &CancelToken::new()) {
             Preview::Text { text, truncated } => assert!(truncated && text.len() as u64 == MAX_TEXT_BYTES),
             p => panic!("{p:?}"),
         }
         let bin = t.path().join("x.dat");
         fs::write(&bin, b"\x00\x01\x02").unwrap();
-        assert!(matches!(load(&bin, t.path(), &CancelToken::new()), Preview::Unsupported(_)));
+        assert!(matches!(load(&bin, t.path(), 4096, &CancelToken::new()), Preview::Unsupported(_)));
         let csv = t.path().join("a.csv");
         fs::write(&csv, (0..600).map(|i| format!("{i},x\n")).collect::<String>()).unwrap();
         assert!(
-            matches!(load(&csv, t.path(), &CancelToken::new()), Preview::Csv { truncated: true, ref rows } if rows.len() == MAX_CSV_ROWS)
+            matches!(load(&csv, t.path(), 4096, &CancelToken::new()), Preview::Csv { truncated: true, ref rows } if rows.len() == MAX_CSV_ROWS)
         );
         let bad_png = t.path().join("bad.png");
         fs::write(&bad_png, b"not a png").unwrap();
-        assert!(matches!(load(&bad_png, t.path(), &CancelToken::new()), Preview::Unsupported(_)));
+        assert!(matches!(load(&bad_png, t.path(), 4096, &CancelToken::new()), Preview::Unsupported(_)));
+    }
+
+    #[test]
+    fn an_image_is_never_decoded_larger_than_the_hard_cap() {
+        let t = tempfile::tempdir().unwrap();
+        let photo = t.path().join("photo.png");
+        image::RgbaImage::new(3000, 1000).save(&photo).unwrap();
+
+        let Preview::Image { pixels, .. } = load(&photo, t.path(), u32::MAX, &CancelToken::new()) else { panic!("an image preview") };
+        assert_eq!(pixels.width(), MAX_PREVIEW_PX, "never larger than the hard cap");
+    }
+
+    #[test]
+    fn a_cancelled_job_is_skipped_without_decoding() {
+        let t = tempfile::tempdir().unwrap();
+        let photo = t.path().join("photo.png");
+        image::RgbaImage::new(10, 10).save(&photo).unwrap();
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        assert_eq!(load(&photo, t.path(), 600, &cancel), Preview::Unsupported("Preview cancelled".into()));
+    }
+
+    #[test]
+    fn stale_quick_look_leftovers_are_removed_and_fresh_output_stays() {
+        let t = tempfile::tempdir().unwrap();
+        let old = std::time::SystemTime::now() - LEFTOVER_AGE * 2;
+        let age = |path: &Path| File::open(path).unwrap().set_modified(old).unwrap();
+        let (old_png, old_dir, fresh_png, old_text) =
+            (t.path().join("a.pdf.png"), t.path().join("123-4"), t.path().join("b.pdf.png"), t.path().join("notes.txt"));
+        for file in [&old_png, &fresh_png, &old_text] {
+            fs::write(file, b"x").unwrap();
+        }
+        fs::create_dir(&old_dir).unwrap();
+        fs::write(old_dir.join("c.pdf.png"), b"x").unwrap();
+        for path in [&old_png, &old_dir, &old_text] {
+            age(path);
+        }
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (target_file, old_link) = (elsewhere.path().join("keep.png"), t.path().join("123-5"));
+        fs::write(&target_file, b"x").unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), &old_link).unwrap();
+        age(&target_file);
+        // The link's own time: `touch -h` sets it without following the link.
+        let touched = std::process::Command::new("/usr/bin/touch").args(["-h", "-t", "202001010000"]).arg(&old_link).status().unwrap();
+        assert!(touched.success());
+
+        remove_leftovers(t.path());
+        assert!(!old_png.exists() && !old_dir.exists(), "stale PNGs and folders are gone");
+        assert!(fresh_png.exists(), "a running thumbnail's output stays");
+        assert!(old_text.exists(), "only PNGs and folders are touched");
+        assert!(old_link.is_symlink() && target_file.exists(), "a link is neither followed nor removed");
     }
 }

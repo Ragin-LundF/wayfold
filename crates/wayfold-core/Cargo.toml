@@ -13,12 +13,18 @@ tracing.workspace = true
 plist = "1.10"
 ammonia = "4.1"
 csv = "1.4"
-imagesize = "0.14"
+# Only for `RgbaImage`, the pixel buffer previews hand to GPUI; decoding is ImageIO's (T-241).
+image = { version = "0.25", default-features = false }
 regex = "1.13"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL", "NSArray", "NSDictionary", "NSValue", "NSObject", "NSEnumerator", "NSBundle", "NSData"] }
 objc2 = "0.6"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFBase", "CFDictionary", "CFNumber", "CFString", "CFURL", "CFCGTypes"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
+objc2-image-io = { version = "0.3.2", default-features = false, features = ["std", "CGImageSource", "CGImageProperties", "objc2-core-graphics"] }
 block2 = "0.6"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSApplication", "NSImage", "NSResponder"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSApplication", "NSImage", "NSResponder", "NSColor", "NSView", "objc2-core-foundation"] }
+# PDF reading in the preview panel (T-244).
+objc2-pdf-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-app-kit", "PDFDocument", "PDFView"] }
 portable-pty = "0.9"
 alacritty_terminal = { version = "0.26", default-features = false }
 blake3 = "1.8"
@@ -31,3 +37,5 @@ unrar = "0.5.8"
 
 [dev-dependencies]
 tempfile.workspace = true
+# Test fixtures only (PNG, JPEG with EXIF); GPUI builds these codecs anyway.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

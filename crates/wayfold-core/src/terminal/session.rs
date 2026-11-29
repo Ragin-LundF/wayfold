@@ -2,11 +2,12 @@
 //! takes input and resizes. Reading and writing run on their own threads, so the UI never
 //! blocks on the shell.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -19,12 +20,16 @@ use alacritty_terminal::vte::ansi::Processor;
 use portable_pty::{MasterPty, PtySize, native_pty_system};
 
 use super::osc::{OscScanner, ShellEvent};
+use super::process::{ForegroundProcess, ForegroundQuery, foreground_pgrp};
+use super::program_status::{AgentEvent, AgentStatus, MAX_TITLE_CHARS, PROBE_REPLY, plain_text};
 use super::shell::{Integration, resolve_shell, shell_command};
 use super::snapshot::{TerminalSnapshot, capture};
 
 pub const SCROLLBACK_LINES: usize = 10_000;
 /// How long the reader and writer threads wait on the PTY before checking for the session's end.
 const POLL_SLICE_MS: libc::c_int = 200;
+/// Agent statuses kept until taken; older ones are dropped first, so a session nobody reads stays bounded.
+const MAX_PENDING_STATUSES: usize = 64;
 
 pub struct SessionConfig {
     pub cwd: PathBuf,
@@ -45,6 +50,8 @@ pub struct Session {
     /// Set when the session is dropped: the reader and writer threads end, and the shell is killed,
     /// even when it ignores SIGHUP and keeps the PTY open.
     stop: Arc<AtomicBool>,
+    foreground: ForegroundQuery,
+    signals: Arc<ScreenSignals>,
 }
 
 struct Shared {
@@ -52,16 +59,37 @@ struct Shared {
     parser: Processor,
     scanner: OscScanner,
     events: Vec<ShellEvent>,
+    agent_statuses: VecDeque<AgentStatus>,
     exited: bool,
 }
 
-/// Sends the terminal's answers to queries (cursor position, device attributes) to the shell.
-struct Responder(mpsc::Sender<Vec<u8>>);
+/// Sends the terminal's answers to queries (cursor position, device attributes) to the shell, and
+/// records the window title and bells.
+struct Responder {
+    input: mpsc::Sender<Vec<u8>>,
+    signals: Arc<ScreenSignals>,
+}
+
+/// What the running program signals besides the screen, readable without the terminal's lock.
+#[derive(Default)]
+struct ScreenSignals {
+    /// Last OSC 0/2 title, as plain text (unsigned: display only).
+    title: Mutex<Option<String>>,
+    bells: AtomicU64,
+}
 
 impl EventListener for Responder {
     fn send_event(&self, event: Event) {
-        if let Event::PtyWrite(text) = event {
-            let _ = self.0.send(text.into_bytes());
+        match event {
+            Event::PtyWrite(text) => {
+                let _ = self.input.send(text.into_bytes());
+            }
+            Event::Title(title) => *lock_title(&self.signals) = plain_text(title.as_bytes(), MAX_TITLE_CHARS),
+            Event::ResetTitle => *lock_title(&self.signals) = None,
+            Event::Bell => {
+                self.signals.bells.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
         }
     }
 }
@@ -111,20 +139,35 @@ impl Session {
         let (changed_tx, changed) = async_channel::bounded(1);
         let term_config = Config { scrolling_history: SCROLLBACK_LINES, osc52: Osc52::Disabled, ..Config::default() };
         let size = GridSize { rows: usize::from(rows), cols: usize::from(cols) };
+        let signals = Arc::new(ScreenSignals::default());
+        let responder = Responder { input: input.clone(), signals: Arc::clone(&signals) };
+        let foreground = ForegroundQuery::new(dup_cloexec(master_fd)?);
         let shared = Arc::new(Mutex::new(Shared {
-            term: Term::new(term_config, &size, Responder(input.clone())),
+            term: Term::new(term_config, &size, responder),
             parser: Processor::new(),
             scanner: OscScanner::new(local_host_name(), &nonce),
             events: Vec::new(),
+            agent_statuses: VecDeque::new(),
             exited: false,
         }));
 
+        let shell_pid = child.process_id().and_then(|pid| libc::pid_t::try_from(pid).ok());
+        let probe_input = input.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let (reader_stop, writer_stop) = (Arc::clone(&stop), Arc::clone(&stop));
         thread::Builder::new().name("terminal-writer".into()).spawn(move || write_loop(&writer, &input_rx, &writer_stop))?;
         let reader_shared = Arc::clone(&shared);
         thread::Builder::new().name("terminal-reader".into()).spawn(move || {
-            read_loop(&reader, &reader_stop, &reader_shared, &changed_tx);
+            // One reply per foreground program: a `cat` of a file full of probes never reads the
+            // replies, and they would all reach the line editor when it exits.
+            let answered = std::cell::Cell::new(None);
+            read_loop(&reader, &reader_stop, &reader_shared, &changed_tx, |pty| {
+                let foreground = foreground_pgrp(pty);
+                if program_in_foreground(foreground, shell_pid) && answered.get() != foreground {
+                    answered.set(foreground);
+                    let _ = probe_input.send(PROBE_REPLY.to_vec());
+                }
+            });
             drop(reader);
             if reader_stop.load(Ordering::Relaxed) {
                 // SIGHUP, then SIGKILL after a grace period: a shell that ignores SIGHUP is not left
@@ -136,7 +179,7 @@ impl Session {
             let _ = changed_tx.try_send(());
         })?;
 
-        Ok(Self { shared, input, master: pair.master, integration, changed, stop })
+        Ok(Self { shared, input, master: pair.master, integration, changed, stop, foreground, signals })
     }
 
     /// Fires (coalesced) whenever the screen, shell events or exit state changed.
@@ -199,6 +242,34 @@ impl Session {
         std::mem::take(&mut lock(&self.shared).events)
     }
 
+    /// OSC 7501 agent statuses since the last call, in order (at most the newest 64). Unsigned: for
+    /// display only, never for navigation or other actions.
+    pub fn take_agent_statuses(&self) -> Vec<AgentStatus> {
+        lock(&self.shared).agent_statuses.drain(..).collect()
+    }
+
+    /// The leader of the terminal's foreground process group. May wait on a hung network share (see
+    /// [`ForegroundQuery`]), so not for the UI thread: poll [`Self::foreground_query`] on a worker.
+    pub fn foreground(&self) -> Option<ForegroundProcess> {
+        self.foreground.foreground()
+    }
+
+    /// A `Send` handle for [`Self::foreground`], for polling on a worker.
+    pub fn foreground_query(&self) -> ForegroundQuery {
+        self.foreground.clone()
+    }
+
+    /// The last window title (OSC 0/2) as plain text; `None` after a reset or an empty title.
+    /// Unsigned: display only.
+    pub fn window_title(&self) -> Option<String> {
+        lock_title(&self.signals).clone()
+    }
+
+    /// Bells (BEL) rung since the session started; compare with an earlier value to see new ones.
+    pub fn bell_count(&self) -> u64 {
+        self.signals.bells.load(Ordering::Relaxed)
+    }
+
     fn mode(&self) -> TermMode {
         *lock(&self.shared).term.mode()
     }
@@ -212,8 +283,10 @@ impl Drop for Session {
     }
 }
 
-fn read_loop(mut reader: &File, stop: &AtomicBool, shared: &Mutex<Shared>, changed: &async_channel::Sender<()>) {
+/// `on_probe` runs at most once per read that holds an OSC 7501 probe, outside the lock.
+fn read_loop(mut reader: &File, stop: &AtomicBool, shared: &Mutex<Shared>, changed: &async_channel::Sender<()>, on_probe: impl Fn(&File)) {
     let mut buf = vec![0u8; 64 * 1024];
+    let mut agent = Vec::new();
     while wait_ready(reader, libc::POLLIN, stop) {
         let count = match reader.read(&mut buf) {
             Ok(0) => return,
@@ -223,10 +296,25 @@ fn read_loop(mut reader: &File, stop: &AtomicBool, shared: &Mutex<Shared>, chang
         };
         let bytes = &buf[..count];
         let mut guard = lock(shared);
-        let Shared { term, parser, scanner, events, .. } = &mut *guard;
-        scanner.scan(bytes, events);
+        let Shared { term, parser, scanner, events, agent_statuses, .. } = &mut *guard;
+        scanner.scan(bytes, events, &mut agent);
         parser.advance(term, bytes);
+        let mut probed = false;
+        for event in agent.drain(..) {
+            match event {
+                AgentEvent::ProbeRequest => probed = true,
+                AgentEvent::Status(status) => {
+                    if agent_statuses.len() == MAX_PENDING_STATUSES {
+                        agent_statuses.pop_front();
+                    }
+                    agent_statuses.push_back(status);
+                }
+            }
+        }
         drop(guard);
+        if probed {
+            on_probe(reader);
+        }
         let _ = changed.try_send(());
     }
 }
@@ -264,6 +352,13 @@ fn wait_ready(file: &File, events: libc::c_short, stop: &AtomicBool) -> bool {
     false
 }
 
+/// Whether a program, not the shell at its prompt, holds the terminal. Only then is a probe
+/// answered: at the prompt the answer would land as text in the line editor. Job-control shells
+/// give each command its own process group; unknown means no.
+fn program_in_foreground(foreground: Option<libc::pid_t>, shell: Option<libc::pid_t>) -> bool {
+    matches!((foreground, shell), (Some(foreground), Some(shell)) if foreground != shell)
+}
+
 fn is_retry(error: &io::Error) -> bool {
     matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
 }
@@ -292,6 +387,10 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
     shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock_title(signals: &ScreenSignals) -> MutexGuard<'_, Option<String>> {
+    signals.title.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn pty_size(rows: u16, cols: u16) -> PtySize {
@@ -426,6 +525,63 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         drop(input);
+    }
+
+    #[test]
+    fn only_a_program_in_the_foreground_gets_a_probe_reply() {
+        assert!(program_in_foreground(Some(200), Some(100)));
+        assert!(!program_in_foreground(Some(100), Some(100)));
+        assert!(!program_in_foreground(None, Some(100)));
+        assert!(!program_in_foreground(Some(200), None));
+    }
+
+    /// The reply lands in the terminal's input, so the line discipline echoes it (`^[]7501;?states=…`).
+    /// A probe from the shell's own `printf` builtin (at the prompt) gets none; one from a child does.
+    #[test]
+    fn probe_is_answered_for_a_child_but_not_at_the_shell_prompt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = spawn("/bin/sh", dir.path(), false);
+        session.write(b"printf '\\033]7501;?\\007\\033]7501;state=working:app=codex\\033\\\\'; echo at-prompt\r".to_vec());
+        wait_for(&session, "builtin printf", |snap| snap.text_lines().iter().any(|line| line == "at-prompt"));
+        let states: Vec<_> = session.take_agent_statuses().iter().map(|status| status.state).collect();
+        assert_eq!(states, vec![super::super::ProgramState::Working]);
+
+        session.write(b"sh -c 'printf \"\\033]7501;?\\007\"; sleep 2' # child\r".to_vec());
+        let child_line = |lines: &[String]| lines.iter().position(|line| line.ends_with("# child"));
+        let first_reply = |lines: &[String]| lines.iter().position(|line| line.contains("states=idle"));
+        let lines = wait_for(&session, "probe reply", |snap| {
+            let lines = snap.text_lines();
+            child_line(&lines).is_some() && first_reply(&lines).is_some()
+        })
+        .text_lines();
+        assert!(first_reply(&lines) > child_line(&lines), "reply at the prompt: {lines:#?}");
+    }
+
+    #[test]
+    fn a_child_in_the_foreground_is_seen_with_its_name_and_cwd_and_titles_and_bells_are_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("sub")).expect("sub");
+        let session = spawn("/bin/sh", dir.path(), false);
+        let query = session.foreground_query();
+        let foreground_name = || query.foreground().map(|process| process.name);
+        let wait_until = |what: &str, condition: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !condition() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}: {:?}", query.foreground());
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        session.write(b"printf '\\033]0;my title\\007\\007\\007'; cd sub && sleep 30\r".to_vec());
+        wait_until("sleep in the foreground", &|| foreground_name().as_deref() == Some("sleep"));
+        let sleep = session.foreground().expect("foreground");
+        assert_eq!(sleep.cwd, Some(dir.path().join("sub").canonicalize().expect("canonical")));
+        // The reader may not have parsed the printf output yet when sleep shows up in front.
+        wait_until("title and bells", &|| session.window_title().as_deref() == Some("my title") && session.bell_count() == 2);
+
+        session.write(b"\x03".to_vec());
+        wait_until("the shell back in the foreground", &|| foreground_name().is_some_and(|name| name != "sleep"));
+        session.write(b"printf '\\033]2;\\007'\r".to_vec());
+        wait_until("title reset", &|| session.window_title().is_none());
     }
 
     #[test]

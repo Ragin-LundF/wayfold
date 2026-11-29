@@ -2,13 +2,18 @@
 //! markers). The bytes are still fed to the terminal parser unchanged; this only listens.
 //! Only sequences signed with the session's nonce (`k=<nonce>`) count: any program can print
 //! OSC 7 / 133 (a remote shell's integration, `cat` of a log), but only our hooks know the nonce.
+//! It also picks up the unsigned OSC 7501 agent status (`program_status`), into a separate list:
+//! that one may only feed a status display, never navigation.
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
-/// Longest OSC body we keep; longer ones (e.g. huge titles) are dropped, not buffered.
-const MAX_OSC_LEN: usize = 8192;
+use super::program_status::{self, AgentEvent};
+
+/// Longest OSC body we keep; longer ones (e.g. huge titles) are dropped, not buffered. Fits an
+/// OSC 7501 `msg` of 2048 multi-byte characters in base64.
+const MAX_OSC_LEN: usize = 16 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShellEvent {
@@ -53,7 +58,7 @@ impl OscScanner {
         }
     }
 
-    pub fn scan(&mut self, bytes: &[u8], events: &mut Vec<ShellEvent>) {
+    pub fn scan(&mut self, bytes: &[u8], events: &mut Vec<ShellEvent>, agent: &mut Vec<AgentEvent>) {
         for &byte in bytes {
             self.state = match (std::mem::take(&mut self.state), byte) {
                 (State::Ground, 0x1b) => State::Escape,
@@ -65,13 +70,13 @@ impl OscScanner {
                 }
                 (State::Escape, 0x1b) => State::Escape,
                 (State::Escape, _) => State::Ground,
-                (State::Osc, 0x07) => self.finish(events),
+                (State::Osc, 0x07) => self.finish(events, agent),
                 (State::Osc, 0x1b) => State::OscEscape,
                 (State::Osc, _) => {
                     self.push(byte);
                     State::Osc
                 }
-                (State::OscEscape, b'\\') => self.finish(events),
+                (State::OscEscape, b'\\') => self.finish(events, agent),
                 // ESC inside an OSC aborts it and starts a new escape sequence.
                 (State::OscEscape, b']') => {
                     self.body.clear();
@@ -91,11 +96,13 @@ impl OscScanner {
         }
     }
 
-    fn finish(&mut self, events: &mut Vec<ShellEvent>) -> State {
-        if !self.overflow
-            && let Some(event) = parse_osc(&self.body, &self.local_host, &self.nonce)
-        {
-            events.push(event);
+    fn finish(&mut self, events: &mut Vec<ShellEvent>, agent: &mut Vec<AgentEvent>) -> State {
+        if !self.overflow {
+            if let Some(payload) = self.body.strip_prefix(b"7501;") {
+                agent.extend(program_status::parse(payload));
+            } else if let Some(event) = parse_osc(&self.body, &self.local_host, &self.nonce) {
+                events.push(event);
+            }
         }
         self.body.clear();
         State::Ground
@@ -156,15 +163,20 @@ fn hex_value(byte: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::program_status::{AgentStatus, BlockedKind, ProgramState};
     use super::*;
 
-    fn scan_chunks(chunks: &[&[u8]]) -> Vec<ShellEvent> {
+    fn scan_all(chunks: &[&[u8]]) -> (Vec<ShellEvent>, Vec<AgentEvent>) {
         let mut scanner = OscScanner::new("myhost", "n0nce");
-        let mut events = Vec::new();
+        let (mut events, mut agent) = (Vec::new(), Vec::new());
         for chunk in chunks {
-            scanner.scan(chunk, &mut events);
+            scanner.scan(chunk, &mut events, &mut agent);
         }
-        events
+        (events, agent)
+    }
+
+    fn scan_chunks(chunks: &[&[u8]]) -> Vec<ShellEvent> {
+        scan_all(chunks).0
     }
 
     #[test]
@@ -232,5 +244,58 @@ mod tests {
         huge.extend(std::iter::repeat_n(b'a', MAX_OSC_LEN + 10));
         huge.extend(b"\x07\x1b]133;C;k=n0nce\x07");
         assert_eq!(scan_chunks(&[&huge]), vec![ShellEvent::CommandStart]);
+    }
+
+    fn agent_status(state: ProgramState, app: Option<&str>, kind: Option<BlockedKind>, msg: Option<&str>) -> AgentEvent {
+        AgentEvent::Status(AgentStatus {
+            state,
+            app: app.map(Into::into),
+            kind,
+            id: None,
+            progress: None,
+            title: None,
+            msg: msg.map(Into::into),
+        })
+    }
+
+    /// The byte sequences captured from Claude Code 2.1.332 (BEL) and Codex 0.172.0 (ST) in the T1 spike.
+    #[test]
+    fn t1_agent_fixtures_split_across_reads_with_bel_and_st() {
+        let stream: &[u8] = b"\x1b]7501;?\x07\x1b[>0q\
+            \x1b]7501;state=blocked:app=claude-code:kind=permission:msg=dHJ1c3QgdGhpcyBmb2xkZXI=\x07\
+            \x1b]7501;state=clear\x07\x1b]7501;state=idle:app=claude-code\x07\
+            \x1b]133;C;k=n0nce\x07\x1b]7501;state=working:app=claude-code\x07text\x1b]7501;state=done:app=claude-code\x07\
+            \x1b]7501;state=idle:app=codex\x1b\\\x1b]7501;state=done:app=codex\x1b\\\x1b]7501;state=clear\x1b\\";
+        let claude = Some("claude-code");
+        let codex = Some("codex");
+        let expected = vec![
+            AgentEvent::ProbeRequest,
+            agent_status(ProgramState::Blocked, claude, Some(BlockedKind::Permission), Some("trust this folder")),
+            agent_status(ProgramState::Clear, None, None, None),
+            agent_status(ProgramState::Idle, claude, None, None),
+            agent_status(ProgramState::Working, claude, None, None),
+            agent_status(ProgramState::Done, claude, None, None),
+            agent_status(ProgramState::Idle, codex, None, None),
+            agent_status(ProgramState::Done, codex, None, None),
+            agent_status(ProgramState::Clear, None, None, None),
+        ];
+        let whole = (vec![ShellEvent::CommandStart], expected);
+        for split in 0..stream.len() {
+            let (first, second) = stream.split_at(split);
+            assert_eq!(scan_all(&[first, second]), whole, "split at {split}");
+        }
+        let bytewise: Vec<&[u8]> = stream.chunks(1).collect();
+        assert_eq!(scan_all(&bytewise), whole);
+    }
+
+    #[test]
+    fn agent_status_never_becomes_a_shell_event_and_oversized_ones_are_dropped() {
+        assert_eq!(scan_all(&[b"\x1b]7501;state=working:k=n0nce\x07\x1b]7501;7;k=n0nce;file:///tmp\x07"]).0, vec![]);
+        assert_eq!(scan_all(&[b"\x1b]7501\x07\x1b]7501;nonsense\x07\x1b]75011;state=done\x07"]), (vec![], vec![]));
+
+        let mut huge = b"\x1b]7501;state=blocked:msg=".to_vec();
+        huge.extend(std::iter::repeat_n(b'Q', MAX_OSC_LEN));
+        huge.extend(b"\x1b\\\x1b]7501;state=done\x1b\\");
+        assert_eq!(scan_all(&[&huge]).1, vec![agent_status(ProgramState::Done, None, None, None)]);
     }
 }

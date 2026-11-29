@@ -77,6 +77,20 @@ pub fn cpu() -> &'static Pool {
     P.get_or_init(|| Pool::new("wp-cpu", 4))
 }
 
+/// Preview decodes (ImageIO, Quick Look thumbnails) on local disks. A started decode cannot be
+/// cancelled, so arrowing through large files fills only this pool, never listings and saves.
+pub fn preview() -> &'static Pool {
+    static P: OnceLock<Pool> = OnceLock::new();
+    P.get_or_init(|| Pool::new("wp-preview", 2))
+}
+
+/// Terminal foreground samples (agent poll). A sample may hang on a stalled share holding the
+/// agent's cwd or executable; this pool keeps that from holding up `wp-net` listings.
+pub fn proc() -> &'static Pool {
+    static P: OnceLock<Pool> = OnceLock::new();
+    P.get_or_init(|| Pool::new("wp-proc", 1))
+}
+
 /// Pick the pool for a path: network mounts get the isolated pool, so a stalled share never holds a
 /// `local` worker. Lexical (memory only, safe on the UI thread): a path that reaches a share through
 /// a symlink counts as local here; callers that know the resolved path pass that one.

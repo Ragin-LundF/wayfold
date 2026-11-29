@@ -3,7 +3,7 @@
 use crate::app::actions::*;
 use crate::app::settings_model::{Settings, SidebarSection};
 use crate::app::state::*;
-use crate::ui::browser::{DragPreview, icon, render_pane};
+use crate::ui::browser::{DragPreview, icon, render_pane, scrollbar};
 use crate::ui::theme::{NARROW_W, Palette, SIDEBAR_W, STATUS_H, TERMINAL_H, TOOLBAR_H, palette};
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -51,7 +51,7 @@ pub fn render_workspace(w: &mut Workspace, window: &mut Window, cx: &mut Context
                 .flex_1()
                 .min_h_0()
                 .relative()
-                .child(render_sidebar(w, narrow, cx))
+                .child(render_sidebar(w, narrow, window, cx))
                 .child(main)
                 .when_some(preview, |d, pv| {
                     let pane = div().w(px(preview_w)).h_full().child(pv).child(preview_resize_handle());
@@ -322,7 +322,7 @@ fn navigate_on_click(path: PathBuf) -> impl Fn(&mut Workspace, &ClickEvent, &mut
     }
 }
 
-fn render_sidebar(w: &Workspace, narrow: bool, cx: &mut Context<Workspace>) -> impl IntoElement {
+fn render_sidebar(w: &Workspace, narrow: bool, window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
     let p = palette(cx);
     let loc = w.tab().location.clone();
     let width = if narrow { 140. } else { SIDEBAR_W };
@@ -337,17 +337,8 @@ fn render_sidebar(w: &Workspace, narrow: bool, cx: &mut Context<Workspace>) -> i
         .map(|s| (s, settings.is_collapsed(s)))
         .collect();
 
-    let mut sidebar = v_flex()
-        .id("sidebar")
-        .w(px(width))
-        .flex_none()
-        .h_full()
-        .px_2()
-        .py_1()
-        .bg(p.panel)
-        .border_r_1()
-        .border_color(p.line)
-        .overflow_y_scroll();
+    let scroll = window.use_keyed_state("sidebar-scroll", cx, |_, _| ScrollHandle::new()).read(cx).clone();
+    let mut sidebar = v_flex().id("sidebar").size_full().px_2().py_1().overflow_y_scroll().track_scroll(&scroll);
     for (ix, &(section, collapsed)) in sections.iter().enumerate() {
         let prev = ix.checked_sub(1).map(|i| sections[i].0);
         let next = sections.get(ix + 1).map(|s| s.0);
@@ -366,7 +357,8 @@ fn render_sidebar(w: &Workspace, narrow: bool, cx: &mut Context<Workspace>) -> i
                 .children(items),
         );
     }
-    sidebar
+    let bar = scrollbar(&scroll, "sidebar-bar".into(), cx);
+    div().relative().w(px(width)).flex_none().h_full().bg(p.panel).border_r_1().border_color(p.line).child(sidebar).children(bar)
 }
 
 fn section_items(
@@ -545,6 +537,16 @@ fn render_status(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement
                 .icon(icon("square-terminal"))
                 .label("Terminal")
                 .tooltip("Toggle terminal (F4)")
+                .when_some(w.terminal_badge.as_ref().filter(|_| !w.terminal_open), |button, badge| {
+                    let color = badge.look.tone.color(&p);
+                    button.accessibility_label(format!("Terminal, {}", badge.text)).child(
+                        h_flex()
+                            .gap_1()
+                            .text_color(color)
+                            .child(crate::terminal_view::state_icon(&badge.look, Some(color)))
+                            .child(badge.text),
+                    )
+                })
                 .on_click(|_, win, cx| win.dispatch_action(Box::new(ToggleTerminal), cx)),
         )
 }

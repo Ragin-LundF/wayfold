@@ -20,6 +20,8 @@ pub struct Palette {
     pub selection: Hsla,
     pub warning: Hsla,
     pub danger: Hsla,
+    /// Done states (an agent's finished turn, Q-155).
+    pub success: Hsla,
     pub hover: Hsla,
     pub control: Hsla,
 }
@@ -38,6 +40,7 @@ impl Palette {
             selection: rgb(0x283e60).into(),
             warning: rgb(0xe6b86b).into(),
             danger: rgb(0xef6464).into(),
+            success: rgb(0x6fcf97).into(),
             hover: rgb(0x263243).into(),
             control: rgb(0x242933).into(),
         }
@@ -55,6 +58,7 @@ impl Palette {
             selection: rgb(0xcfe0fb).into(),
             warning: rgb(0x8a5a00).into(),
             danger: rgb(0xb42318).into(),
+            success: rgb(0x17692e).into(),
             hover: rgb(0xe8eef8).into(),
             control: rgb(0xffffff).into(),
         }

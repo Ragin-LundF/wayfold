@@ -146,6 +146,14 @@ pub(crate) fn browser_tab(cx: &App) -> Vec<AnyElement> {
             .child(group(LABEL_SIZE_BASE, size_base))
             .child(hint(size_example(settings.size_base), cx))
             .into_any_element(),
+        section("Scroll bars", false, cx)
+            .child(
+                Checkbox::new("settings-scrollbars")
+                    .label("Show scroll bars")
+                    .checked(settings.show_scrollbars)
+                    .on_click(|checked, _, cx| Settings::update(cx, |s| s.show_scrollbars = *checked)),
+            )
+            .into_any_element(),
     ]
 }
 
@@ -172,15 +180,22 @@ pub(crate) fn sidebar_section(cx: &App) -> impl IntoElement {
 /// header's "Turn on folder sync".
 /// `shells`: the loaded `/etc/shells` list, `None` while it loads.
 pub(crate) fn terminal_section(shells: Option<&[PathBuf]>, cx: &App) -> impl IntoElement {
-    let on = cx.global::<Settings>().shell_integration;
+    let settings = cx.global::<Settings>();
     section("Terminal", false, cx)
         .child(
             Checkbox::new("settings-shell-integration")
                 .label("Folder sync (shell integration)")
-                .checked(on)
+                .checked(settings.shell_integration)
                 .on_click(|checked, _, cx| Settings::update(cx, |s| s.shell_integration = *checked)),
         )
         .child(hint("The terminal follows the folder you browse.", cx))
+        .child(
+            Checkbox::new("settings-open-agent-folder")
+                .label("Open the agent's folder in the browser")
+                .checked(settings.open_agent_folder)
+                .on_click(|checked, _, cx| Settings::update(cx, |s| s.open_agent_folder = *checked)),
+        )
+        .child(hint("When Claude Code or Codex starts in a terminal. Turn off to keep the browser where it is.", cx))
         .child(shell_row(shells, cx))
         .child(hint("Used by new terminal sessions.", cx))
 }

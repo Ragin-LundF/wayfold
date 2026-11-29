@@ -2,7 +2,7 @@
 //! scan, content/regex. A new query drops the previous task, which cancels its worker.
 
 use crate::app::state::TabId;
-use crate::ui::browser::{entry_icon, format_time, size_text, tag_dots};
+use crate::ui::browser::{entry_context_menu, entry_icon, format_time, select_for_context, size_text, tag_dots};
 use crate::ui::fileops::{field, footer};
 use crate::ui::theme::{ROW_H, palette};
 use crate::ui::workspace::{CancelGuard, Workspace};
@@ -14,12 +14,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use wayfold_core::fs::tags::Tag;
 use wayfold_core::fs::{Entry, stat_entry};
+use wayfold_core::ops::UndoAction;
 use wayfold_core::platform::spotlight;
-use wayfold_core::pool::CancelToken;
+use wayfold_core::pool::{CancelToken, Pool};
 use wayfold_core::search::{self, ContentQuery, ScanOptions};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -58,6 +59,8 @@ pub struct SearchState {
     pub regex: bool,
     pub extensions: String,
     task: Option<Task<()>>,
+    /// Pool the search stats its hits on; `refresh_results` stats them again there.
+    pool: Option<&'static Pool>,
 }
 
 impl SearchState {
@@ -168,7 +171,7 @@ pub fn open_search_dialog(w: &mut Workspace, window: &mut Window, cx: &mut Conte
     });
 }
 
-fn run_search(w: &mut Workspace, query: String, cx: &mut Context<Workspace>) {
+pub(crate) fn run_search(w: &mut Workspace, query: String, cx: &mut Context<Workspace>) {
     let scope = w.search.scope;
     w.tag_filter = None;
     if scope == Scope::Filter || query.is_empty() {
@@ -257,6 +260,78 @@ pub(crate) fn tag_matches(standard: Option<&Tag>, key: &str, t: &Tag) -> bool {
     standard.map_or(t.name == key, |s| t.is_standard(s, key))
 }
 
+/// Renames an undo record holds, as (from, to).
+pub(crate) fn renamed_pairs(undo: &UndoAction) -> Vec<(PathBuf, PathBuf)> {
+    match undo {
+        UndoAction::Renamed(items) => items.iter().map(|i| (i.from.clone(), i.to.clone())).collect(),
+        _ => vec![],
+    }
+}
+
+/// Where `path` lives after `moved` (successful renames or moves, as (from, to)); also for items inside a moved folder.
+fn moved_path(path: &Path, moved: &[(PathBuf, PathBuf)]) -> Option<PathBuf> {
+    moved.iter().find_map(|(from, to)| {
+        let rest = path.strip_prefix(from).ok()?;
+        Some(if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) })
+    })
+}
+
+/// Keeps the shown results true to disk after an op (T-242): renamed or moved items take their new
+/// path (also in the selection) at once, then every result is stated again off the UI thread; items
+/// that are gone, or no longer carry the tag of a tag search, leave the list.
+pub fn refresh_results(w: &mut Workspace, moved: &[(PathBuf, PathBuf)], cx: &mut Context<Workspace>) {
+    let (Some(tab_id), Some(pool)) = (w.search.tab, w.search.pool) else { return };
+    let s = &mut w.search;
+    for e in &mut s.results {
+        if let Some(to) = moved_path(&e.path, moved) {
+            if let Some(snip) = s.snippets.remove(&e.path) {
+                s.snippets.insert(to.clone(), snip);
+            }
+            e.name = to.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+            e.path = to;
+        }
+    }
+    if let Some(tab) = w.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()).find(|t| t.id == tab_id) {
+        tab.selection = tab.selection.drain().map(|p| moved_path(&p, moved).unwrap_or(p)).collect();
+        for p in [&mut tab.anchor, &mut tab.cursor].into_iter().flatten() {
+            if let Some(to) = moved_path(p, moved) {
+                *p = to;
+            }
+        }
+    }
+    let paths: Vec<PathBuf> = w.search.results.iter().map(|e| e.path.clone()).collect();
+    let tag = w.tag_filter.clone().map(|key| (w.standard_tag(&key).cloned(), key));
+    let fresh = pool.run(move || {
+        paths
+            .into_iter()
+            .map(|p| {
+                let gone = p.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                let tagged =
+                    |e: &Entry| tag.as_ref().is_none_or(|(standard, key)| e.tags.iter().any(|t| tag_matches(standard.as_ref(), key, t)));
+                let e = (!gone).then(|| stat_entry(&p)).filter(tagged);
+                (p, e)
+            })
+            .collect::<HashMap<_, _>>()
+    });
+    cx.spawn(async move |this, cx| {
+        let Some(fresh) = fresh.await else { return };
+        this.update(cx, |w, cx| {
+            // Hits that came in meanwhile are not in `fresh` and stay.
+            w.search.results.retain_mut(|e| match fresh.get(&e.path) {
+                None => true,
+                Some(Some(new)) => {
+                    *e = new.clone();
+                    true
+                }
+                Some(None) => false,
+            });
+            cx.notify();
+        })
+        .ok();
+    })
+    .detach();
+}
+
 type Job = Box<dyn FnOnce(&CancelToken, &async_channel::Sender<Hit>) -> Option<(String, search::ScanReport)> + Send>;
 
 fn start(
@@ -278,6 +353,7 @@ fn start(
     let c2 = cancel.clone();
     // Hits lie under `root`: a stalled share holds only its own pool, also when stating them.
     let stat_pool = w.pool_for(&root);
+    w.search.pool = Some(stat_pool);
     stat_pool.execute(move || {
         let r = job(&c2, &tx);
         drop(tx);
@@ -380,8 +456,10 @@ pub fn render_results(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> 
                     let snippet = w.search.snippets.get(&e.path).map(|(l, t)| format!("{l}: {t}"));
                     let is_sel = sel.contains(&e.path);
                     let entry = e.clone();
-                    h_flex()
+                    let path2 = e.path.clone();
+                    let row = h_flex()
                         .id(SharedString::from(format!("sr-{}", e.path.display())))
+                        .debug_selector(|| format!("result-row-{}", e.path.display()))
                         .role(Role::Row)
                         .aria_label(SharedString::from(format!("{} in {}", e.display_name(), parent)))
                         .aria_selected(is_sel)
@@ -416,6 +494,11 @@ pub fn render_results(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> 
                                 cx.notify();
                             }
                         }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |w, _, window, cx| select_for_context(w, ix, &path2, window, cx)),
+                        );
+                    entry_context_menu(row, cx.entity().downgrade())
                 })
                 .collect::<Vec<_>>()
         }),

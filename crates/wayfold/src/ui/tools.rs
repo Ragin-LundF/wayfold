@@ -8,7 +8,7 @@ use crate::ui::tools_diskusage::DiskUsageView;
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use wayfold_core::archive::ArchiveFormat;
 
 /// Cell of a tool result table. Header and rows build their cells from the same widths, so the
@@ -18,6 +18,15 @@ pub fn table_cell(width: Option<f32>) -> Div {
     match width {
         Some(w) => div().flex_none().w(px(w)).overflow_hidden(),
         None => div().flex_1().min_w_0().overflow_hidden(),
+    }
+}
+
+/// Folder an archive tool writes into: the tab's folder, or, while search results hide it, the
+/// folder of the first source, like Finder. The finished job names its result in the status line.
+fn target_dir(w: &Workspace, first_source: &Path) -> PathBuf {
+    match first_source.parent() {
+        Some(parent) if w.search.active_for(w.tab().id) => parent.to_path_buf(),
+        _ => w.tab().location.clone(),
     }
 }
 
@@ -59,7 +68,7 @@ pub fn open_create_archive(w: &mut Workspace, window: &mut Window, cx: &mut Cont
         w.notify_status("Select the items to archive", cx);
         return;
     }
-    let dest_dir = w.tab().location.clone();
+    let dest_dir = target_dir(w, &sources[0]);
     let workspace = cx.entity().downgrade();
     let view = cx.new(|cx| CreateArchiveView::new(sources, dest_dir, workspace, window, cx));
     let child = view.clone();
@@ -77,7 +86,7 @@ pub fn open_extract_archive(w: &mut Workspace, window: &mut Window, cx: &mut Con
         w.notify_status("Select a ZIP, TAR, GZ, ZST, 7z or RAR archive to extract", cx);
         return;
     };
-    let dest_dir = w.tab().location.clone();
+    let dest_dir = target_dir(w, &archive.path);
     let workspace = cx.entity().downgrade();
     let view = cx.new(|cx| ExtractArchiveView::new(archive.path, dest_dir, workspace, window, cx));
     let child = view.clone();

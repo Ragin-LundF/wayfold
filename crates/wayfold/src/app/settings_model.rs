@@ -35,8 +35,12 @@ pub struct Settings {
     pub terminal_font_size: u8,
     /// Shell for new terminal sessions; `None` (or a shell that is gone): `$SHELL`, the account shell, `/bin/zsh`.
     pub terminal_shell: Option<PathBuf>,
+    /// Spec 08 R4: the bound browser pane opens the folder of a coding agent that starts in a terminal.
+    pub open_agent_folder: bool,
     pub show_network_devices: bool,
     pub show_recent_folders: bool,
+    /// T-240: an always-visible vertical bar in browser views and the sidebar, the hint that more follows.
+    pub show_scrollbars: bool,
     /// Stored order of the sidebar sections; read it through [`Settings::sidebar_order`].
     #[serde(deserialize_with = "known_sections")]
     pub sidebar_order: Vec<SidebarSection>,
@@ -59,8 +63,10 @@ impl Default for Settings {
             ui_size: UiSize::default(),
             terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE,
             terminal_shell: None,
+            open_agent_folder: true,
             show_network_devices: true,
             show_recent_folders: true,
+            show_scrollbars: true,
             sidebar_order: SidebarSection::ALL.to_vec(),
             sidebar_collapsed: Vec::new(),
         }

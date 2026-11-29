@@ -3,6 +3,7 @@
 
 use super::harness::{Env, keys, open};
 use crate::ui::workspace::Workspace;
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -86,4 +87,32 @@ fn t225_icons_view_scrolls_the_cursor_tile_into_view_and_pages_whole_tile_rows(c
     let tile_rows = (viewport_height(&ws, cx) / crate::ui::browser::ICON_ROW_H) as usize;
     assert!(per_row > 1, "the test window fits several tiles per row");
     assert_eq!(cursor_index(&ws, cx), 1 + tile_rows * per_row, "a page is whole tile rows, same column");
+}
+
+/// Type-to-select in icons view scrolls to the icon row of the match, not to its file index.
+#[gpui_kit::test]
+fn type_to_select_in_icons_view_keeps_the_match_drawn(cx: &mut TestAppContext) {
+    let names: Vec<String> = (0..300).map(|i| format!("file-{i:03}.txt")).collect();
+    let env = Env::new(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let (ws, cx) = open(cx, &env);
+    keys(&ws, cx, "cmd-1");
+    ws.update(cx, |w, cx| w.type_to_select("file-150", cx));
+    cx.update(|window, cx| window.render_frame(cx));
+    assert!(cx.debug_bounds("icon-tile-file-150.txt").is_some(), "the typed match is drawn");
+}
+
+/// T-240: in columns view the current folder's column scrolls with the keyboard cursor.
+#[gpui_kit::test]
+fn t240_moving_down_a_long_column_keeps_the_cursor_row_drawn(cx: &mut TestAppContext) {
+    let names: Vec<String> = (0..100).map(|i| format!("file-{i:03}.txt")).collect();
+    let env = Env::new(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let (ws, cx) = open(cx, &env);
+    keys(&ws, cx, "cmd-3");
+    keys(&ws, cx, &["down"; 60].join(" "));
+    let cursor = cursor_and_selection(&ws, cx).0.expect("cursor set");
+    let name = cursor.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(name.as_str() > "file-050", "the cursor moved past the visible rows: {name}");
+    let selector: &'static str = Box::leak(format!("col-row-{name}").into_boxed_str());
+    cx.update(|window, cx| window.render_frame(cx));
+    assert!(cx.debug_bounds(selector).is_some(), "{selector} is drawn");
 }

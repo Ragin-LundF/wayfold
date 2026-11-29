@@ -172,6 +172,8 @@ impl Workspace {
                     if self.cache.get(&dest).is_some() {
                         self.load(dest, cx);
                     }
+                    // Moved sources leave the results; the renames of a same-volume move were applied at `Undo`.
+                    crate::ui::search::refresh_results(self, &[], cx);
                 }
             }
             TransferEvent::Totals { bytes, items } => t.totals = Some((bytes, items)),
@@ -200,7 +202,10 @@ impl Workspace {
                     }
                 }
             }
-            TransferEvent::Undo(u) => self.undo_stack.push(u),
+            TransferEvent::Undo(u) => {
+                crate::ui::search::refresh_results(self, &crate::ui::search::renamed_pairs(&u), cx);
+                self.undo_stack.push(u);
+            }
         }
     }
 }

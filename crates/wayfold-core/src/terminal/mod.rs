@@ -1,15 +1,21 @@
 //! Integrated terminal (T01/T02): PTY sessions, shell integration and directory follow.
 
+mod agent;
 mod follow;
 mod keys;
 mod osc;
+mod process;
+mod program_status;
 mod session;
 mod shell;
 mod snapshot;
 
-pub use follow::{FollowController, FollowMode, FollowOutput, PromptState};
+pub use agent::{AgentActivity, AgentSample, AgentState, AgentTracker, QUIET_AFTER};
+pub use follow::{FollowController, FollowMode, FollowOutput, PromptState, same_dir};
 pub use keys::{KeyMods, encode_key};
 pub use osc::ShellEvent;
+pub use process::{ForegroundProcess, ForegroundQuery};
+pub use program_status::{AgentStatus, BlockedKind, ProgramState};
 pub use session::{SCROLLBACK_LINES, Session, SessionConfig};
 pub use shell::{INTEGRATION_OFF, Integration, ShellKind, available_shells};
 pub use snapshot::{CellStyle, SnapshotCell, TerminalSnapshot};

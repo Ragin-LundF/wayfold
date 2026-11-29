@@ -68,6 +68,7 @@ actions!(
         OpenInNewWindow,
         OpenWith,
         RevealOriginal,
+        ShowInEnclosingFolder,
         RenameItem,
         NewFolder,
         NewFile,

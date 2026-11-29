@@ -141,6 +141,7 @@ impl BatchRenameView {
                             })
                             .collect();
                         if let Some(u) = undo {
+                            crate::ui::search::refresh_results(w, &crate::ui::search::renamed_pairs(&u), cx);
                             w.undo_stack.push(u);
                         }
                         w.status = Some(if failed.is_empty() {

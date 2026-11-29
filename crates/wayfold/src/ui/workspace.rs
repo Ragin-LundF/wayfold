@@ -4,7 +4,7 @@ use crate::app::actions::*;
 use crate::app::listing::ListingCache;
 use crate::app::settings_model::{Settings, StartMode};
 use crate::app::state::*;
-use crate::terminal_view::{TerminalPanel, TerminalPanelEvent};
+use crate::terminal_view::{StatusBadge, TerminalPanel, TerminalPanelEvent};
 use crate::ui::theme;
 use gpui_kit::Focusable as _;
 use gpui_kit::component::WindowExt as _;
@@ -132,6 +132,8 @@ pub struct Workspace {
     loads: HashMap<PathBuf, Task<()>>,
     pub pane_focus: Vec<FocusHandle>,
     pub scroll: HashMap<TabId, UniformListScrollHandle>,
+    /// Columns view: the current folder's column handle per tab, from the last render (keyboard scrolling).
+    pub(crate) column_scroll: std::cell::RefCell<HashMap<TabId, (PathBuf, UniformListScrollHandle)>>,
     pub path_input: Entity<InputState>,
     pub path_list: Entity<gpui_kit::component::list::ListState<crate::ui::path_complete::PathCompletion>>,
     pub path_editing: bool,
@@ -156,6 +158,8 @@ pub struct Workspace {
     pub terminal_open: bool,
     pub queue_open: bool,
     pub terminal: Option<Entity<TerminalPanel>>,
+    /// The terminal's most urgent agent state, shown on the status-bar button while the panel is hidden.
+    pub(crate) terminal_badge: Option<StatusBadge>,
     type_buffer: (String, Instant),
     pub status: Option<SharedString>,
     watcher: Option<notify::RecommendedWatcher>,
@@ -319,6 +323,7 @@ impl Workspace {
             cache: ListingCache::new(CACHE_ENTRIES),
             loads: HashMap::new(),
             scroll: HashMap::new(),
+            column_scroll: Default::default(),
             path_input,
             path_list,
             path_editing: false,
@@ -335,6 +340,7 @@ impl Workspace {
             terminal_open: false,
             queue_open: false,
             terminal: None,
+            terminal_badge: None,
             type_buffer: (String::new(), Instant::now()),
             status: None,
             watcher: None,
@@ -1144,6 +1150,17 @@ impl Workspace {
                         cx.notify();
                     }
                 }
+                TerminalPanelEvent::ShowFolder(p) => w.navigate(p.clone(), cx),
+                // An automatic jump never throws away a search the user is in.
+                TerminalPanelEvent::AgentFolder(p) => {
+                    if !w.search.active_for(w.tab().id) {
+                        w.navigate(p.clone(), cx);
+                    }
+                }
+                TerminalPanelEvent::AgentBadge(badge) => {
+                    w.terminal_badge.clone_from(badge);
+                    cx.notify();
+                }
             }));
             let integration = cx.global::<Settings>().shell_integration;
             panel.update(cx, |t, cx| {
@@ -1230,22 +1247,24 @@ impl Workspace {
         (height / theme::ROW_H) as usize
     }
 
+    /// The handle that scrolls the tab's cursor row: in columns view the current folder's column.
+    fn cursor_scroll(&self, t: &Tab) -> Option<UniformListScrollHandle> {
+        if t.view != ViewMode::Columns {
+            return self.scroll.get(&t.id).cloned();
+        }
+        let columns = self.column_scroll.borrow();
+        columns.get(&t.id).filter(|(dir, _)| *dir == t.location).map(|(_, h)| h.clone())
+    }
+
     /// Applies a cursor move to the active tab, then keeps the cursor row visible.
     fn move_cursor_with(&mut self, cx: &mut Context<Self>, mv: impl FnOnce(&mut Tab, &[&Entry])) {
         let mut t = self.tab().clone();
         let rows = self.rows_for(&t);
         mv(&mut t, &rows);
-        let ix = t.cursor.as_ref().and_then(|c| rows.iter().position(|e| &e.path == c));
-        let id = t.id;
+        let item = t.cursor.as_ref().and_then(|c| rows.iter().position(|e| &e.path == c)).map(|ix| self.scroll_item(&t, &rows, ix));
         let view = t.view;
         *self.tab_mut() = t;
-        if let (Some(ix), Some(h)) = (ix, self.scroll.get(&id)) {
-            let item = if view == ViewMode::Icons {
-                ix / self.icons_per_row.get()
-            } else {
-                let tab = self.tab();
-                crate::ui::browser::display_index(&self.rows_for(tab), tab.sort.group_kind, ix)
-            };
+        if let (Some(item), Some(h)) = (item, self.cursor_scroll(self.tab())) {
             h.scroll_to_item(item, ScrollStrategy::Nearest);
         }
         if view == ViewMode::Columns {
@@ -1275,6 +1294,16 @@ impl Workspace {
         }
     }
 
+    /// The scroll list item that shows row `ix`: icon rows hold several tiles, and grouped lists
+    /// have header items between the rows.
+    fn scroll_item(&self, tab: &Tab, rows: &[&Entry], ix: usize) -> usize {
+        match tab.view {
+            ViewMode::Icons => ix / self.icons_per_row.get(),
+            ViewMode::Columns => ix,
+            _ => crate::ui::browser::display_index(rows, tab.sort.group_kind, ix),
+        }
+    }
+
     /// Type-to-select (N05): letters typed within 1 s accumulate.
     pub fn type_to_select(&mut self, ch: &str, cx: &mut Context<Self>) {
         let now = Instant::now();
@@ -1288,8 +1317,8 @@ impl Workspace {
         let rows = self.rows_for(&t);
         if t.type_select(&rows, &prefix) {
             let ix = t.cursor.as_ref().and_then(|c| rows.iter().position(|e| &e.path == c));
-            if let (Some(ix), Some(h)) = (ix, self.scroll.get(&t.id)) {
-                h.scroll_to_item(ix, ScrollStrategy::Center);
+            if let (Some(ix), Some(h)) = (ix, self.cursor_scroll(&t)) {
+                h.scroll_to_item(self.scroll_item(&t, &rows, ix), ScrollStrategy::Center);
             }
             *self.tab_mut() = t;
             cx.notify();

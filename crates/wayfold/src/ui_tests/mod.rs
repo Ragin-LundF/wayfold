@@ -22,6 +22,7 @@ mod sidebar;
 mod start_folder;
 mod tags;
 mod terminal;
+mod terminal_agent;
 mod theme;
 mod tools;
 mod transfers;

@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use wayfold_core::terminal::{CellStyle, FollowMode, PromptState, SnapshotCell};
 
 /// Opens the workspace on `env.work()` with the terminal shown and `mode` chosen in the dropdown.
-fn open_terminal<'a>(
+pub(super) fn open_terminal<'a>(
     cx: &'a mut TestAppContext,
     env: &Env,
     mode: &'static str,
@@ -56,7 +56,7 @@ fn wait_for_shell_cwd(ws: &Entity<Workspace>, panel: &Entity<TerminalPanel>, cx:
 }
 
 /// Kills the shell: the panel keeps its sessions until the test binary exits otherwise.
-fn close_terminal(panel: &Entity<TerminalPanel>, cx: &mut VisualTestContext) {
+pub(super) fn close_terminal(panel: &Entity<TerminalPanel>, cx: &mut VisualTestContext) {
     panel.update(cx, |p, cx| p.close_all_sessions(cx));
     cx.run_until_parked();
 }

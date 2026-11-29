@@ -1,13 +1,19 @@
 //! T-233: resizable side preview, and the floating preview panel that follows the cursor.
 
 use super::harness::{Env, keys, open, settle, settle_until};
-use crate::app::actions::{TogglePreview, TogglePreviewMode};
-use crate::ui::preview_window::{MIN_LIST_W, PREVIEW_MIN_W};
+use crate::app::actions::{Refresh, TogglePreview, TogglePreviewMode};
+use crate::ui::pdf_reader::{ReaderState, pdf_key};
+use crate::ui::preview::{PreviewKey, RECENT_IMAGE_BYTES, RECENT_IMAGES};
+use crate::ui::preview_window::{MIN_LIST_W, PREVIEW_MAX_W, PREVIEW_MIN_W, PreviewPanel};
 use crate::ui::theme::{PREVIEW_W, SIDEBAR_W};
 use crate::ui::workspace::{Prefs, Workspace};
+use gpui_kit::base::Root;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
-use gpui_kit::{AnyWindowHandle, AppContext as _, Bounds, Entity, Pixels, TestAppContext, VisualTestContext, point, px, size};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Bounds, Entity, Keystroke, Pixels, RenderImage, TestAppContext, VisualTestContext, point, px, size,
+};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use wayfold_core::storage;
 
@@ -197,6 +203,27 @@ fn the_panel_follows_the_cursor_while_focus_stays_in_the_main_window(cx: &mut Te
 }
 
 #[gpui_kit::test]
+fn the_side_pane_offers_reading_a_pdf_in_the_panel(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt", "b.pdf"]);
+    let (ws, cx) = open(cx, &env);
+    cx.dispatch_action(TogglePreview);
+    keys(&ws, cx, "down");
+    assert!(find(cx, "preview-read-pdf").is_none(), "only a PDF offers the reader");
+
+    keys(&ws, cx, "down");
+    let button = find(cx, "preview-read-pdf").expect("the side pane offers reading the PDF");
+    assert_eq!(button.label(), Some("Read this PDF in the preview panel"));
+    cx.update(|window, cx| window.click("preview-read-pdf", cx));
+    settle(&ws, cx);
+
+    let panel_window = panel(&ws, cx).expect("the panel opens for reading");
+    assert!(ws.read_with(cx, |w, _| w.prefs.preview_window), "the mode switched to the panel");
+    assert!(browser_focused(&ws, cx), "arrows keep browsing the main window");
+    assert!(find_in_panel(cx, panel_window, "preview-read-pdf").is_none(), "the panel reads PDFs itself");
+    close_preview(&ws, cx);
+}
+
+#[gpui_kit::test]
 fn closing_the_panel_turns_preview_off_and_keeps_the_mode(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt"]);
     let (ws, cx) = open_in_window_mode(cx, &env);
@@ -349,4 +376,295 @@ fn moving_the_panel_saves_its_bounds_and_display_without_closing_it(cx: &mut Tes
         prefs.preview_window_bounds.is_some_and(|b| b[2] == 500. && b[3] == 600.) && prefs.preview_window_display == Some(1)
     });
     assert!(panel(&ws, cx).is_some(), "the panel is still open");
+}
+
+/// T-241: previewing many large images keeps a bounded set of decoded images; the ones that fall
+/// out are released and their GPU textures leave the atlas.
+#[gpui_kit::test]
+fn previewing_many_large_images_keeps_memory_bounded(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let count = RECENT_IMAGES + 3;
+    for i in 0..count {
+        image::RgbImage::from_pixel(3000, 2000, image::Rgb([i as u8 * 20, 90, 200])).save(env.work().join(format!("p{i}.bmp"))).unwrap();
+    }
+    let (ws, cx) = open(cx, &env);
+    cx.dispatch_action(TogglePreview);
+    let mut shown = Vec::new();
+    for _ in 0..count {
+        keys(&ws, cx, "down");
+        settle_until(&ws, cx, "image decoded", |cx| shown_image(&ws, cx).is_some());
+        let image = shown_image(&ws, cx).unwrap();
+        assert!(image.as_bytes(0).unwrap().len() < 3000 * 2000 * 4 / 4, "decoded at pane size, not full size");
+        let painted = cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.has_image_atlas_entry(&image)
+        });
+        assert!(painted, "the shown image is drawn");
+        let (len, bytes) = ws.read_with(cx, |w, _| (w.preview.recent_len(), w.preview.recent_bytes()));
+        assert!(len <= RECENT_IMAGES && bytes <= RECENT_IMAGE_BYTES, "{len} images, {bytes} bytes kept");
+        shown.push(image);
+    }
+
+    let (dropped, kept) = shown.split_at(count - RECENT_IMAGES);
+    for image in dropped {
+        assert_eq!(Arc::strong_count(image), 1, "only this test still holds a dropped image");
+        assert!(!cx.update(|window, _| window.has_image_atlas_entry(image)), "its texture is freed");
+    }
+    assert!(kept.iter().all(|image| Arc::strong_count(image) > 1), "the recent ones stay");
+
+    // Going back shows the kept image at once, without decoding it again.
+    keys(&ws, cx, "up");
+    assert!(shown_image(&ws, cx).is_some_and(|image| Arc::ptr_eq(&image, &shown[count - 2])));
+}
+
+/// T-241: a pane widened clearly past the decode size decodes the image again, sharper, and the
+/// small decode is freed; an image already complete is not decoded again; closing the preview frees
+/// every recent image.
+#[gpui_kit::test]
+fn widening_the_pane_decodes_a_cut_down_image_again_and_closing_frees_the_images(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    image::RgbImage::from_pixel(3000, 2000, image::Rgb([200, 90, 20])).save(env.work().join("big.bmp")).unwrap();
+    image::RgbImage::from_pixel(100, 80, image::Rgb([20, 90, 200])).save(env.work().join("small.bmp")).unwrap();
+    let (ws, cx) = open(cx, &env);
+    cx.simulate_resize(size(px(1800.), px(1000.)));
+    set_pane_width(&ws, cx, PREVIEW_MIN_W);
+    cx.dispatch_action(TogglePreview);
+    keys(&ws, cx, "down");
+    settle_until(&ws, cx, "image decoded", |cx| shown_image(&ws, cx).is_some());
+    let narrow = painted_image(&ws, cx);
+
+    set_pane_width(&ws, cx, PREVIEW_MAX_W);
+    settle_until(&ws, cx, "sharper decode", |cx| {
+        cx.update(|window, cx| window.render_frame(cx));
+        shown_image(&ws, cx).is_some_and(|image| !Arc::ptr_eq(&image, &narrow))
+    });
+    let wide = painted_image(&ws, cx);
+    let (narrow_w, wide_w) = (narrow.size(0).width.0, wide.size(0).width.0);
+    assert!(wide_w * 4 > narrow_w * 5, "decoded again for the wider pane: {narrow_w} -> {wide_w} px");
+    assert_eq!(ws.read_with(cx, |w, _| w.preview.recent_len()), 1, "the sharper decode replaces the small one");
+    assert_eq!(Arc::strong_count(&narrow), 1, "the small decode is released");
+    assert!(!cx.update(|window, _| window.has_image_atlas_entry(&narrow)), "and its texture freed");
+
+    set_pane_width(&ws, cx, PREVIEW_MIN_W);
+    keys(&ws, cx, "down");
+    settle_until(&ws, cx, "small image decoded", |cx| shown_image(&ws, cx).is_some_and(|image| image.size(0).width.0 == 100));
+    let small = painted_image(&ws, cx);
+    set_pane_width(&ws, cx, PREVIEW_MAX_W);
+    assert!(shown_image(&ws, cx).is_some_and(|image| Arc::ptr_eq(&image, &small)), "a complete image is not decoded again");
+
+    cx.dispatch_action(TogglePreview);
+    cx.run_until_parked();
+    assert_eq!(ws.read_with(cx, |w, _| w.preview.recent_len()), 0, "closing forgets the recent images");
+    for image in [&wide, &small] {
+        assert_eq!(Arc::strong_count(image), 1, "only this test still holds it");
+        assert!(!cx.update(|window, _| window.has_image_atlas_entry(image)), "its texture is freed");
+    }
+}
+
+/// T-241: the floating panel is wider than a narrow side pane, so moving a cut-down image there
+/// decodes it once more for the panel's size, and no further.
+#[gpui_kit::test]
+fn opening_the_panel_decodes_a_cut_down_image_again_once(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    image::RgbImage::from_pixel(3000, 2000, image::Rgb([200, 90, 20])).save(env.work().join("big.bmp")).unwrap();
+    let (ws, cx) = open(cx, &env);
+    set_pane_width(&ws, cx, PREVIEW_MIN_W);
+    cx.dispatch_action(TogglePreview);
+    keys(&ws, cx, "down");
+    settle_until(&ws, cx, "image decoded", |cx| shown_image(&ws, cx).is_some());
+    let side = painted_image(&ws, cx);
+
+    ws.update(cx, |w, _| {
+        w.prefs.preview_window_bounds = Some([100., 120., 1000., 700.]);
+        w.prefs.preview_window_display = Some(1);
+    });
+    cx.dispatch_action(TogglePreviewMode);
+    settle(&ws, cx);
+    let panel_window = panel(&ws, cx).expect("window mode opens the panel");
+    let render_panel = |cx: &mut VisualTestContext| {
+        cx.update_window(panel_window, |_, window, cx| window.render_frame(cx)).expect("panel window is open");
+    };
+    settle_until(&ws, cx, "decoded for the panel", |cx| {
+        render_panel(cx);
+        shown_image(&ws, cx).is_some_and(|image| !Arc::ptr_eq(&image, &side))
+    });
+    let in_panel = shown_image(&ws, cx).expect("an image is shown");
+    assert!(in_panel.size(0).width.0 > side.size(0).width.0, "sharper in the wider panel");
+
+    for _ in 0..3 {
+        render_panel(cx);
+        settle(&ws, cx);
+    }
+    assert!(shown_image(&ws, cx).is_some_and(|image| Arc::ptr_eq(&image, &in_panel)), "decoded only once for the panel");
+}
+
+/// T-241: a pane widened by less than the 1.25× threshold keeps the decoded image.
+#[gpui_kit::test]
+fn widening_the_pane_slightly_keeps_the_decoded_image(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    image::RgbImage::from_pixel(3000, 2000, image::Rgb([200, 90, 20])).save(env.work().join("big.bmp")).unwrap();
+    let (ws, cx) = open(cx, &env);
+    cx.simulate_resize(size(px(1800.), px(1000.)));
+    set_pane_width(&ws, cx, 600.);
+    cx.dispatch_action(TogglePreview);
+    keys(&ws, cx, "down");
+    settle_until(&ws, cx, "image decoded", |cx| shown_image(&ws, cx).is_some());
+    let decoded = painted_image(&ws, cx);
+    let requested = ws.read_with(cx, |w, _| w.preview.requested_px());
+
+    set_pane_width(&ws, cx, 720.);
+    // A new decode would set the request at once; its result arrives later from a worker.
+    assert_eq!(ws.read_with(cx, |w, _| w.preview.requested_px()), requested, "no new decode requested");
+    assert!(shown_image(&ws, cx).is_some_and(|image| Arc::ptr_eq(&image, &decoded)), "1.2× wider is not decoded again");
+}
+
+fn set_pane_width(ws: &Entity<Workspace>, cx: &mut VisualTestContext, width: f32) {
+    ws.update(cx, |w, cx| {
+        w.prefs.preview_width = width;
+        cx.notify();
+    });
+    cx.update(|window, cx| window.render_frame(cx));
+    settle(ws, cx);
+}
+
+/// The shown image after a frame is drawn; asserts it is in the atlas.
+fn painted_image(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Arc<RenderImage> {
+    let image = shown_image(ws, cx).expect("an image is shown");
+    let painted = cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.has_image_atlas_entry(&image)
+    });
+    assert!(painted, "the shown image is drawn");
+    image
+}
+
+fn shown_image(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<Arc<RenderImage>> {
+    ws.read_with(cx, |w, _| w.preview.shown_image())
+}
+
+/// T-244: headless tests have no PDFKit view (AppKit views exist on the main thread only), so every
+/// real open falls back; tests stand in for an opening or shown document by setting the reader's state.
+fn panel_reader<R>(cx: &mut VisualTestContext, panel: AnyWindowHandle, f: impl FnOnce(&mut ReaderState) -> R) -> R {
+    cx.update_window(panel, |root, _, cx| {
+        let root = root.downcast::<Root>().expect("the panel's root");
+        let view = root.read(cx).view().clone().downcast::<PreviewPanel>().expect("the panel view");
+        view.update(cx, |panel, _| f(&mut panel.reader.state))
+    })
+    .expect("panel window is open")
+}
+
+fn render_panel(cx: &mut VisualTestContext, panel: AnyWindowHandle) {
+    cx.update_window(panel, |_, window, cx| window.render_frame(cx)).expect("panel window is open");
+    cx.run_until_parked();
+}
+
+fn opening_note_painted(cx: &mut VisualTestContext, panel: AnyWindowHandle) -> bool {
+    render_panel(cx, panel);
+    VisualTestContext::from_window(panel, cx).debug_bounds("preview-pdf-opening").is_some()
+}
+
+fn is_active(cx: &mut VisualTestContext, window: Option<AnyWindowHandle>) -> bool {
+    match window {
+        Some(panel) => cx.update_window(panel, |_, window, _| window.is_window_active()).expect("panel window is open"),
+        None => cx.update(|window, _| window.is_window_active()),
+    }
+}
+
+/// Closing the preview stops its Quick Look thumbnail at once; otherwise it holds a thread of the
+/// shared preview pool for up to 20 s and stalls other tests' decodes and opens.
+fn close_preview(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    ws.update(cx, |w, cx| w.set_preview_open(false, cx));
+    cx.run_until_parked();
+}
+
+/// Opens the panel on the only file, `b.pdf`, whose reader state `set` prepares before the cursor
+/// reaches it: no real open starts.
+fn panel_on_pdf<'a>(
+    cx: &'a mut TestAppContext,
+    env: &Env,
+    set: impl FnOnce(&mut ReaderState, &PreviewKey),
+) -> (Entity<Workspace>, &'a mut VisualTestContext, AnyWindowHandle) {
+    let (ws, cx) = open_in_window_mode(cx, env);
+    let panel_window = panel(&ws, cx).expect("the panel window is open");
+    let key = ws.read_with(cx, |w, _| w.rows().first().and_then(|e| pdf_key(e))).expect("b.pdf is listed");
+    panel_reader(cx, panel_window, |state| set(state, &key));
+    keys(&ws, cx, "down");
+    render_panel(cx, panel_window);
+    (ws, cx, panel_window)
+}
+
+/// `panel_on_pdf` with the document shown and the panel made the key window.
+fn read_pdf_in_key_panel<'a>(cx: &'a mut TestAppContext, env: &Env) -> (Entity<Workspace>, &'a mut VisualTestContext, AnyWindowHandle) {
+    let (ws, cx, panel_window) = panel_on_pdf(cx, env, |state, key| {
+        state.step(Some(key));
+        state.finish(key, true);
+    });
+    cx.update_window(panel_window, |_, window, _| window.activate_window()).unwrap();
+    render_panel(cx, panel_window);
+    assert!(is_active(cx, Some(panel_window)), "a PDF being read keeps the keyboard in the panel");
+    (ws, cx, panel_window)
+}
+
+#[gpui_kit::test]
+fn a_pdf_that_cannot_open_shows_the_normal_preview_once_and_leaves_the_keyboard_in_the_main_window(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt", "broken.pdf"]);
+    let (ws, cx) = open_in_window_mode(cx, &env);
+    let panel_window = panel(&ws, cx).expect("the panel window is open");
+    keys(&ws, cx, "down down");
+    cx.update_window(panel_window, |_, window, _| window.activate_window()).unwrap();
+
+    let broken = env.work().join("broken.pdf");
+    settle_until(&ws, cx, "normal preview of the broken PDF", |cx| {
+        render_panel(cx, panel_window);
+        previewed(&ws, cx).as_ref() == Some(&broken)
+    });
+    for _ in 0..3 {
+        render_panel(cx, panel_window);
+        assert!(!opening_note_painted(cx, panel_window), "no retry loop: the open is not started again");
+    }
+    assert!(is_active(cx, None) && !is_active(cx, Some(panel_window)), "the main window is the key window");
+    assert!(browser_focused(&ws, cx));
+    close_preview(&ws, cx);
+}
+
+#[gpui_kit::test]
+fn the_panel_shows_a_note_and_no_thumbnail_while_a_pdf_opens(cx: &mut TestAppContext) {
+    let env = Env::new(&["b.pdf"]);
+    // Marked as opening, with no open running, so the state holds while the panel renders.
+    let (ws, cx, panel_window) = panel_on_pdf(cx, &env, |state, key| {
+        state.step(Some(key));
+    });
+
+    assert!(opening_note_painted(cx, panel_window), "the panel says the PDF opens");
+    assert_eq!(previewed(&ws, cx), None, "no Quick Look preview of the PDF was requested");
+}
+
+#[gpui_kit::test]
+fn esc_in_the_reading_panel_hands_the_keyboard_back_without_a_focused_element(cx: &mut TestAppContext) {
+    let env = Env::new(&["b.pdf"]);
+    let (ws, cx, panel_window) = read_pdf_in_key_panel(cx, &env);
+
+    cx.update_window(panel_window, |_, window, cx| window.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx)).unwrap();
+    cx.run_until_parked();
+
+    assert!(is_active(cx, None) && !is_active(cx, Some(panel_window)), "Esc made the main window the key window");
+    close_preview(&ws, cx);
+}
+
+#[gpui_kit::test]
+fn the_keyboard_goes_back_to_the_main_window_when_the_read_pdf_goes_away(cx: &mut TestAppContext) {
+    let env = Env::new(&["b.pdf"]);
+    let (ws, cx, panel_window) = read_pdf_in_key_panel(cx, &env);
+
+    std::fs::remove_file(env.work().join("b.pdf")).unwrap();
+    // As the folder watcher does.
+    cx.dispatch_action(Refresh);
+    settle_until(&ws, cx, "the deleted PDF left the listing", |cx| {
+        render_panel(cx, panel_window);
+        ws.read_with(cx, |w, _| w.rows().is_empty())
+    });
+    render_panel(cx, panel_window);
+
+    assert!(is_active(cx, None) && !is_active(cx, Some(panel_window)), "the main window is the key window again");
+    close_preview(&ws, cx);
 }

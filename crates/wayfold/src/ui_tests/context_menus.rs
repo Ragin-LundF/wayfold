@@ -247,3 +247,162 @@ fn t16_a_column_row_menu_in_the_inactive_pane_acts_on_that_pane(cx: &mut TestApp
     settle_until(&ws, cx, "p2.txt duplicated", |_| std::fs::read_dir(&other).unwrap().count() == 2);
     assert_eq!(std::fs::read_dir(env.work()).unwrap().count(), 2, "nothing was duplicated in pane 1's folder");
 }
+
+fn tag_blue(path: &std::path::Path) {
+    wayfold_core::fs::tags::write(path, &[wayfold_core::fs::tags::Tag { name: "Blue".into(), color: 4 }]).unwrap();
+}
+
+fn selection(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<PathBuf> {
+    ws.read_with(cx, |w, _| w.tab().selection.iter().cloned().collect())
+}
+
+/// Opens the entry menu on `selector` with `plain.txt` selected first, so the right-click must move the selection.
+fn assert_entry_menu_selects(ws: &Entity<Workspace>, cx: &mut VisualTestContext, selector: &'static str, target: &std::path::Path) {
+    let plain = target.with_file_name("plain.txt");
+    ws.update(cx, |w, cx| {
+        w.tab_mut().select_only(&plain);
+        cx.notify();
+    });
+    right_click(ws, cx, selector, px(0.));
+    assert!(menu_item(cx, "Rename").is_some() && menu_item(cx, "New Folder").is_none(), "{selector} opens the entry menu");
+    assert_eq!(selection(ws, cx), [target.to_path_buf()], "{selector}: the menu acts on the right-clicked item");
+    keys(ws, cx, "escape");
+}
+
+// Regression guard for T-242: tag dots must not swallow the row's right-click in any view.
+#[gpui_kit::test]
+fn t242_a_tagged_item_opens_its_menu_in_list_icons_and_columns(cx: &mut TestAppContext) {
+    let env = Env::new(&["blue.txt", "plain.txt"]);
+    let blue = env.work().join("blue.txt");
+    tag_blue(&blue);
+    let (ws, cx) = open(cx, &env);
+
+    assert_entry_menu_selects(&ws, cx, "list-row-blue.txt", &blue);
+    cx.dispatch_action(ViewIcons);
+    settle(&ws, cx);
+    assert_entry_menu_selects(&ws, cx, "icon-marks-blue.txt", &blue);
+    cx.dispatch_action(ViewColumns);
+    settle(&ws, cx);
+    assert_entry_menu_selects(&ws, cx, "col-row-blue.txt", &blue);
+}
+
+/// Selector of a search result row: the full path, as same-named hits of different folders must differ.
+fn result_row(path: &std::path::Path) -> &'static str {
+    Box::leak(format!("result-row-{}", path.display()).into_boxed_str())
+}
+
+fn result_paths(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<PathBuf> {
+    ws.read_with(cx, |w, _| w.search.results.iter().map(|e| e.path.clone()).collect())
+}
+
+fn sorted_names(dir: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    v.sort();
+    v
+}
+
+/// A real recursive filename search from the tab's folder `work`; its only hit lies in `work/sub`.
+fn search_for_note(ws: &Entity<Workspace>, cx: &mut VisualTestContext, note: &std::path::Path) {
+    ws.update(cx, |w, cx| {
+        w.search.scope = crate::ui::search::Scope::Recursive;
+        crate::ui::search::run_search(w, "note".into(), cx);
+    });
+    settle_until(ws, cx, "search finished", |cx| ws.read_with(cx, |w, _| !w.search.running));
+    assert_eq!(result_paths(ws, cx), [note.to_path_buf()]);
+}
+
+#[gpui_kit::test]
+fn t242_result_menu_acts_in_the_result_folder_and_updates_the_results(cx: &mut TestAppContext) {
+    let env = Env::new(&["plain.txt"]);
+    let sub = env.work().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let note = sub.join("note.txt");
+    std::fs::write(&note, b"x").unwrap();
+    let (ws, cx) = open(cx, &env);
+    search_for_note(&ws, cx, &note);
+
+    choose_after_right_click(&ws, cx, &note, "Rename");
+    assert!(dialog_open(cx), "Rename did not open");
+    cx.simulate_input("memo");
+    keys(&ws, cx, "enter");
+    let memo = sub.join("memo.txt");
+    settle_until(&ws, cx, "result renamed", |cx| result_paths(&ws, cx) == [memo.clone()]);
+    assert!(memo.exists() && !note.exists(), "renamed in sub");
+    assert_eq!(selection(&ws, cx), std::slice::from_ref(&memo), "the renamed result stays selected");
+
+    // The closed dialog hands focus back after its exit transition, which runs on the test clock.
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    keys(&ws, cx, "cmd-z");
+    settle_until(&ws, cx, "rename undone in the results", |cx| result_paths(&ws, cx) == [note.clone()]);
+    assert!(note.exists());
+
+    choose_after_right_click(&ws, cx, &note, "Compress…");
+    assert!(dialog_open(cx), "Create Archive did not open");
+    cx.update(|window, cx| window.click("arc-create", cx));
+    let zip = sub.join("note.txt.zip");
+    settle_until(&ws, cx, "archive written next to the result", |_| zip.exists());
+    let status = ws.read_with(cx, |w, _| w.status.clone().unwrap_or_default().to_string());
+    assert!(status.contains(&zip.display().to_string()), "the status names the archive: {status}");
+
+    choose_after_right_click(&ws, cx, &note, "Move to Trash");
+    settle_until(&ws, cx, "trashed result left the list", |cx| result_paths(&ws, cx).is_empty());
+    assert!(!note.exists(), "trashed from sub");
+    assert_eq!(sorted_names(&sub), ["note.txt.zip"]);
+    assert_eq!(sorted_names(&env.work()), ["plain.txt", "sub"], "nothing changed in the tab's folder");
+    assert!(ws.read_with(cx, |w, _| w.search.active_for(w.tab().id)), "the results stay shown");
+}
+
+#[gpui_kit::test]
+fn t242_show_in_enclosing_folder_ends_the_search_and_selects_the_item(cx: &mut TestAppContext) {
+    let env = Env::new(&["plain.txt"]);
+    let sub = env.work().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let note = sub.join("note.txt");
+    std::fs::write(&note, b"x").unwrap();
+    let (ws, cx) = open(cx, &env);
+    search_for_note(&ws, cx, &note);
+
+    choose_after_right_click(&ws, cx, &note, "Show in Enclosing Folder");
+    settle(&ws, cx);
+    assert!(!ws.read_with(cx, |w, _| w.search.active_for(w.tab().id)), "the search ended");
+    assert_eq!(ws.read_with(cx, |w, _| w.tab().location.clone()), sub);
+    assert_eq!(selection(&ws, cx), std::slice::from_ref(&note));
+    assert_eq!(names(&ws, cx), ["note.txt"]);
+
+    right_click_row(&ws, cx, "note.txt");
+    assert!(menu_item(cx, "Show in Enclosing Folder").is_none(), "only search results offer it");
+}
+
+#[gpui_kit::test]
+fn t242_removing_the_tag_drops_the_result_of_a_tag_search(cx: &mut TestAppContext) {
+    let env = Env::new(&["plain.txt"]);
+    let sub = env.work().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let blue = sub.join("blue.txt");
+    std::fs::write(&blue, b"x").unwrap();
+    std::fs::write(sub.join("plain.txt"), b"x").unwrap();
+    tag_blue(&blue);
+    let (ws, cx) = open(cx, &env);
+
+    ws.update(cx, |w, cx| w.toggle_tag_filter("Blue", cx));
+    settle_until(&ws, cx, "tag search finished", |cx| ws.read_with(cx, |w, _| !w.search.running));
+    // Spotlight does not index the temp home, so the hit is put in by hand.
+    ws.update(cx, |w, cx| {
+        w.search.results = vec![wayfold_core::fs::stat_entry(&blue)];
+        cx.notify();
+    });
+
+    assert_entry_menu_selects(&ws, cx, result_row(&blue), &blue);
+    choose_after_right_click(&ws, cx, &blue, "Tags…");
+    assert!(dialog_open(cx), "Tags did not open");
+    cx.update(|window, cx| window.click("tag-Blue", cx));
+    settle_until(&ws, cx, "untagged result left the list", |cx| result_paths(&ws, cx).is_empty());
+    assert!(wayfold_core::fs::tags::read(&blue).is_empty(), "the tag was removed on disk");
+    assert!(ws.read_with(cx, |w, _| w.search.active_for(w.tab().id)), "the tag results stay shown");
+}
+
+fn choose_after_right_click(ws: &Entity<Workspace>, cx: &mut VisualTestContext, path: &std::path::Path, label: &str) {
+    right_click(ws, cx, result_row(path), px(0.));
+    choose(cx, label);
+    settle(ws, cx);
+}

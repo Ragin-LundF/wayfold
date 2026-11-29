@@ -8,8 +8,10 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Instant;
 
 use crate::app::settings_model::Settings;
+use crate::ui::theme::palette;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
@@ -18,17 +20,20 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use wayfold_core::pool::{self, Pool};
 use wayfold_core::terminal::{
-    CellStyle, FollowController, FollowMode, INTEGRATION_OFF, Integration, KeyMods, PromptState, Session, SessionConfig, SnapshotCell,
-    TerminalSnapshot, encode_key,
+    AgentTracker, CellStyle, FollowController, FollowMode, INTEGRATION_OFF, Integration, KeyMods, PromptState, Session, SessionConfig,
+    SnapshotCell, TerminalSnapshot, encode_key,
 };
 
+mod agent;
+
+#[cfg(test)]
+pub(crate) use agent::{AGENT_JUMP_GRACE, AgentRow, FOLLOW_MODE_WHILE_AGENT, NOT_WHILE_AGENT, test_foreground};
+pub(crate) use agent::{StatusBadge, state_icon};
+
+/// The terminal grid's own colours; the header and the agent row follow the theme `Palette`.
 mod colors {
     pub const TERMINAL_BG: u32 = 0x111419;
     pub const TEXT: u32 = 0xa8d4b0;
-    pub const PANEL: u32 = 0x1d2128;
-    pub const LINE: u32 = 0x303641;
-    pub const MUTED: u32 = 0x98a3b4;
-    pub const ACCENT: u32 = 0x78a9ff;
 }
 
 /// Preferred terminal fonts, best first; the Nerd Font builds also carry the powerline glyphs of
@@ -49,13 +54,34 @@ pub enum TerminalPanelEvent {
     Hide,
     /// The user changed directory in the shell (two-way mode only).
     CwdChanged(PathBuf),
+    /// The agent folder chip: show this folder in the bound pane (an ordinary navigation).
+    ShowFolder(PathBuf),
+    /// R4: a new agent's folder, opened once unless the bound pane is busy (e.g. a search).
+    AgentFolder(PathBuf),
+    /// The status-bar badge for the hidden panel changed.
+    AgentBadge(Option<StatusBadge>),
 }
 
 struct TerminalTab {
     id: u64,
     session: Rc<Session>,
     follow: FollowController,
+    agent: AgentTracker,
+    /// The agent row as of the last sample; a change redraws the row and the tab badge.
+    agent_row: Option<agent::AgentRow>,
+    /// "New output": wakes the agent poll early; full means a wake-up is already pending.
+    agent_kick: async_channel::Sender<()>,
     _changes: Task<()>,
+    _agent_poll: Task<()>,
+}
+
+impl TerminalTab {
+    /// Every byte the panel sends to the shell goes through here, so tests can see it.
+    fn write(&self, bytes: Vec<u8>) {
+        #[cfg(test)]
+        test_pty::WRITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(bytes.clone());
+        self.session.write(bytes);
+    }
 }
 
 pub struct TerminalPanel {
@@ -74,6 +100,14 @@ pub struct TerminalPanel {
     /// Spawns still running on the pool; avoids a duplicate tab when the last one closes meanwhile.
     pending_spawns: usize,
     font: Font,
+    /// The last badge sent with `AgentBadge`.
+    status_badge: Option<StatusBadge>,
+    /// The agent row is a Tab stop, so VoiceOver reads its status on focus.
+    agent_row_focus: FocusHandle,
+    /// When the bound pane last moved to another folder, except by an agent jump (R4 grace).
+    browser_moved_at: Option<Instant>,
+    /// The agent jump on its way to the Workspace, so its own navigation is no user move.
+    agent_jump: Option<PathBuf>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -113,6 +147,10 @@ impl TerminalPanel {
             error: None,
             pending_spawns: 0,
             font: app_terminal_font(cx),
+            status_badge: None,
+            agent_row_focus: cx.focus_handle().tab_stop(true),
+            browser_moved_at: None,
+            agent_jump: None,
             _subscriptions: vec![subscription],
         }
     }
@@ -156,12 +194,16 @@ impl TerminalPanel {
 
     /// The bound pane moved; the active session follows it unless independent.
     pub fn browser_location_changed(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let own_jump = self.agent_jump.take().is_some_and(|jump| jump == path);
+        if path != self.browser_path && !own_jump {
+            self.browser_moved_at = Some(cx.background_executor().now());
+        }
         self.start_pool = pool::for_path(&path);
         self.browser_path = path.clone();
         if let Some(tab) = self.tabs.get_mut(self.active)
             && let Some(bytes) = tab.follow.browser_moved(path)
         {
-            tab.session.write(bytes);
+            tab.write(bytes);
         }
         cx.notify();
     }
@@ -171,7 +213,7 @@ impl TerminalPanel {
         if let Some(tab) = self.tabs.get_mut(self.active)
             && let Some(bytes) = tab.follow.request_cd(path)
         {
-            tab.session.write(bytes);
+            tab.write(bytes);
         }
         cx.notify();
     }
@@ -221,7 +263,18 @@ impl TerminalPanel {
             }
         });
         let follow = FollowController::new(session.integration());
-        self.tabs.push(TerminalTab { id, session, follow, _changes: task });
+        let (agent_kick, kicks) = async_channel::bounded(1);
+        let agent_poll = Self::poll_agent(id, session.foreground_query(), kicks, cx);
+        self.tabs.push(TerminalTab {
+            id,
+            session,
+            follow,
+            agent: AgentTracker::default(),
+            agent_row: None,
+            agent_kick,
+            _changes: task,
+            _agent_poll: agent_poll,
+        });
         self.activate(self.tabs.len() - 1, window, cx);
         if focus {
             self.focus_handle.focus(window, cx);
@@ -233,6 +286,7 @@ impl TerminalPanel {
             return;
         }
         self.tabs.remove(index);
+        self.update_status_badge(cx);
         if self.tabs.is_empty() {
             cx.emit(TerminalPanelEvent::Hide);
             if self.pending_spawns == 0 {
@@ -256,7 +310,7 @@ impl TerminalPanel {
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.follow.set_mode(mode);
             if let Some(bytes) = tab.follow.browser_moved(browser_path) {
-                tab.session.write(bytes);
+                tab.write(bytes);
             }
         }
         cx.notify();
@@ -267,10 +321,11 @@ impl TerminalPanel {
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
             return;
         };
+        tab.agent_kick.try_send(()).ok();
         for event in tab.session.take_events() {
             let output = tab.follow.on_shell_event(event);
             if let Some(bytes) = output.write {
-                tab.session.write(bytes);
+                tab.write(bytes);
             }
             if let Some(path) = output.user_cwd.filter(|_| is_active) {
                 cx.emit(TerminalPanelEvent::CwdChanged(path));
@@ -289,7 +344,7 @@ impl TerminalPanel {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 let bytes = tab.session.paste_bytes(&text);
                 tab.follow.on_user_input(&bytes);
-                tab.session.write(bytes);
+                tab.write(bytes);
             }
             cx.stop_propagation();
             return;
@@ -297,7 +352,7 @@ impl TerminalPanel {
         let mods = KeyMods { control: modifiers.control, alt: modifiers.alt, shift: modifiers.shift, platform: modifiers.platform };
         if let Some(bytes) = encode_key(&keystroke.key, keystroke.key_char.as_deref(), mods, tab.session.app_cursor()) {
             tab.follow.on_user_input(&bytes);
-            tab.session.write(bytes);
+            tab.write(bytes);
             cx.stop_propagation();
         }
     }
@@ -325,21 +380,26 @@ impl TerminalPanel {
         let cwd = tab.and_then(|tab| tab.follow.cwd().map(display_path)).unwrap_or_default();
         let status = tab.map(|tab| prompt_status(&tab.follow)).unwrap_or_default();
         let sync_path = self.browser_path.clone();
+        let p = palette(cx);
+        // Q-156: the prompt is busy while an agent runs, so follow and "Sync now" would do nothing.
+        let agent_runs = self.agent_runs();
+        let follow_off = unsupported.is_some() || agent_runs;
 
         h_flex()
             .flex_none()
             .h(px(32.))
             .px_2()
             .gap_2()
-            .bg(rgb(colors::PANEL))
+            .bg(p.panel)
             .border_b_1()
-            .border_color(rgb(colors::LINE))
+            .border_color(p.line)
             .text_sm()
+            .text_color(p.text)
             .child(div().font_weight(FontWeight::BOLD).child("Terminal"))
             .child(self.render_session_tabs(cx))
-            .child(div().min_w_0().truncate().text_color(rgb(colors::MUTED)).child(cwd))
+            .child(div().min_w_0().truncate().text_color(p.muted).child(cwd))
             .child(div().flex_1())
-            .when_some(self.error.clone(), |row, error| row.child(div().text_color(rgb(colors::MUTED)).child(error)))
+            .when_some(self.error.clone(), |row, error| row.child(div().text_color(p.muted).child(error)))
             .when_some(unsupported.clone(), |row, reason| {
                 if reason == INTEGRATION_OFF {
                     // Follow and Sync need the shell hooks; offer them here instead of a cut-off reason.
@@ -356,26 +416,36 @@ impl TerminalPanel {
                         div()
                             .id("terminal-unsupported")
                             .truncate()
-                            .text_color(rgb(colors::MUTED))
+                            .text_color(p.muted)
                             .child(reason.clone())
                             .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(reason.clone()).build(window, cx)),
                     )
                 }
             })
-            .child(div().text_color(rgb(colors::ACCENT)).child(status))
-            .child(div().text_color(rgb(colors::MUTED)).child(format!("Bound to {}", self.binding_label)))
+            .child(div().text_color(p.accent).child(status))
+            .child(div().text_color(p.muted).child(format!("Bound to {}", self.binding_label)))
             // The Select fills its parent's height; a content-sized wrapper keeps it centred in the row.
             .child(
                 div()
+                    .id("terminal-follow-mode")
                     .flex_none()
                     .w(px(140.))
-                    .child(Select::new(&self.mode_select).small().accessibility_label("Follow mode").disabled(unsupported.is_some())),
+                    .child(
+                        Select::new(&self.mode_select)
+                            .small()
+                            .accessibility_label(if agent_runs { agent::FOLLOW_MODE_WHILE_AGENT } else { "Follow mode" })
+                            .disabled(follow_off),
+                    )
+                    .when(agent_runs, |wrapper| {
+                        wrapper.tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(agent::NOT_WHILE_AGENT).build(window, cx))
+                    }),
             )
             .child(
                 Button::new("terminal-sync-now")
                     .small()
                     .label("Sync now")
-                    .disabled(unsupported.is_some())
+                    .disabled(follow_off)
+                    .when(agent_runs, |button| button.tooltip(agent::NOT_WHILE_AGENT))
                     .on_click(cx.listener(move |this, _, _, cx| this.sync_now(sync_path.clone(), cx))),
             )
             .child(
@@ -389,16 +459,32 @@ impl TerminalPanel {
     }
 
     fn render_session_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (p, now) = (palette(cx), cx.background_executor().now());
         h_flex()
             .gap_1()
             .children(self.tabs.iter().enumerate().map(|(index, tab)| {
-                let exited = if tab.session.is_exited() { " (exited)" } else { "" };
+                let exited = tab.session.is_exited();
+                let active = index == self.active;
+                let state = tab.agent.state();
+                let mut label = agent::session_label(index + 1, state, now, false);
+                if exited {
+                    label.push_str(", exited");
+                }
                 h_flex()
                     .child(
                         Button::new(("terminal-tab", tab.id))
                             .xsmall()
-                            .label(format!("{}{exited}", index + 1))
-                            .when(index == self.active, |button| button.primary())
+                            .label(format!("{}{}", index + 1, if exited { " (exited)" } else { "" }))
+                            .accessibility_label(label)
+                            .when(active, |button| button.primary())
+                            .when_some(state, |button, state| {
+                                let look = agent::agent_look(state, now);
+                                // The active tab's accent fill: the badge takes the button's own text colour.
+                                let color = (!active).then(|| look.tone.color(&p));
+                                button
+                                    .tooltip(agent::session_label(index + 1, Some(state), now, true))
+                                    .child(agent::state_icon(&look, color))
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| this.activate(index, window, cx))),
                     )
                     .child(
@@ -459,20 +545,27 @@ impl TerminalPanel {
 }
 
 impl Render for TerminalPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex().size_full().bg(rgb(colors::TERMINAL_BG)).text_color(rgb(colors::TEXT)).child(self.render_header(cx)).child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .track_focus(&self.focus_handle)
-                .key_context("Terminal")
-                .on_key_down(cx.listener(Self::on_key_down))
-                .on_scroll(cx.listener(Self::on_scroll))
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus_handle.focus(window, cx)))
-                .child(self.render_grid(terminal_font_size(cx))),
-        )
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let agent_row = self.render_agent_row(window, cx);
+        v_flex()
+            .size_full()
+            .bg(rgb(colors::TERMINAL_BG))
+            .text_color(rgb(colors::TEXT))
+            .child(self.render_header(cx))
+            .children(agent_row)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .track_focus(&self.focus_handle)
+                    .key_context("Terminal")
+                    .on_key_down(cx.listener(Self::on_key_down))
+                    .on_scroll(cx.listener(Self::on_scroll))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus_handle.focus(window, cx)))
+                    .child(self.render_grid(terminal_font_size(cx))),
+            )
     }
 }
 
@@ -704,4 +797,10 @@ impl TerminalPanel {
         self.tabs.clear();
         cx.notify();
     }
+}
+
+/// Test seam: what the panel wrote to any PTY, keys included.
+#[cfg(test)]
+pub(crate) mod test_pty {
+    pub(crate) static WRITES: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
 }

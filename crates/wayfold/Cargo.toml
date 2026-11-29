@@ -19,6 +19,8 @@ tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 notify = "8.2"
 url = "2"
+# Only for `image::Frame`, the pixel buffer GPUI's `RenderImage` is built from.
+image = { version = "0.25", default-features = false }
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
