@@ -1,45 +1,58 @@
-//! Spec 09 T5: the Settings dialog's "Default file manager" row. The folder handler is always a fake
-//! (R4): test builds cannot reach `platform::set_folder_handler`.
+//! Spec 09 T5 and R7: the Settings dialog's "Default file manager" row. `NSFileViewer` is always a
+//! fake (R4): test builds cannot reach `platform::set_file_viewer`.
 
 use super::harness::{Env, dialog_open, keys, open, settle};
 use crate::ui::settings::{
-    HandlerIo, HandlerRow, LABEL_PENDING, SettingsTab, SettingsView, bundle_of, handler_row, label_tab, use_test_handler_io,
+    HandlerIo, HandlerRow, SettingsTab, SettingsView, bundle_of, handler_row, label_tab, use_test_handler_io, viewer_name,
 };
-use crate::ui::workspace::Workspace;
+use crate::ui::workspace::{Prefs, Workspace};
 use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{Entity, Modifiers, Role, TestAppContext, VisualTestContext};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
-const FINDER: &str = "/System/Library/CoreServices/Finder.app";
-const WAYFOLD: &str = "/Applications/WayFold.app";
-const PATH_FINDER: &str = "/Applications/Path Finder.app";
+const WAYFOLD_ID: &str = "dev.wayfold.Wayfold";
+const PATH_FINDER_ID: &str = "com.cocoatech.PathFinder-setapp";
 
-/// The fake system: the current handler and every handler the dialog asked for.
-struct FakeHandler {
-    current: Rc<RefCell<Option<PathBuf>>>,
-    writes: Rc<RefCell<Vec<PathBuf>>>,
+/// The fake global domain: the `NSFileViewer` value and every value the dialog wrote (`None`: removed).
+struct FakeViewer {
+    current: Rc<RefCell<Option<String>>>,
+    writes: Rc<RefCell<Vec<Option<String>>>>,
+    /// App lookups so far; they run on the pool, so the count is shared across threads.
+    lookups: Arc<AtomicUsize>,
 }
 
 /// Installs a fake for this test's thread (each test runs on its own thread, so it ends with the test).
-/// `applies` false simulates LaunchServices ignoring the request.
-fn fake_handler(start: &str, applies: bool) -> FakeHandler {
-    let current = Rc::new(RefCell::new(Some(PathBuf::from(start))));
+/// `applies` false simulates a write that fails.
+fn fake_viewer(start: Option<&str>, applies: bool) -> FakeViewer {
+    let current = Rc::new(RefCell::new(start.map(str::to_owned)));
     let writes = Rc::new(RefCell::new(vec![]));
-    let (read_from, write_to, log) = (current.clone(), current.clone(), writes.clone());
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let (read_from, write_to, log, counted) = (current.clone(), current.clone(), writes.clone(), lookups.clone());
     use_test_handler_io(Some(HandlerIo {
         read: Rc::new(move || read_from.borrow().clone()),
-        write: Rc::new(move |app: &Path| {
-            log.borrow_mut().push(app.to_path_buf());
+        write: Rc::new(move |id: Option<&str>| {
+            log.borrow_mut().push(id.map(str::to_owned));
             if applies {
-                *write_to.borrow_mut() = Some(app.to_path_buf());
+                *write_to.borrow_mut() = id.map(str::to_owned);
             }
+            applies
         }),
-        own_bundle: Some(PathBuf::from(WAYFOLD)),
+        app_path: Arc::new(move |id| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            app_path(id)
+        }),
+        own_bundle: Some(PathBuf::from("/Applications/WayFold.app")),
     }));
-    FakeHandler { current, writes }
+    FakeViewer { current, writes, lookups }
+}
+
+fn app_path(id: &str) -> Option<PathBuf> {
+    (id == PATH_FINDER_ID).then(|| PathBuf::from("/Applications/Setapp/Path Finder.app"))
 }
 
 fn settings_view(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<SettingsView> {
@@ -48,8 +61,17 @@ fn settings_view(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<S
         .expect("the dialog shows a SettingsView")
 }
 
+/// The row once the app names have arrived from the pool (max 5 s of real time).
 fn row(view: &Entity<SettingsView>, cx: &mut VisualTestContext) -> HandlerRow {
-    view.read_with(cx, |v, _| v.current_row())
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        if view.read_with(cx, |v, _| v.app_paths_loaded()) {
+            return view.read_with(cx, |v, _| v.current_row());
+        }
+        assert!(Instant::now() < deadline, "app names did not arrive within 5 s");
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 fn click_default(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
@@ -57,16 +79,14 @@ fn click_default(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
     settle(ws, cx);
 }
 
-/// Lets the 1 s LaunchServices wait pass on the test clock.
-fn wait_for_apply(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
-    cx.executor().advance_clock(Duration::from_secs(1));
-    settle(ws, cx);
+fn stored_previous(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<String> {
+    ws.read_with(cx, |w, _| w.prefs.previous_file_viewer.clone())
 }
 
 #[gpui_kit::test]
-fn t5_cmd_comma_opens_settings_with_the_current_handler_and_return_closes_it_without_a_change(cx: &mut TestAppContext) {
+fn t5_cmd_comma_opens_settings_with_the_current_viewer_and_return_closes_it_without_a_change(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt"]);
-    let fake = fake_handler(FINDER, true);
+    let fake = fake_viewer(None, true);
     let (ws, cx) = open(cx, &env);
 
     keys(&ws, cx, "cmd-,");
@@ -78,129 +98,130 @@ fn t5_cmd_comma_opens_settings_with_the_current_handler_and_return_closes_it_wit
     assert!(!cx.update(|window, cx| view.read(cx).action_focused(window)), "focus does not start on the action button");
     assert!(fake.writes.borrow().is_empty(), "opening Settings changes nothing (R4)");
 
-    // Return out of habit closes the dialog; it must never switch the folder handler.
+    // Return out of habit closes the dialog; it must never change the setting.
     keys(&ws, cx, "enter");
     assert!(!dialog_open(cx), "Return closes Settings");
-    assert!(fake.writes.borrow().is_empty(), "Return changed the folder handler");
-    assert_eq!(fake.current.borrow().as_deref(), Some(Path::new(FINDER)));
+    assert!(fake.writes.borrow().is_empty(), "Return changed NSFileViewer");
+    assert_eq!(*fake.current.borrow(), None);
 }
 
 #[gpui_kit::test]
-fn t5_make_default_stores_the_previous_app_and_restore_returns_to_it(cx: &mut TestAppContext) {
+fn t5_make_default_stores_path_finder_and_restore_writes_it_back(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt"]);
-    let fake = fake_handler(PATH_FINDER, true);
+    let fake = fake_viewer(Some(PATH_FINDER_ID), true);
     let (ws, cx) = open(cx, &env);
     keys(&ws, cx, "cmd-,");
     let view = settings_view(&ws, cx);
 
     click_default(&ws, cx);
-    let pending = row(&view, cx);
-    assert_eq!((pending.current.as_str(), pending.button.as_str(), pending.enabled), ("Path Finder", "Applying…", false));
-    assert_eq!(*fake.writes.borrow(), [PathBuf::from(WAYFOLD)]);
-    assert_eq!(ws.read_with(cx, |w, _| w.prefs.previous_folder_handler.clone()), Some(PathBuf::from(PATH_FINDER)));
-
-    wait_for_apply(&ws, cx);
+    assert_eq!(*fake.writes.borrow(), [Some(WAYFOLD_ID.to_owned())]);
+    assert_eq!(stored_previous(&ws, cx).as_deref(), Some(PATH_FINDER_ID));
     let made = row(&view, cx);
     assert_eq!((made.current.as_str(), made.button.as_str(), made.failure), ("WayFold", "Restore Path Finder", None));
 
     click_default(&ws, cx);
-    wait_for_apply(&ws, cx);
-    assert_eq!(fake.writes.borrow().last(), Some(&PathBuf::from(PATH_FINDER)));
+    assert_eq!(fake.writes.borrow().last(), Some(&Some(PATH_FINDER_ID.to_owned())));
+    assert_eq!(fake.current.borrow().as_deref(), Some(PATH_FINDER_ID));
     assert_eq!(row(&view, cx).current, "Path Finder");
-    assert_eq!(
-        ws.read_with(cx, |w, _| w.prefs.previous_folder_handler.clone()),
-        Some(PathBuf::from(PATH_FINDER)),
-        "WayFold is never stored"
-    );
+    assert_eq!(stored_previous(&ws, cx).as_deref(), Some(PATH_FINDER_ID), "WayFold is never stored");
+    assert_eq!(fake.lookups.load(Ordering::SeqCst), 1, "Path Finder is looked up once, not per render or click");
 }
 
 #[gpui_kit::test]
-fn t5_a_change_that_does_not_take_effect_shows_the_failure_and_opens_the_help(cx: &mut TestAppContext) {
+fn t5_an_unset_viewer_is_restored_to_unset_not_to_finder(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt"]);
-    let fake = fake_handler(FINDER, false);
+    let fake = fake_viewer(None, true);
+    let (ws, cx) = open(cx, &env);
+    // A value from an earlier make must not survive into this one.
+    ws.update(cx, |w, cx| w.update_prefs(cx, |p| p.previous_file_viewer = Some(PATH_FINDER_ID.to_owned())));
+    keys(&ws, cx, "cmd-,");
+    let view = settings_view(&ws, cx);
+
+    click_default(&ws, cx);
+    assert_eq!(stored_previous(&ws, cx), None);
+    assert_eq!(row(&view, cx).button, "Restore Finder");
+
+    click_default(&ws, cx);
+    assert_eq!(*fake.writes.borrow(), [Some(WAYFOLD_ID.to_owned()), None], "Restore removes the key");
+    assert_eq!(*fake.current.borrow(), None);
+    assert_eq!(row(&view, cx).current, "Finder");
+}
+
+#[gpui_kit::test]
+fn t5_a_failed_write_shows_a_short_message_and_opens_the_help(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let fake = fake_viewer(None, false);
     let (ws, cx) = open(cx, &env);
     keys(&ws, cx, "cmd-,");
     let view = settings_view(&ws, cx);
 
     click_default(&ws, cx);
-    wait_for_apply(&ws, cx);
 
     let failed = row(&view, cx);
     assert_eq!((failed.current.as_str(), failed.button.as_str(), failed.enabled), ("Finder", "Make WayFold the default", true));
-    assert!(failed.failure.is_some_and(|f| f.starts_with("Nothing changed. Folders still open in Finder.")));
-    assert!(view.read_with(cx, |v, _| v.help_open()), "the help with the Terminal fix opens");
-    assert_eq!(*fake.current.borrow(), Some(PathBuf::from(FINDER)));
+    assert_eq!(
+        failed.failure.as_deref(),
+        Some("Could not change the setting. \"Show in Finder\" still opens Finder. See \"About this setting\".")
+    );
+    assert!(view.read_with(cx, |v, _| v.help_open()), "the help with the Terminal command opens");
+    assert_eq!(*fake.current.borrow(), None);
 }
 
-fn path(p: &str) -> Option<&Path> {
-    Some(Path::new(p))
+/// Prefs saved before R7 hold a Finder-era app path; it must not block loading and is never restored.
+#[test]
+fn r7_prefs_with_the_old_previous_folder_handler_load_without_a_previous_viewer() {
+    let prefs: Prefs = serde_json::from_str(r#"{"previous_folder_handler":"/Applications/Setapp/Path Finder.app"}"#).unwrap();
+    assert_eq!(prefs.previous_file_viewer, None);
+}
+
+#[test]
+fn t5_viewer_names_unset_is_finder_and_unknown_ids_show_as_is() {
+    assert_eq!(viewer_name(None, &app_path), "Finder");
+    assert_eq!(viewer_name(Some(PATH_FINDER_ID), &app_path), "Path Finder");
+    assert_eq!(viewer_name(Some("DEV.WAYFOLD.WAYFOLD"), &app_path), "WayFold", "bundle ids compare without case");
+    assert_eq!(viewer_name(Some("com.example.gone"), &app_path), "com.example.gone");
 }
 
 #[test]
 fn t5_row_states_map_to_strings_and_buttons() {
-    let finder = handler_row(path(FINDER), None, false, false, true);
     assert_eq!(
-        finder,
+        handler_row("Finder".into(), false, "Finder", false, true),
         HandlerRow {
             current: "Finder".into(),
             button: "Make WayFold the default".into(),
-            button_label: "Make WayFold the default file manager. Folders currently open in Finder.".into(),
+            button_label: "Make WayFold the default file manager. \"Show in Finder\" currently opens Finder.".into(),
             primary: true,
             enabled: true,
             failure: None,
             reason: None,
         }
     );
-
-    let other = handler_row(path(PATH_FINDER), None, false, false, true);
-    assert_eq!((other.current.as_str(), other.button.as_str(), other.primary), ("Path Finder", "Make WayFold the default", true));
-
-    let unknown = handler_row(None, None, false, false, true);
-    assert_eq!((unknown.current.as_str(), unknown.button.as_str(), unknown.failure), ("an unknown app", "Make WayFold the default", None));
-
-    let wayfold = handler_row(path(WAYFOLD), None, false, false, true);
+    let wayfold = handler_row("WayFold".into(), true, "Path Finder", false, true);
     assert_eq!(
         (wayfold.current.as_str(), wayfold.button.as_str(), wayfold.primary, wayfold.enabled),
-        ("WayFold", "Restore Finder", false, true)
+        ("WayFold", "Restore Path Finder", false, true)
     );
-    assert_eq!(handler_row(path(WAYFOLD), path(PATH_FINDER), false, false, true).button, "Restore Path Finder");
-    // A bundle installed before the rename to "WayFold" is still this app.
-    assert_eq!(handler_row(path("/Applications/Wayfold.app"), None, false, false, true).button, "Restore Finder");
-
-    let pending = handler_row(path(FINDER), None, true, false, true);
-    assert_eq!((pending.current.as_str(), pending.button.as_str(), pending.button_label.as_str()), ("Finder", "Applying…", LABEL_PENDING));
-    assert!(!pending.enabled);
-}
-
-#[test]
-fn t5_failed_rows_say_nothing_changed_for_make_and_restore() {
-    let make = handler_row(path(PATH_FINDER), None, false, true, true);
+    let restore_failed = handler_row("WayFold".into(), true, "Finder", true, true);
     assert_eq!(
-        make.failure.as_deref(),
-        Some(
-            "Nothing changed. Folders still open in Path Finder. WayFold must be in /Applications and opened once. See \"About this setting\" for a Terminal fix."
-        )
+        restore_failed.failure.as_deref(),
+        Some("Could not change the setting. \"Show in Finder\" still opens WayFold. See \"About this setting\".")
     );
-    assert!(make.enabled, "the same button is enabled again");
-
-    let restore = handler_row(path(WAYFOLD), None, false, true, true);
-    assert_eq!(restore.failure.as_deref(), Some("Nothing changed. Folders still open in WayFold. Use the Terminal line below."));
 }
 
 #[test]
 fn t5_outside_an_app_bundle_make_is_disabled_with_a_reason_but_restore_works() {
-    let make = handler_row(path(FINDER), None, false, false, false);
+    let make = handler_row("Finder".into(), false, "Finder", false, false);
     assert!(!make.enabled);
     assert!(make.reason.is_some());
 
-    let restore = handler_row(path(WAYFOLD), None, false, false, false);
+    let restore = handler_row("WayFold".into(), true, "Finder", false, false);
     assert!(restore.enabled);
     assert_eq!(restore.reason, None);
 }
 
 #[test]
 fn t5_own_bundle_is_found_only_inside_an_app() {
-    assert_eq!(bundle_of(Path::new("/Applications/WayFold.app/Contents/MacOS/WayFold")), Some(PathBuf::from(WAYFOLD)));
+    assert_eq!(bundle_of(Path::new("/Applications/WayFold.app/Contents/MacOS/WayFold")), Some(PathBuf::from("/Applications/WayFold.app")));
     assert_eq!(bundle_of(Path::new("/Users/x/wayfold/target/debug/wayfold")), None);
     assert_eq!(bundle_of(Path::new("/Applications/WayFold/Contents/MacOS/wayfold")), None);
     assert_eq!(bundle_of(Path::new("/wayfold")), None);
@@ -235,7 +256,7 @@ fn t3_tabs_have_accessible_names() {
 #[gpui_kit::test]
 fn t3_settings_open_on_general_with_four_labelled_tabs_and_the_default_app_row(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt"]);
-    let _fake = fake_handler(FINDER, true);
+    let _fake = fake_viewer(None, true);
     let (ws, cx) = open(cx, &env);
     keys(&ws, cx, "cmd-,");
 
@@ -253,7 +274,7 @@ fn t3_settings_open_on_general_with_four_labelled_tabs_and_the_default_app_row(c
 #[gpui_kit::test]
 fn t3_clicking_a_tab_switches_and_the_default_app_row_shows_only_on_general(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt"]);
-    let fake = fake_handler(FINDER, true);
+    let fake = fake_viewer(None, true);
     let (ws, cx) = open(cx, &env);
     keys(&ws, cx, "cmd-,");
     let view = settings_view(&ws, cx);
@@ -273,7 +294,7 @@ fn t3_clicking_a_tab_switches_and_the_default_app_row_shows_only_on_general(cx: 
 #[gpui_kit::test]
 fn t3_cmd_digits_switch_from_done_and_arrows_only_inside_the_tab_strip(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt"]);
-    let fake = fake_handler(FINDER, true);
+    let fake = fake_viewer(None, true);
     let (ws, cx) = open(cx, &env);
     keys(&ws, cx, "cmd-,");
     let view = settings_view(&ws, cx);
@@ -304,7 +325,7 @@ fn t3_cmd_digits_switch_from_done_and_arrows_only_inside_the_tab_strip(cx: &mut 
 #[gpui_kit::test]
 fn t3_cmd_comma_reopens_on_the_tab_used_last(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt"]);
-    let _fake = fake_handler(FINDER, true);
+    let _fake = fake_viewer(None, true);
     let (ws, cx) = open(cx, &env);
     keys(&ws, cx, "cmd-,");
     keys(&ws, cx, "cmd-2");
@@ -322,7 +343,7 @@ fn t3_cmd_comma_reopens_on_the_tab_used_last(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn t4_tab_from_done_reaches_the_selected_tab_and_home_end_switch(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt"]);
-    let fake = fake_handler(FINDER, true);
+    let fake = fake_viewer(None, true);
     let (ws, cx) = open(cx, &env);
     keys(&ws, cx, "cmd-, cmd-2");
     let view = settings_view(&ws, cx);

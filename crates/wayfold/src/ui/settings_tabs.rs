@@ -10,9 +10,11 @@ use crate::ui::theme::{self, palette};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::path::{Path, PathBuf};
 use wayfold_core::fs::{SizeBase, format_size_with};
 
 const START_MODES: [Segment<StartMode>; 3] = [
@@ -45,6 +47,7 @@ pub(crate) const LABEL_SIZE_BASE: &str = "File size units";
 pub(crate) const LABEL_THEME: &str = "Theme";
 pub(crate) const LABEL_UI_SIZE: &str = "Interface text size";
 pub(crate) const LABEL_TERMINAL_FONT: &str = "Terminal font size";
+pub(crate) const AUTOMATIC_SHELL: &str = "Automatic ($SHELL)";
 const LABEL_ARCHIVE_DESTINATION: &str = "Where new archives go";
 const LABEL_EXTRACT_DESTINATION: &str = "Where expanded archives go";
 
@@ -167,7 +170,8 @@ pub(crate) fn sidebar_section(cx: &App) -> impl IntoElement {
 
 /// General tab, last section (spec 10 R8): the same opt-in as the palette command and the terminal
 /// header's "Turn on folder sync".
-pub(crate) fn terminal_section(cx: &App) -> impl IntoElement {
+/// `shells`: the loaded `/etc/shells` list, `None` while it loads.
+pub(crate) fn terminal_section(shells: Option<&[PathBuf]>, cx: &App) -> impl IntoElement {
     let on = cx.global::<Settings>().shell_integration;
     section("Terminal", false, cx)
         .child(
@@ -177,6 +181,41 @@ pub(crate) fn terminal_section(cx: &App) -> impl IntoElement {
                 .on_click(|checked, _, cx| Settings::update(cx, |s| s.shell_integration = *checked)),
         )
         .child(hint("The terminal follows the folder you browse.", cx))
+        .child(shell_row(shells, cx))
+        .child(hint("Used by new terminal sessions.", cx))
+}
+
+pub(crate) fn shell_label(shell: Option<&Path>) -> SharedString {
+    shell.map_or(AUTOMATIC_SHELL.into(), |shell| shell.display().to_string().into())
+}
+
+/// The button text: a saved shell missing from the loaded list says the terminal uses Automatic.
+pub(crate) fn chosen_shell_label(chosen: Option<&Path>, shells: Option<&[PathBuf]>) -> SharedString {
+    match (chosen, shells) {
+        (Some(chosen), Some(shells)) if !shells.iter().any(|shell| shell == chosen) => {
+            format!("{} (not found, using Automatic)", chosen.display()).into()
+        }
+        _ => shell_label(chosen),
+    }
+}
+
+/// The shell choice: "Automatic" plus the loaded shells of `/etc/shells` (only "Automatic" while
+/// they load). No free-text path.
+fn shell_row(shells: Option<&[PathBuf]>, cx: &App) -> impl IntoElement {
+    let chosen = cx.global::<Settings>().terminal_shell.clone();
+    let label = chosen_shell_label(chosen.as_deref(), shells);
+    let listed = shells.unwrap_or_default().to_vec();
+    let picker = Button::new("settings-terminal-shell")
+        .outline()
+        .label(label.clone())
+        .accessibility_label(format!("Shell, now {label}"))
+        .dropdown_menu(move |menu, _, _| {
+            std::iter::once(None).chain(listed.iter().cloned().map(Some)).fold(menu, |menu, shell| {
+                let item = PopupMenuItem::new(shell_label(shell.as_deref())).checked(shell == chosen);
+                menu.item(item.on_click(move |_, _, cx| Settings::update(cx, |s| s.terminal_shell = shell.clone())))
+            })
+        });
+    h_flex().gap_2().items_center().child(div().text_sm().child("Shell")).child(picker)
 }
 
 pub(crate) fn compression_tab(cx: &App) -> Vec<AnyElement> {

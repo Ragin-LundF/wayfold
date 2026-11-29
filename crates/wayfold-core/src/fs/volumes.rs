@@ -64,7 +64,7 @@ const DATA_FIRMLINK: &str = "/System/Volumes/Data";
 
 /// The mount holding `path`: the longest prefix, matched without case (the startup disk is
 /// case-insensitive) and also through the data volume's firmlink. An exact-case match wins a tie.
-fn mount_of<'a>(mounts: &'a [Mount], path: &Path) -> Option<&'a Mount> {
+pub fn mount_of<'a>(mounts: &'a [Mount], path: &Path) -> Option<&'a Mount> {
     // `/System/Volumes/Data` is a mount itself: through the firmlink, a volume below the root wins.
     if let Some(rest) = rest_ignoring_case(path, Path::new(DATA_FIRMLINK)) {
         let aliased = longest_mount(mounts, &Path::new("/").join(rest));

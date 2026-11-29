@@ -16,7 +16,7 @@ use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{Disableable as _, IndexPath, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use wayfold_core::pool;
+use wayfold_core::pool::{self, Pool};
 use wayfold_core::terminal::{
     CellStyle, FollowController, FollowMode, INTEGRATION_OFF, Integration, KeyMods, PromptState, Session, SessionConfig, SnapshotCell,
     TerminalSnapshot, encode_key,
@@ -63,6 +63,8 @@ pub struct TerminalPanel {
     active: usize,
     next_id: u64,
     browser_path: PathBuf,
+    /// The pool that spawns into `browser_path`; the Workspace picks it once the location is resolved.
+    start_pool: &'static Pool,
     binding_label: SharedString,
     shell_integration: bool,
     mode_select: Entity<SelectState<Vec<&'static str>>>,
@@ -101,6 +103,7 @@ impl TerminalPanel {
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
+            start_pool: pool::for_path(&start_dir),
             browser_path: start_dir,
             binding_label: "Pane 1".into(),
             shell_integration: false,
@@ -145,8 +148,15 @@ impl TerminalPanel {
         self.tabs.iter().any(|t| t.follow.cwd().is_some_and(|cwd| cwd.starts_with(dir)))
     }
 
+    /// Picks the pool for new sessions in the browser's folder: `pool_for` must be memory only, as
+    /// this runs on the UI thread.
+    pub fn pick_start_pool(&mut self, pool_for: impl FnOnce(&Path) -> &'static Pool) {
+        self.start_pool = pool_for(&self.browser_path);
+    }
+
     /// The bound pane moved; the active session follows it unless independent.
     pub fn browser_location_changed(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.start_pool = pool::for_path(&path);
         self.browser_path = path.clone();
         if let Some(tab) = self.tabs.get_mut(self.active)
             && let Some(bytes) = tab.follow.browser_moved(path)
@@ -172,9 +182,14 @@ impl TerminalPanel {
     /// while the panel hides).
     fn add_session(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_spawns += 1;
-        let config =
-            SessionConfig { cwd: self.browser_path.clone(), shell: None, shell_integration: self.shell_integration, rows: 12, cols: 100 };
-        let spawned = pool::for_path(&config.cwd).run(move || Session::spawn(config));
+        let config = SessionConfig {
+            cwd: self.browser_path.clone(),
+            shell: cx.global::<Settings>().terminal_shell.clone(),
+            shell_integration: self.shell_integration,
+            rows: 12,
+            cols: 100,
+        };
+        let spawned = self.start_pool.run(move || Session::spawn(config));
         cx.spawn_in(window, async move |this, cx| {
             let result = spawned.await.unwrap_or_else(|| Err(std::io::Error::other("worker stopped")));
             this.update_in(cx, |panel, window, cx| panel.session_spawned(result, focus, window, cx)).ok();
@@ -643,6 +658,10 @@ fn text_run(style: CellStyle, len: usize, font: &Font) -> TextRun {
 impl TerminalPanel {
     pub(crate) fn choose_mode(&self, label: &'static str, cx: &mut App) {
         self.mode_select.update(cx, |_, cx| cx.emit(SelectEvent::Confirm(Some(label))));
+    }
+
+    pub(crate) fn start_pool(&self) -> &'static Pool {
+        self.start_pool
     }
 
     pub(crate) fn active_follow(&self) -> Option<&FollowController> {

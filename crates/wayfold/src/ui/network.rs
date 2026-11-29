@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use wayfold_core::fs::{Mount, is_network_path, resolve_links};
+use wayfold_core::fs::{Mount, is_network_path, mount_of, resolve_links};
 use wayfold_core::net::{self, NetworkServer, Protocol, ServerEvent};
 use wayfold_core::platform::{self, ConnectOutcome};
 use wayfold_core::pool::{self, CancelToken, Pool};
@@ -426,9 +426,10 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The ejectable volume holding `path` (the deepest one); a prefix match only, no filesystem call.
+    /// The volume holding `path` (the deepest one) when it is ejectable; matched like `mount_of`
+    /// (without case, through the data firmlink), no filesystem call.
     pub(crate) fn ejectable_volume(&self, path: &Path) -> Option<&Mount> {
-        self.volumes.iter().filter(|m| m.ejectable && path.starts_with(&m.path)).max_by_key(|m| m.path.as_os_str().len())
+        mount_of(&self.volumes, path).filter(|m| m.ejectable)
     }
 
     /// The ejectable volume holding the tab's location, directly or through a symlink (T20). Runs at
@@ -493,8 +494,9 @@ impl Workspace {
                     return w.resolve_tab(id, cx);
                 }
                 tab.resolved_location = resolved;
-                // Watching the tab's folders waited for this.
+                // Watching the tab's folders and the terminal's pool waited for this.
                 w.refresh_visible(cx);
+                w.pick_terminal_pool(cx);
                 cx.notify();
             });
         })

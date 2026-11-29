@@ -65,7 +65,7 @@ Full details per version are in [CHANGELOG.md](CHANGELOG.md).
 ![Network](docs/screenshots/network.png)
 
 - **Keyboard first:** command palette (⌘K), full menu bar, keyboard selection, VoiceOver labels.
-- **Settings:** start folder, default folder handler, light or dark theme, text and terminal font size, size units, archive options.
+- **Settings:** start folder, default file viewer ("Show in Finder" from other apps opens WayFold), light or dark theme, text and terminal font size, size units, archive options.
 
 ![Settings](docs/screenshots/settings.png)
 

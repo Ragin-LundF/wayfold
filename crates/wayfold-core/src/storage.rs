@@ -15,12 +15,27 @@ pub fn data_dir() -> PathBuf {
     home.join("Library/Application Support/Wayfold")
 }
 
-/// Load `name.json`, falling back to `T::default()` when missing or unreadable.
+/// Load `name.json`, falling back to `T::default()` when missing or unreadable. An unreadable file
+/// is first moved aside to `name.broken.json` (replacing an older one), so the next save of the
+/// defaults cannot overwrite what the user had.
 pub fn load<T: DeserializeOwned + Default>(name: &str) -> T {
-    let path = data_dir().join(format!("{name}.json"));
+    load_in(&data_dir(), name)
+}
+
+fn load_in<T: DeserializeOwned + Default>(dir: &Path, name: &str) -> T {
+    let path = dir.join(format!("{name}.json"));
     match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            tracing::warn!("ignoring unreadable {}: {e}", path.display());
+            let backup = dir.join(format!("{name}.broken.json"));
+            // Under WRITING and only if unchanged: a save that landed since the read must not be moved aside.
+            let _one_at_a_time = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+            if fs::read(&path).ok().as_deref() != Some(&bytes[..]) {
+                return T::default();
+            }
+            match fs::rename(&path, &backup) {
+                Ok(()) => tracing::warn!("ignoring unreadable {}: {e}; kept it as {}", path.display(), backup.display()),
+                Err(re) => tracing::warn!("ignoring unreadable {}: {e}; keeping a backup failed: {re}", path.display()),
+            }
             T::default()
         }),
         Err(_) => T::default(),
@@ -154,6 +169,25 @@ mod tests {
         assert_eq!(serde_json::from_str::<S>(&json).unwrap().p, p);
         let json = serde_json::to_string(&S { p: "/tmp/x".into() }).unwrap();
         assert_eq!(json, r#"{"p":"/tmp/x"}"#);
+    }
+
+    #[test]
+    fn a_broken_file_loads_as_default_and_is_kept_as_a_backup_that_later_saves_leave_alone() {
+        let t = tempfile::tempdir().unwrap();
+        let broken = b"{\"light_theme\": tru";
+        fs::write(t.path().join("settings.broken.json"), b"older backup").unwrap();
+        fs::write(t.path().join("settings.json"), broken).unwrap();
+
+        assert_eq!(load_in::<S>(t.path(), "settings"), S::default());
+        let backup = t.path().join("settings.broken.json");
+        assert_eq!(fs::read(&backup).unwrap(), broken, "the backup holds the original bytes, replacing the older one");
+        assert!(!t.path().join("settings.json").exists());
+
+        save_in(t.path(), "settings", &S { p: "/tmp/x".into() }).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), broken, "a later save does not touch the backup");
+        assert_eq!(load_in::<S>(t.path(), "settings").p, PathBuf::from("/tmp/x"));
+        assert_eq!(load_in::<S>(t.path(), "missing"), S::default());
+        assert!(!t.path().join("missing.broken.json").exists(), "a missing file leaves no backup");
     }
 
     #[test]

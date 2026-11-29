@@ -55,9 +55,10 @@ pub struct Prefs {
     /// Display the panel bounds belong to; the bounds are relative to it.
     #[serde(default)]
     pub preview_window_display: Option<u64>,
-    /// The folder handler before Wayfold became the default; Settings restores it (spec 09). Never Wayfold.
+    /// The exact `NSFileViewer` bundle id before Wayfold became the default (`None`: unset); Settings
+    /// restores it (spec 09, R7). Never Wayfold. Replaces `previous_folder_handler`, which is ignored.
     #[serde(default)]
-    pub previous_folder_handler: Option<PathBuf>,
+    pub previous_file_viewer: Option<String>,
 }
 
 fn default_preview_width() -> f32 {
@@ -97,7 +98,7 @@ impl Default for Prefs {
             preview_window: false,
             preview_window_bounds: None,
             preview_window_display: None,
-            previous_folder_handler: None,
+            previous_file_viewer: None,
         }
     }
 }
@@ -784,6 +785,7 @@ impl Workspace {
         if let Some(term) = &self.terminal {
             term.update(cx, |t, cx| t.browser_location_changed(loc, cx));
         }
+        self.pick_terminal_pool(cx);
         cx.notify();
     }
 
@@ -813,6 +815,7 @@ impl Workspace {
                     t.browser_location_changed(loc, cx);
                 });
             }
+            self.pick_terminal_pool(cx);
             cx.notify();
         }
     }
@@ -1106,6 +1109,13 @@ impl Workspace {
         }
     }
 
+    /// New shells start in the browser's folder: through a symlink into a share, that is `wp-net` work.
+    pub(crate) fn pick_terminal_pool(&self, cx: &mut Context<Self>) {
+        if let Some(term) = &self.terminal {
+            term.update(cx, |t, _| t.pick_start_pool(|path| self.pool_for(path)));
+        }
+    }
+
     pub fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.terminal_open = !self.terminal_open;
         if self.terminal_open && self.terminal.is_none() {
@@ -1141,6 +1151,7 @@ impl Workspace {
                 t.set_binding_label(format!("Pane {}", self.active_pane + 1).into(), cx);
             });
             self.terminal = Some(panel);
+            self.pick_terminal_pool(cx);
         }
         if !self.terminal_open {
             self.focus_browser(window, cx);

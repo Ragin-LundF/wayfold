@@ -427,3 +427,33 @@ fn t20_a_failed_eject_says_when_a_terminal_session_is_in_the_share(cx: &mut Test
     assert!(panel.read_with(cx, |p, _| p.active_follow().is_some()), "the session is not killed");
     close_terminal(&panel, cx);
 }
+
+#[gpui_kit::test]
+fn threads_a_new_shell_in_a_folder_linked_into_a_share_starts_on_the_network_pool(cx: &mut TestAppContext) {
+    use wayfold_core::fs::{Mount, use_fixed_mounts};
+    use wayfold_core::pool;
+    let env = Env::new(&[]);
+    let share_dir = env.root.join("share");
+    std::fs::create_dir(&share_dir).unwrap();
+    // The mount table is process-wide: Env's lock keeps other UI tests out while it is fixed.
+    struct KernelMounts;
+    impl Drop for KernelMounts {
+        fn drop(&mut self) {
+            use_fixed_mounts(None);
+        }
+    }
+    let mount =
+        |path: PathBuf, local| Mount { path, fs_type: "x".into(), source: String::new(), local, user_visible: true, ejectable: !local };
+    use_fixed_mounts(Some(vec![mount("/".into(), true), mount(share_dir.clone(), false)]));
+    let _reset = KernelMounts;
+    let (ws, panel, cx) = open_terminal(cx, &env, "Independent");
+    assert!(std::ptr::eq(panel.read_with(cx, |p, _| p.start_pool()), pool::local()), "a local folder");
+
+    let link = env.work().join("share-link");
+    std::os::unix::fs::symlink(&share_dir, &link).unwrap();
+    ws.update(cx, |w, cx| w.navigate(link.clone(), cx));
+    settle_until(&ws, cx, "location resolved", |cx| ws.read_with(cx, |w, _| w.tab().resolved_location.is_some()));
+
+    assert!(std::ptr::eq(panel.read_with(cx, |p, _| p.start_pool()), pool::remote()), "the share's isolated pool");
+    close_terminal(&panel, cx);
+}

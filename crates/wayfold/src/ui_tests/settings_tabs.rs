@@ -9,8 +9,8 @@ use crate::ui::clipboard::{ClipMode, FileClipboard};
 use crate::ui::preview::preview_size;
 use crate::ui::settings::{SettingsTab, label_tab};
 use crate::ui::settings_tabs::{
-    LABEL_FOLDER_CLICK, LABEL_SIZE_BASE, LABEL_TERMINAL_FONT, LABEL_TERMINAL_RESET, LABEL_THEME, LABEL_UI_SIZE, label_terminal_larger,
-    label_terminal_smaller, size_example,
+    AUTOMATIC_SHELL, LABEL_FOLDER_CLICK, LABEL_SIZE_BASE, LABEL_TERMINAL_FONT, LABEL_TERMINAL_RESET, LABEL_THEME, LABEL_UI_SIZE,
+    chosen_shell_label, label_terminal_larger, label_terminal_smaller, size_example,
 };
 use crate::ui::theme::{self, BASE_FONT_SIZE, Palette, ROW_H, STATUS_H, palette, ui_scale};
 use crate::ui::tools_archive::{CANNOT_WRITE, CreateArchiveView, DestField, ExtractArchiveView, NO_FOLDER};
@@ -18,8 +18,8 @@ use crate::ui::workspace::Workspace;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    Action as _, AnyView, AppContext as _, Entity, Modifiers, OwnedMenuItem, ParentElement as _, Pixels, TestAppContext, TextStyle,
-    VisualTestContext, px, rems,
+    Action as _, AnyView, AppContext as _, Entity, Modifiers, OwnedMenuItem, ParentElement as _, Pixels, ScrollDelta, ScrollEvent,
+    TestAppContext, TextStyle, VisualTestContext, point, px, rems,
 };
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -607,4 +607,49 @@ fn t7_extract_asks_for_a_folder_and_same_folder_shows_none(cx: &mut TestAppConte
     click(&ws, cx, "arc-extract");
     settle_until(&ws, cx, "expanded into the chosen folder", |_| out.join("photos/photos/p.txt").exists());
     assert_eq!(std::fs::read_dir(env.work()).unwrap().count(), 1, "nothing expanded beside the archive");
+}
+
+/// T-203: the Shell row offers "Automatic" plus the shells of `/etc/shells`; a pick is saved, Automatic clears it.
+#[gpui_kit::test]
+fn t203_shell_menu_saves_a_listed_shell_and_automatic_clears_it(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, cx) = open(cx, &env);
+    let shell = wayfold_core::terminal::available_shells().into_iter().next().expect("/etc/shells lists a shell");
+    let pick = |cx: &mut VisualTestContext, label: &str| {
+        cx.dispatch_action(crate::app::actions::OpenSettings);
+        // The Terminal section sits below the fold of the General tab in the test window.
+        let over_general = cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.find("settings-network-devices").bounds().center()
+        });
+        cx.simulate_event(ScrollEvent {
+            position: over_general,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-1000.))),
+            ..Default::default()
+        });
+        click(&ws, cx, "settings-terminal-shell");
+        let item = menu_item(cx, label).unwrap_or_else(|| panic!("{label} is in the shell menu"));
+        cx.simulate_click(item.bounds().center(), Modifiers::none());
+        settle(&ws, cx);
+        cx.update(|window, cx| window.close_dialog(cx));
+    };
+
+    pick(cx, &shell.display().to_string());
+    assert_eq!(settings(cx).terminal_shell.as_ref(), Some(&shell));
+    saved_settings_match(&ws, cx, |s| s.terminal_shell.as_ref() == Some(&shell));
+
+    pick(cx, AUTOMATIC_SHELL);
+    assert_eq!(settings(cx).terminal_shell, None);
+    saved_settings_match(&ws, cx, |s| s.terminal_shell.is_none());
+}
+
+/// T-203: a saved shell missing from `/etc/shells` says so; while the list loads, no verdict yet.
+#[test]
+fn t203_a_saved_shell_missing_from_the_list_says_automatic_is_used() {
+    let listed = [std::path::PathBuf::from("/bin/zsh")];
+    let fish = Some(Path::new("/opt/fish"));
+    assert_eq!(chosen_shell_label(fish, Some(&listed)).as_ref(), "/opt/fish (not found, using Automatic)");
+    assert_eq!(chosen_shell_label(fish, None).as_ref(), "/opt/fish", "list still loading");
+    assert_eq!(chosen_shell_label(Some(Path::new("/bin/zsh")), Some(&listed)).as_ref(), "/bin/zsh");
+    assert_eq!(chosen_shell_label(None, Some(&listed)).as_ref(), AUTOMATIC_SHELL);
 }

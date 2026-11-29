@@ -19,7 +19,7 @@ use alacritty_terminal::vte::ansi::Processor;
 use portable_pty::{MasterPty, PtySize, native_pty_system};
 
 use super::osc::{OscScanner, ShellEvent};
-use super::shell::{Integration, login_shell, shell_command};
+use super::shell::{Integration, resolve_shell, shell_command};
 use super::snapshot::{TerminalSnapshot, capture};
 
 pub const SCROLLBACK_LINES: usize = 10_000;
@@ -28,7 +28,7 @@ const POLL_SLICE_MS: libc::c_int = 200;
 
 pub struct SessionConfig {
     pub cwd: PathBuf,
-    /// `None`: the user's login shell.
+    /// `None`, or a shell that is gone or not executable: the user's login shell.
     pub shell: Option<PathBuf>,
     /// The user's opt-in for OSC 7 / OSC 133 shell integration.
     pub shell_integration: bool,
@@ -85,7 +85,7 @@ impl Dimensions for GridSize {
 
 impl Session {
     pub fn spawn(config: SessionConfig) -> io::Result<Self> {
-        let shell = config.shell.unwrap_or_else(login_shell);
+        let shell = resolve_shell(config.shell);
         let nonce = new_nonce();
         let (mut command, integration) = shell_command(&shell, config.shell_integration, &nonce);
         let cwd = start_dir(&config.cwd);
@@ -437,6 +437,20 @@ mod tests {
         let shared = lock(&session.shared);
         assert!(shared.term.grid().history_size() <= SCROLLBACK_LINES);
         assert!(shared.term.grid().history_size() >= SCROLLBACK_LINES - 24);
+    }
+
+    /// A saved shell that was uninstalled must not stop the terminal: the login shell opens instead.
+    /// Integration stays off so the login shell's kind is visible without installing scripts.
+    #[test]
+    fn a_missing_chosen_shell_opens_the_login_shell() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // shortcut: an empty ZDOTDIR keeps the user's config out only when the login shell is zsh
+        // (the macOS default); isolate HOME too if a test env lock is ever added.
+        // SAFETY: test-only; read by the shell during this spawn only.
+        unsafe { std::env::set_var("ZDOTDIR", dir.path()) };
+        let session = spawn(&dir.path().join("gone").to_string_lossy(), dir.path(), false);
+        let (_, login_integration) = super::super::shell::shell_command(&super::super::shell::login_shell(), false, "");
+        assert_eq!(session.integration(), &login_integration);
     }
 
     #[test]

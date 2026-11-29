@@ -19,6 +19,7 @@ fn partial_json_keeps_the_defaults_of_missing_fields() {
     let d = Settings::default();
     assert_eq!((d.start, d.archive_destination, d.terminal_font_size), (StartMode::LastSession, Destination::SameFolder, 12));
     assert!(d.show_network_devices && !d.light_theme && !d.shell_integration && !d.exclude_hidden);
+    assert_eq!(d.terminal_shell, None, "no stored shell: automatic");
 }
 
 #[test]
@@ -54,6 +55,9 @@ fn a_broken_settings_file_gives_defaults_and_is_not_reseeded() {
     write_data(&env, "prefs.json", r#"{"light_theme":true}"#);
     write_data(&env, "settings.json", "{ not json");
     assert_eq!(Settings::load().0, Settings::default());
+    // The broken file is now only a backup; the next start must still not seed from prefs.
+    assert_eq!(Settings::load().0, Settings::default(), "no reseed on the next start");
+    assert_eq!(std::fs::read_to_string(env.root.join("data").join("settings.broken.json")).ok().as_deref(), Some("{ not json"));
 }
 
 #[gpui_kit::test]
@@ -69,6 +73,7 @@ fn changed_settings_are_saved_and_restored_on_the_next_start(cx: &mut TestAppCon
             s.start = StartMode::Folder;
             s.start_folder = "/tmp/start".into();
             s.terminal_font_size = 16;
+            s.terminal_shell = Some("/bin/bash".into());
         })
     });
     let expected = cx.read(|cx| cx.global::<Settings>().clone());

@@ -4,6 +4,7 @@ use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::{App, Global};
 use serde::{Deserialize, Serialize};
 use std::io;
+use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use wayfold_core::fs::{SizeBase, set_size_base};
@@ -32,6 +33,8 @@ pub struct Settings {
     pub extract_destination: Destination,
     pub ui_size: UiSize,
     pub terminal_font_size: u8,
+    /// Shell for new terminal sessions; `None` (or a shell that is gone): `$SHELL`, the account shell, `/bin/zsh`.
+    pub terminal_shell: Option<PathBuf>,
     pub show_network_devices: bool,
     pub show_recent_folders: bool,
     /// Stored order of the sidebar sections; read it through [`Settings::sidebar_order`].
@@ -55,6 +58,7 @@ impl Default for Settings {
             extract_destination: Destination::default(),
             ui_size: UiSize::default(),
             terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE,
+            terminal_shell: None,
             show_network_devices: true,
             show_recent_folders: true,
             sidebar_order: SidebarSection::ALL.to_vec(),
@@ -145,12 +149,14 @@ struct LegacyPrefs {
 }
 
 impl Settings {
-    /// Reads `settings.json`; a broken file gives defaults. When it is missing, the theme and shell
+    /// Reads `settings.json`; a broken file gives defaults (kept as `settings.broken.json`, which also stops a reseed). When it is missing, the theme and shell
     /// integration are seeded once from `prefs.json` and written at once: `prefs.json` drops those
     /// fields on its next save, so a second seeding would lose them. The second value is the result
     /// of that seed write (`Ok` when nothing had to be written): a failure is shown once a window exists.
     pub fn load() -> (Self, io::Result<()>) {
-        if storage::data_dir().join(format!("{FILE}.json")).exists() {
+        // A backup of a broken file counts too: reseeding from prefs would bring back stale values.
+        let dir = storage::data_dir();
+        if dir.join(format!("{FILE}.json")).exists() || dir.join(format!("{FILE}.broken.json")).exists() {
             return (storage::load(FILE), Ok(()));
         }
         let legacy: LegacyPrefs = storage::load("prefs");

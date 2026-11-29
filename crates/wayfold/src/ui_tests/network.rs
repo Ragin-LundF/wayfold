@@ -640,6 +640,23 @@ fn t20_cmd_e_ejects_the_share_of_the_current_location_and_does_nothing_outside(c
 }
 
 #[gpui_kit::test]
+fn t20_the_share_of_a_path_is_found_without_case_and_through_the_data_firmlink(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, cx) = open(cx, &env);
+    let photos = mounted_photos(&ws, cx, &env);
+    let other_case = photos.with_file_name("PHOTOS").join("sub");
+    let through_firmlink = PathBuf::from("/System/Volumes/Data").join(photos.strip_prefix("/").unwrap()).join("sub");
+
+    ws.read_with(cx, |w, _| {
+        let volume = |path: &std::path::Path| w.ejectable_volume(path).map(|m| m.path.clone());
+        assert_eq!(volume(&other_case), Some(photos.clone()), "APFS ignores case");
+        assert_eq!(volume(&through_firmlink), Some(photos.clone()), "the data volume's firmlink is the same place");
+        assert_eq!(volume(&photos.with_file_name("photos-other")), None, "whole components only");
+        assert_eq!(volume(&env.work()), None);
+    });
+}
+
+#[gpui_kit::test]
 fn t20_a_busy_share_shows_why_in_the_status_line_and_nothing_moves(cx: &mut TestAppContext) {
     let env = Env::new(&[]);
     script_test_eject(Err("The volume is in use by another app.".into()));

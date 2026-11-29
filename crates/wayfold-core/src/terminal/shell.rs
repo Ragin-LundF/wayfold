@@ -44,6 +44,41 @@ pub fn login_shell() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/bin/zsh"))
 }
 
+/// The user's chosen shell if it is an absolute path to an executable file, else [`login_shell`]:
+/// a removed shell never stops a terminal from opening.
+pub fn resolve_shell(chosen: Option<PathBuf>) -> PathBuf {
+    match chosen {
+        Some(shell) if shell.is_absolute() && is_executable(&shell) => shell,
+        Some(shell) => {
+            tracing::warn!("terminal shell {} is not an executable file, using the login shell", shell.display());
+            login_shell()
+        }
+        None => login_shell(),
+    }
+}
+
+/// The shells listed in `/etc/shells` that exist and are executable.
+pub fn available_shells() -> Vec<PathBuf> {
+    let text = fs::read_to_string("/etc/shells").unwrap_or_default();
+    parse_shells(&text).into_iter().filter(|shell| is_executable(shell)).collect()
+}
+
+/// Absolute paths of an `/etc/shells` text; comments and blank lines are skipped.
+fn parse_shells(text: &str) -> Vec<PathBuf> {
+    text.lines()
+        .map(|line| line.split('#').next().unwrap_or_default().trim())
+        .filter(|line| line.starts_with('/'))
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+    // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call.
+    let runnable = unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } == 0;
+    runnable && fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
 fn account_shell() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
@@ -323,6 +358,27 @@ mod tests {
             assert_eq!(fs::read(&result).expect("result"), target.as_os_str().as_bytes(), "{shell}: {name:?}");
             fs::remove_file(&result).expect("cleanup");
         }
+    }
+
+    #[test]
+    fn etc_shells_parsing_skips_comments_blank_lines_and_relative_entries() {
+        let text = "# List of shells\n\n/bin/bash\n  /bin/zsh  # default\n\t\nrelative/sh\n/opt/fish\n";
+        let expected: Vec<PathBuf> = ["/bin/bash", "/bin/zsh", "/opt/fish"].map(PathBuf::from).to_vec();
+        assert_eq!(parse_shells(text), expected);
+    }
+
+    #[test]
+    fn a_chosen_shell_is_used_only_while_it_is_an_executable_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shell = dir.path().join("myshell");
+        fs::write(&shell, "#!/bin/sh\n").expect("write");
+        fs::set_permissions(&shell, fs::Permissions::from_mode(0o644)).expect("chmod");
+        assert_eq!(resolve_shell(Some(shell.clone())), login_shell(), "not executable");
+        fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert_eq!(resolve_shell(Some(shell.clone())), shell);
+        assert_eq!(resolve_shell(Some(dir.path().join("gone"))), login_shell(), "missing");
+        assert_eq!(resolve_shell(Some(dir.path().to_path_buf())), login_shell(), "a folder");
+        assert_eq!(resolve_shell(None), login_shell());
     }
 
     #[test]

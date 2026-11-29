@@ -16,27 +16,38 @@ use gpui_kit::component::{Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
-use wayfold_core::platform::FINDER_APP;
 use wayfold_core::pool;
+use wayfold_core::terminal::available_shells;
 
-/// LaunchServices applies the change asynchronously; the handler is read again after this wait.
-const APPLY_WAIT: Duration = Duration::from_secs(1);
 const COPIED_FOR: Duration = Duration::from_secs(2);
-const RESTORE_COMMAND: &str = "duti -s com.apple.finder public.folder all";
-const HELP_BODY: &str = "WayFold opens the folders that other apps open. Finder still handles open and save dialogs, the Dock, the Desktop and some \"Show in Finder\" calls from other apps.";
+/// Matches `CFBundleIdentifier` in scripts/package-app.sh; used when not running from the bundle.
+const WAYFOLD_BUNDLE_ID: &str = "dev.wayfold.Wayfold";
+static OWN_BUNDLE_ID: LazyLock<String> =
+    LazyLock::new(|| wayfold_core::platform::own_bundle_id().unwrap_or_else(|| WAYFOLD_BUNDLE_ID.to_string()));
+const RESTORE_COMMAND: &str = "defaults delete -g NSFileViewer";
+const HELP_BODY: &str = "macOS 27 does not let apps change which app opens folders, so folders you double-click in Finder, the Dock and the Desktop still open in Finder. This setting sends \"Show in Finder\" from other apps to WayFold. Finder still handles open and save dialogs.";
 const NO_BUNDLE_REASON: &str = "Only the installed WayFold.app can become the default; this copy does not run from an app bundle.";
-pub(crate) const LABEL_PENDING: &str = "Applying the change, please wait.";
 pub(crate) const LABEL_COPY: &str = "Copy the Terminal command to go back to Finder";
 
-/// Reads and changes the system folder handler. Tests get a fake (R4: never the real setting).
+type WriteViewer = dyn Fn(Option<&str>) -> bool;
+type AppPath = dyn Fn(&str) -> Option<PathBuf> + Send + Sync;
+
+/// Reads and changes the global `NSFileViewer` default (spec 09, R7). Tests get a fake (R4: never the real setting).
 #[derive(Clone)]
 pub struct HandlerIo {
-    pub read: Rc<dyn Fn() -> Option<PathBuf>>,
-    pub write: Rc<dyn Fn(&Path)>,
-    /// WayFold's own .app; `None` outside a bundle (cargo run), where LaunchServices cannot use it.
+    /// The bundle id in `NSFileViewer`; `None` when unset, which means Finder.
+    pub read: Rc<dyn Fn() -> Option<String>>,
+    /// Sets the bundle id, or removes the key with `None`; false when the write failed.
+    pub write: Rc<WriteViewer>,
+    /// Where the app with a bundle id is installed, for its display name. A LaunchServices lookup:
+    /// runs on `pool::local()`, never on the UI thread.
+    pub app_path: Arc<AppPath>,
+    /// WayFold's own .app; `None` outside a bundle (cargo run), where no installed WayFold may exist.
     pub own_bundle: Option<PathBuf>,
 }
 
@@ -44,8 +55,9 @@ pub struct HandlerIo {
 fn handler_io() -> HandlerIo {
     use wayfold_core::platform;
     HandlerIo {
-        read: Rc::new(platform::folder_handler),
-        write: Rc::new(platform::set_folder_handler),
+        read: Rc::new(platform::file_viewer),
+        write: Rc::new(platform::set_file_viewer),
+        app_path: Arc::new(platform::app_for_bundle_id),
         own_bundle: std::env::current_exe().ok().as_deref().and_then(bundle_of),
     }
 }
@@ -55,12 +67,13 @@ thread_local! {
     static TEST_IO: std::cell::RefCell<Option<HandlerIo>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Test builds never reach the platform: without an installed fake, Finder is the handler and writes do nothing.
+/// Test builds never reach the platform: without an installed fake, the key is unset (Finder) and writes fail.
 #[cfg(test)]
 fn handler_io() -> HandlerIo {
     TEST_IO.with(|io| io.borrow().clone()).unwrap_or_else(|| HandlerIo {
-        read: Rc::new(|| Some(PathBuf::from(FINDER_APP))),
-        write: Rc::new(|_| {}),
+        read: Rc::new(|| None),
+        write: Rc::new(|_| false),
+        app_path: Arc::new(|_| None),
         own_bundle: None,
     })
 }
@@ -80,28 +93,28 @@ pub(crate) fn bundle_of(exe: &Path) -> Option<PathBuf> {
     in_bundle.then(|| app.to_path_buf())
 }
 
-/// Display name of an app: its bundle file stem, e.g. `Path Finder`.
-pub(crate) fn app_name(app: Option<&Path>) -> String {
-    app.and_then(Path::file_stem).map_or_else(|| "an unknown app".to_string(), |s| s.to_string_lossy().into_owned())
+/// Display name of the `NSFileViewer` app: unset is Finder; else the installed bundle's file stem,
+/// e.g. `Path Finder`, or the bundle id itself when that app is not installed.
+pub(crate) fn viewer_name(bundle_id: Option<&str>, app_path: &dyn Fn(&str) -> Option<PathBuf>) -> String {
+    let Some(id) = bundle_id else { return "Finder".to_string() };
+    if is_wayfold(Some(id)) {
+        return "WayFold".to_string();
+    }
+    app_path(id).as_deref().and_then(Path::file_stem).map_or_else(|| id.to_string(), |s| s.to_string_lossy().into_owned())
 }
 
-/// Also true for Finder duplicates such as "WayFold 2.app" and for bundles from before the rename
-/// ("Wayfold.app"), so Restore never stores a copy of WayFold as the app to go back to (self-loop rule).
-/// shortcut: matches by name prefix; compare bundle ids if another app ever starts with "WayFold".
-fn is_wayfold(app: Option<&Path>) -> bool {
-    app.and_then(Path::file_stem).is_some_and(|s| s.to_string_lossy().to_lowercase().starts_with("wayfold"))
-}
-
-fn restore_target(previous: Option<&Path>) -> PathBuf {
-    previous.map_or_else(|| PathBuf::from(FINDER_APP), Path::to_path_buf)
+/// Bundle ids compare without case, as LaunchServices does. Copies such as "WayFold 2.app" share the
+/// id, so Restore never stores WayFold as the app to go back to (self-loop rule).
+fn is_wayfold(bundle_id: Option<&str>) -> bool {
+    bundle_id.is_some_and(|id| id.eq_ignore_ascii_case(&OWN_BUNDLE_ID))
 }
 
 pub(crate) fn label_make(current: &str) -> String {
-    format!("Make WayFold the default file manager. Folders currently open in {current}.")
+    format!("Make WayFold the default file manager. \"Show in Finder\" currently opens {current}.")
 }
 
 pub(crate) fn label_restore(previous: &str) -> String {
-    format!("Restore {previous} as the default file manager. Folders currently open in WayFold.")
+    format!("Restore {previous} as the default file manager. \"Show in Finder\" currently opens WayFold.")
 }
 
 pub(crate) fn label_help_toggle(expanded: bool) -> &'static str {
@@ -111,7 +124,7 @@ pub(crate) fn label_help_toggle(expanded: bool) -> &'static str {
 /// What the "Default file manager" row shows: the States table of spec 09 (Design T5).
 #[derive(Debug, PartialEq)]
 pub(crate) struct HandlerRow {
-    /// Name after `Folders open in:`.
+    /// Name after `"Show in Finder" opens:`.
     pub current: String,
     pub button: String,
     pub button_label: String,
@@ -123,34 +136,24 @@ pub(crate) struct HandlerRow {
     pub reason: Option<&'static str>,
 }
 
-/// `handler` is the last read handler; while `pending` it is still the one from before the click.
-pub(crate) fn handler_row(handler: Option<&Path>, previous: Option<&Path>, pending: bool, failed: bool, can_make: bool) -> HandlerRow {
-    let current = app_name(handler);
-    let restoring = is_wayfold(handler);
-    let previous_name = app_name(Some(&restore_target(previous)));
-    let (button, button_label) = match (pending, restoring) {
-        (true, _) => ("Applying…".to_string(), LABEL_PENDING.to_string()),
-        (false, true) => (format!("Restore {previous_name}"), label_restore(&previous_name)),
-        (false, false) => ("Make WayFold the default".to_string(), label_make(&current)),
+/// `current` and `previous` are display names (`viewer_name`); `restoring` means WayFold is the viewer now.
+pub(crate) fn handler_row(current: String, restoring: bool, previous: &str, failed: bool, can_make: bool) -> HandlerRow {
+    let (button, button_label) = if restoring {
+        (format!("Restore {previous}"), label_restore(previous))
+    } else {
+        ("Make WayFold the default".to_string(), label_make(&current))
     };
-    let failure = (failed && !pending).then(|| {
-        if restoring {
-            "Nothing changed. Folders still open in WayFold. Use the Terminal line below.".to_string()
-        } else {
-            format!(
-                "Nothing changed. Folders still open in {current}. WayFold must be in /Applications and opened once. See \"About this setting\" for a Terminal fix."
-            )
-        }
-    });
+    let failure =
+        failed.then(|| format!("Could not change the setting. \"Show in Finder\" still opens {current}. See \"About this setting\"."));
     let blocked = !restoring && !can_make;
     HandlerRow {
         current,
         button,
         button_label,
         primary: !restoring,
-        enabled: !pending && !blocked,
+        enabled: !blocked,
         failure,
-        reason: (blocked && !pending).then_some(NO_BUNDLE_REASON),
+        reason: blocked.then_some(NO_BUNDLE_REASON),
     }
 }
 
@@ -216,9 +219,13 @@ pub struct SettingsView {
     done_focus: FocusHandle,
     io: HandlerIo,
     workspace: WeakEntity<Workspace>,
-    handler: Option<PathBuf>,
-    previous: Option<PathBuf>,
-    pending: bool,
+    /// The last read `NSFileViewer` bundle id; `None` is unset (Finder).
+    handler: Option<String>,
+    /// The exact value before WayFold became the viewer; Restore writes it back (`None` removes the key).
+    previous: Option<String>,
+    /// Looked-up app paths by bundle id; an id not here yet shows as itself.
+    app_paths: HashMap<String, Option<PathBuf>>,
+    _app_paths_load: Task<()>,
     failed: bool,
     help_open: bool,
     copied: bool,
@@ -234,13 +241,16 @@ pub struct SettingsView {
     /// One per body section, by position: focus entering a section scrolls it into view.
     section_focus: Vec<FocusHandle>,
     focused_section: Option<usize>,
+    /// The shells of `/etc/shells`, read once off the UI thread; `None` until they arrive.
+    shells: Option<Vec<PathBuf>>,
+    _shells_load: Task<()>,
 }
 
 /// Opens Settings (Cmd+,). Focus starts on Done: a focused button also fires on Return, and Return
-/// out of habit must close the dialog, never change the system's folder handler (R4).
+/// out of habit must close the dialog, never change the default file manager (R4).
 pub fn open_settings(w: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
     let io = handler_io();
-    let previous = w.prefs.previous_folder_handler.clone();
+    let previous = w.prefs.previous_file_viewer.clone();
     let workspace = cx.entity().downgrade();
     let action_focus = cx.focus_handle();
     let done_focus = cx.focus_handle();
@@ -258,7 +268,8 @@ pub fn open_settings(w: &mut Workspace, window: &mut Window, cx: &mut Context<Wo
             io,
             workspace,
             previous,
-            pending: false,
+            app_paths: HashMap::new(),
+            _app_paths_load: Task::ready(()),
             failed: false,
             help_open: false,
             copied: false,
@@ -271,8 +282,12 @@ pub fn open_settings(w: &mut Workspace, window: &mut Window, cx: &mut Context<Wo
             body_scroll: ScrollHandle::new(),
             section_focus: Vec::new(),
             focused_section: None,
+            shells: None,
+            _shells_load: Task::ready(()),
         };
         view.check_start_folder(start_text, cx);
+        view.load_shells(cx);
+        view.load_app_paths(cx);
         view
     });
     #[cfg(test)]
@@ -350,58 +365,78 @@ impl SettingsView {
         });
     }
 
-    fn row(&self) -> HandlerRow {
-        handler_row(self.handler.as_deref(), self.previous.as_deref(), self.pending, self.failed, self.io.own_bundle.is_some())
+    fn load_shells(&mut self, cx: &mut Context<Self>) {
+        let shells = pool::local().run(available_shells);
+        self._shells_load = cx.spawn(async move |this, cx| {
+            let Some(shells) = shells.await else { return };
+            let _ = this.update(cx, |v, cx| {
+                v.shells = Some(shells);
+                cx.notify();
+            });
+        });
     }
 
-    fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The shown ids whose app path is still unknown; unset and WayFold need no lookup.
+    fn unresolved_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = [&self.handler, &self.previous]
+            .into_iter()
+            .flatten()
+            .filter(|id| !is_wayfold(Some(id)) && !self.app_paths.contains_key(*id))
+            .cloned()
+            .collect();
+        ids.dedup();
+        ids
+    }
+
+    /// Looks up the apps of new ids off the UI thread; a running lookup is replaced, and its ids asked again.
+    fn load_app_paths(&mut self, cx: &mut Context<Self>) {
+        let ids = self.unresolved_ids();
+        if ids.is_empty() {
+            return;
+        }
+        let app_path = self.io.app_path.clone();
+        let found = pool::local().run(move || ids.into_iter().map(|id| (app_path(&id), id)).collect::<Vec<_>>());
+        self._app_paths_load = cx.spawn(async move |this, cx| {
+            let Some(found) = found.await else { return };
+            let _ = this.update(cx, |v, cx| {
+                v.app_paths.extend(found.into_iter().map(|(path, id)| (id, path)));
+                cx.notify();
+            });
+        });
+    }
+
+    fn row(&self) -> HandlerRow {
+        let app_path = |id: &str| self.app_paths.get(id).cloned().flatten();
+        let current = viewer_name(self.handler.as_deref(), &app_path);
+        let previous = viewer_name(self.previous.as_deref(), &app_path);
+        handler_row(current, is_wayfold(self.handler.as_deref()), &previous, self.failed, self.io.own_bundle.is_some())
+    }
+
+    /// The write is synchronous; success means it reached disk and reads back as the target.
+    fn apply(&mut self, cx: &mut Context<Self>) {
         if !self.row().enabled {
             return;
         }
-        let old = self.handler.clone();
-        let restoring = is_wayfold(old.as_deref());
-        let target = if restoring {
-            restore_target(self.previous.as_deref())
+        let target = if is_wayfold(self.handler.as_deref()) {
+            self.previous.clone()
         } else {
-            let Some(own) = self.io.own_bundle.clone() else { return };
             self.remember_previous(cx);
-            own
+            Some(OWN_BUNDLE_ID.clone())
         };
-        self.pending = true;
-        self.failed = false;
-        (self.io.write)(&target);
-        let failure = handler_row(old.as_deref(), self.previous.as_deref(), false, true, true).failure;
-        let (read, main_window) = (self.io.read.clone(), window.window_handle());
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(APPLY_WAIT).await;
-            let new = read();
-            // Judged by the goal, not by "different": an unreadable handler (None) is no success.
-            let changed = if restoring { new.is_some() && !is_wayfold(new.as_deref()) } else { is_wayfold(new.as_deref()) };
-            let shown = this.update(cx, |v, cx| {
-                v.pending = false;
-                v.failed = !changed;
-                v.help_open |= !changed;
-                v.handler = new;
-                cx.notify();
-            });
-            // The dialog was closed before the result: the failure still has to be seen.
-            if shown.is_err()
-                && let Some(msg) = failure.filter(|_| !changed)
-            {
-                let _ = cx.update_window(main_window, |_, window, cx| window.push_notification(msg, cx));
-            }
-        })
-        .detach();
+        let written = (self.io.write)(target.as_deref());
+        self.handler = (self.io.read)();
+        self.failed = !written || self.handler != target;
+        self.help_open |= self.failed;
+        self.load_app_paths(cx);
         cx.notify();
     }
 
-    /// Stores the current handler so Restore returns to it; never WayFold itself (self-loop rule).
+    /// Stores the exact current value, unset included, so Restore puts back just that.
     fn remember_previous(&mut self, cx: &mut Context<Self>) {
-        // Prefs are JSON: a non-UTF-8 path would fail the whole prefs save.
-        let Some(current) = self.handler.clone().filter(|h| !is_wayfold(Some(h)) && h.to_str().is_some()) else { return };
-        self.previous = Some(current.clone());
+        let current = self.handler.clone();
+        self.previous = current.clone();
         let _ = self.workspace.update(cx, |w, cx| {
-            w.update_prefs(cx, |p| p.previous_folder_handler = Some(current));
+            w.update_prefs(cx, |p| p.previous_file_viewer = current);
         });
     }
 
@@ -458,7 +493,7 @@ impl Render for SettingsView {
                 settings_tabs::start_section(&self.start_input, self.start_missing, cx).into_any_element(),
                 self.render_default_manager(cx).into_any_element(),
                 settings_tabs::sidebar_section(cx).into_any_element(),
-                settings_tabs::terminal_section(cx).into_any_element(),
+                settings_tabs::terminal_section(self.shells.as_deref(), cx).into_any_element(),
             ],
             SettingsTab::Browser => settings_tabs::browser_tab(cx),
             SettingsTab::Appearance => settings_tabs::appearance_tab(cx),
@@ -509,7 +544,7 @@ impl SettingsView {
                 h_flex()
                     .gap_1()
                     .text_sm()
-                    .child(div().text_color(p.muted).child("Folders open in:"))
+                    .child(div().text_color(p.muted).child("\"Show in Finder\" opens:"))
                     .child(div().text_color(p.text).child(row.current)),
             )
             .child(
@@ -520,7 +555,7 @@ impl SettingsView {
                         .label(row.button)
                         .accessibility_label(row.button_label)
                         .disabled(!row.enabled)
-                        .on_click(cx.listener(|v, _, window, cx| v.apply(window, cx))),
+                        .on_click(cx.listener(|v, _, _, cx| v.apply(cx))),
                 ),
             )
             .when_some(row.reason, |d, r| d.child(div().text_sm().text_color(p.muted).child(r)))
@@ -546,6 +581,10 @@ impl SettingsView {
 impl SettingsView {
     pub(crate) fn current_row(&self) -> HandlerRow {
         self.row()
+    }
+
+    pub(crate) fn app_paths_loaded(&self) -> bool {
+        self.unresolved_ids().is_empty()
     }
 
     pub(crate) fn action_focused(&self, window: &Window) -> bool {

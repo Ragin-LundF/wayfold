@@ -8,7 +8,7 @@ mod volumes;
 
 pub use list::{BATCH, list_dir, stat_entry};
 pub use resolve::resolve_links;
-pub use volumes::{Mount, is_network_path, mounts, refresh_mounts, use_fixed_mounts};
+pub use volumes::{Mount, is_network_path, mount_of, mounts, refresh_mounts, use_fixed_mounts};
 
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
