@@ -148,4 +148,19 @@ mod tests {
 
         assert!(weak.load().is_none(), "no reference to the document is left");
     }
+
+    #[test]
+    fn a_document_opened_on_a_pool_worker_is_released_when_dropped() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("a.pdf");
+        write_pdf(&path, 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Opened on a worker as the panel does, then owned here: nothing else may keep it alive.
+        crate::pool::preview().execute(move || tx.send(PdfDocument::open(&path).unwrap()).unwrap());
+        let document = rx.recv().unwrap();
+        let weak = Weak::from_retained(&document.0);
+        drop(document);
+
+        assert!(weak.load().is_none(), "the worker must not keep the document alive");
+    }
 }

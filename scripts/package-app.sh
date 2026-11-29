@@ -36,6 +36,10 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>NSHighResolutionCapable</key><true/>
+  <!-- T-247: malloc keeps up to ~32 freed large blocks per zone dirty, and they count in the
+       footprint until memory pressure (+300-450 MB after arrowing through photos). Previews free
+       many 10-16 MB buffers, so the cache is off; decoding is not slower without it. -->
+  <key>LSEnvironment</key><dict><key>MallocLargeCache</key><string>0</string></dict>
   <!-- Folder handler (spec 09, R1): rank Alternate, so installing never takes over folders by itself. -->
   <key>CFBundleDocumentTypes</key>
   <array>

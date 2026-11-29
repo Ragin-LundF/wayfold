@@ -4,7 +4,8 @@ use crate::app::actions::*;
 use crate::app::settings_model::{Settings, SidebarSection};
 use crate::app::state::*;
 use crate::ui::browser::{DragPreview, icon, render_pane, scrollbar};
-use crate::ui::theme::{NARROW_W, Palette, SIDEBAR_W, STATUS_H, TERMINAL_H, TOOLBAR_H, palette};
+use crate::ui::pane_resize::{HANDLE_HALF, PaneDrag, resize_handle};
+use crate::ui::theme::{NARROW_W, Palette, STATUS_BAR_H, STATUS_H, TOOLBAR_H, palette};
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
@@ -20,20 +21,36 @@ pub fn render_workspace(w: &mut Workspace, window: &mut Window, cx: &mut Context
     w.ensure_scroll_handles();
     w.reconcile_clipboard();
     let p = palette(cx);
-    let viewport_w = window.viewport_size().width.to_f64() as f32;
+    let viewport = window.viewport_size();
+    let (viewport_w, viewport_h) = (viewport.width.to_f64() as f32, viewport.height.to_f64() as f32);
     let narrow = viewport_w <= NARROW_W;
+    let sidebar_w = w.sidebar_width(viewport_w);
 
-    let browsers = h_flex().flex_1().min_h_0().children((0..w.panes.len()).map(|ix| render_pane(w, ix, window, cx).into_any_element()));
-
-    let mut main = v_flex().flex_1().min_w_0().h_full().child(browsers);
+    let mut main = v_flex().flex_1().min_w_0().h_full().child(render_browsers(w, viewport_w, window, cx));
     if w.terminal_open
         && let Some(term) = &w.terminal
     {
-        main = main.child(div().h(px(TERMINAL_H)).flex_none().border_t_1().border_color(p.line).child(term.clone()));
+        let height = w.terminal_height(viewport_h);
+        main = main.child(bottom_pane(height, term.clone().into_any_element(), PaneDrag::Terminal, &p, cx));
     }
     if w.queue_open {
-        main = main.child(crate::ui::transfers::render_queue(w, cx).into_any_element());
+        let queue = crate::ui::transfers::render_queue(w, cx).into_any_element();
+        main = main.child(bottom_pane(w.queue_height(viewport_h), queue, PaneDrag::Queue, &p, cx));
     }
+    let main = main.on_drag_move(cx.listener(|w, ev: &DragMoveEvent<PaneDrag>, window, cx| {
+        let viewport = window.viewport_size();
+        // A bottom handle starts under the pane's 1 pt top border.
+        let bottom = (ev.bounds.bottom() - ev.event.position.y).to_f64() as f32 + HANDLE_HALF + 1.;
+        match *ev.drag(cx) {
+            PaneDrag::Queue => w.resize_pane(PaneDrag::Queue, bottom, viewport, cx),
+            // The queue sits under the terminal.
+            PaneDrag::Terminal => {
+                let queue = w.queue_height(viewport.height.to_f64() as f32);
+                w.resize_pane(PaneDrag::Terminal, bottom - queue, viewport, cx);
+            }
+            _ => {}
+        }
+    }));
 
     let preview_w = w.side_preview_width(viewport_w);
     let preview = (preview_w > 0.).then(|| crate::ui::preview::render_preview(w, window, cx).into_any_element());
@@ -51,10 +68,10 @@ pub fn render_workspace(w: &mut Workspace, window: &mut Window, cx: &mut Context
                 .flex_1()
                 .min_h_0()
                 .relative()
-                .child(render_sidebar(w, narrow, window, cx))
+                .child(render_sidebar(w, sidebar_w, window, cx))
                 .child(main)
                 .when_some(preview, |d, pv| {
-                    let pane = div().w(px(preview_w)).h_full().child(pv).child(preview_resize_handle());
+                    let pane = div().w(px(preview_w)).h_full().child(pv).child(resize_handle(PaneDrag::Preview, cx).left_0());
                     if narrow {
                         // Narrow windows overlay the preview instead of squeezing file columns.
                         d.child(pane.absolute().right_0().top_0().bottom_0().shadow_lg())
@@ -62,9 +79,22 @@ pub fn render_workspace(w: &mut Workspace, window: &mut Window, cx: &mut Context
                         d.child(pane.relative().flex_none())
                     }
                 })
+                // Narrow windows keep the slim sidebar. Placed after `main`, so the handle is on top of it.
+                .when(!narrow, |d| d.child(resize_handle(PaneDrag::Sidebar, cx).left(px(sidebar_w - HANDLE_HALF))))
                 // The preview is the row's last child, so its width is the distance to the row's right edge.
-                .on_drag_move(cx.listener(move |w, ev: &DragMoveEvent<PreviewResize>, _, cx| {
-                    w.resize_side_preview((ev.bounds.right() - ev.event.position.x).to_f64() as f32, viewport_w, cx);
+                .on_drag_move(cx.listener(|w, ev: &DragMoveEvent<PaneDrag>, window, cx| {
+                    let viewport = window.viewport_size();
+                    match *ev.drag(cx) {
+                        PaneDrag::Preview => {
+                            let width = (ev.bounds.right() - ev.event.position.x).to_f64() as f32 + HANDLE_HALF;
+                            w.resize_pane(PaneDrag::Preview, width, viewport, cx);
+                        }
+                        PaneDrag::Sidebar => {
+                            let width = (ev.event.position.x - ev.bounds.left()).to_f64() as f32;
+                            w.resize_pane(PaneDrag::Sidebar, width, viewport, cx);
+                        }
+                        _ => {}
+                    }
                 })),
         )
         .child(render_status(w, cx));
@@ -72,19 +102,29 @@ pub fn render_workspace(w: &mut Workspace, window: &mut Window, cx: &mut Context
     w.register_file_actions(root, cx)
 }
 
-struct PreviewResize;
+/// Browser panes side by side; in Split view the first takes `split_ratio` of the area.
+fn render_browsers(w: &mut Workspace, viewport_w: f32, window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let browsers = h_flex().flex_1().min_h_0().relative();
+    if w.panes.len() < 2 {
+        return browsers.child(render_pane(w, 0, window, cx));
+    }
+    let ratio = w.split_ratio(viewport_w);
+    browsers
+        .child(h_flex().h_full().min_w_0().flex_none().w(relative(ratio)).child(render_pane(w, 0, window, cx)))
+        .children((1..w.panes.len()).map(|ix| render_pane(w, ix, window, cx).into_any_element()))
+        .child(resize_handle(PaneDrag::Split, cx).left(relative(ratio)))
+        .on_drag_move(cx.listener(|w, ev: &DragMoveEvent<PaneDrag>, _, cx| {
+            if *ev.drag(cx) == PaneDrag::Split {
+                let area = ev.bounds.size.width.to_f64() as f32;
+                let ratio = ((ev.event.position.x - ev.bounds.left()).to_f64() as f32 - HANDLE_HALF) / area;
+                w.resize_split(ratio, area, cx);
+            }
+        }))
+}
 
-fn preview_resize_handle() -> impl IntoElement {
-    div()
-        .id("preview-resize")
-        .debug_selector(|| "preview-resize".into())
-        .absolute()
-        .left_0()
-        .top_0()
-        .bottom_0()
-        .w(px(5.))
-        .cursor_col_resize()
-        .on_drag(PreviewResize, |_, _, _, cx| cx.new(|_| EmptyView))
+/// A terminal or queue under the browser, with its resize handle on the top edge.
+fn bottom_pane(height: f32, content: AnyElement, kind: PaneDrag, p: &Palette, cx: &mut Context<Workspace>) -> impl IntoElement {
+    div().relative().h(px(height)).flex_none().border_t_1().border_color(p.line).child(content).child(resize_handle(kind, cx).top_0())
 }
 
 fn tool_button(id: &'static str, ico: &'static str, tip: &'static str) -> Button {
@@ -322,10 +362,9 @@ fn navigate_on_click(path: PathBuf) -> impl Fn(&mut Workspace, &ClickEvent, &mut
     }
 }
 
-fn render_sidebar(w: &Workspace, narrow: bool, window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
+fn render_sidebar(w: &Workspace, width: f32, window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
     let p = palette(cx);
     let loc = w.tab().location.clone();
-    let width = if narrow { 140. } else { SIDEBAR_W };
     let recents: Vec<PathBuf> = w.prefs.recents.iter().filter(|r| !w.prefs.favorites.contains(r)).take(5).cloned().collect();
     let settings = cx.global::<Settings>();
     // Recents are still recorded while hidden (T18); an empty RECENT section is not shown at all.
@@ -358,7 +397,17 @@ fn render_sidebar(w: &Workspace, narrow: bool, window: &mut Window, cx: &mut Con
         );
     }
     let bar = scrollbar(&scroll, "sidebar-bar".into(), cx);
-    div().relative().w(px(width)).flex_none().h_full().bg(p.panel).border_r_1().border_color(p.line).child(sidebar).children(bar)
+    div()
+        .debug_selector(|| "sidebar-pane".into())
+        .relative()
+        .w(px(width))
+        .flex_none()
+        .h_full()
+        .bg(p.panel)
+        .border_r_1()
+        .border_color(p.line)
+        .child(sidebar)
+        .children(bar)
 }
 
 fn section_items(
@@ -428,7 +477,11 @@ fn favorite_items(w: &Workspace, loc: &Path, p: &Palette, cx: &mut Context<Works
                     .debug_selector(|| format!("fav-rm-{}", remove.display()))
                     .role(Role::Button)
                     .aria_label(SharedString::from(label_remove_favorite(&display_name(&remove))))
-                    .px_1()
+                    .flex_none()
+                    .size_6()
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .rounded_sm()
                     .text_color(p.muted)
                     .hover(|s| s.bg(p.line).text_color(p.text))
@@ -436,7 +489,7 @@ fn favorite_items(w: &Workspace, loc: &Path, p: &Palette, cx: &mut Context<Works
                         gpui_kit::component::tooltip::Tooltip::new(format!("Remove {label} from Favorites (folder is kept)"))
                             .build(window, cx)
                     })
-                    .child(icon("x").xsmall())
+                    .child(icon("x").small())
                     .on_click(cx.listener(move |w, _, _, cx| {
                         cx.stop_propagation();
                         w.remove_favorite(&remove, cx);
@@ -509,7 +562,8 @@ fn render_status(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement
         None => "Clipboard empty".into(),
     };
     h_flex()
-        .h(px(STATUS_H + 4.))
+        .debug_selector(|| "status-bar".into())
+        .h(px(STATUS_BAR_H))
         .flex_none()
         .px_3()
         .gap_2()
@@ -523,7 +577,8 @@ fn render_status(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement
         .child(
             Button::new("clip")
                 .ghost()
-                .xsmall()
+                .small()
+                .h(px(STATUS_H))
                 .label(clip)
                 .disabled(w.clipboard.is_none())
                 .tooltip("Clear clipboard marks")
@@ -532,7 +587,8 @@ fn render_status(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement
         .child(
             Button::new("term")
                 .ghost()
-                .xsmall()
+                .small()
+                .h(px(STATUS_H))
                 .selected(w.terminal_open)
                 .icon(icon("square-terminal"))
                 .label("Terminal")

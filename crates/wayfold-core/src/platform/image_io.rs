@@ -1,5 +1,5 @@
-//! Image decoding through ImageIO (T-241): a thumbnail fitted into `max_px` on its longest side and
-//! turned by its EXIF orientation. JPEG, HEIC and RAW decode at a reduced scale instead of in full,
+//! Image decoding through ImageIO (T-241): a thumbnail fitted into a display box (width × height)
+//! and turned by its EXIF orientation. JPEG, HEIC and RAW decode at a reduced scale instead of in full,
 //! and ImageIO reads most files lazily from its URL. Uncompressed TIFF is the exception: ImageIO maps
 //! it whole (a 225 MP TIFF peaked at RSS = file size, 702 MB), so TIFF has a lower pixel cap.
 //!
@@ -25,15 +25,16 @@ const MAX_IMAGE_PIXELS: usize = 250_000_000;
 const MAX_TIFF_PIXELS: usize = 100_000_000;
 
 /// A decoded image: `width` × `height` is the file's size as shown (after EXIF orientation);
-/// `pixels` is fitted into `max_px` × `max_px`, in the straight-alpha BGRA GPUI's `RenderImage` draws.
+/// `pixels` is fitted into the requested box, in the straight-alpha BGRA GPUI's `RenderImage` draws.
 pub struct DecodedImage {
     pub width: usize,
     pub height: usize,
     pub pixels: RgbaImage,
 }
 
-/// Decodes `path` fitted into `max_px` × `max_px` (never enlarged). Blocking; call on a worker.
-pub fn decode_image(path: &Path, max_px: u32) -> Result<DecodedImage, String> {
+/// Decodes `path` fitted into `fit_box` (width × height in pixels, never enlarged). Blocking; call
+/// on a worker.
+pub fn decode_image(path: &Path, fit_box: (u32, u32)) -> Result<DecodedImage, String> {
     let url = CFURL::from_file_path(path).ok_or("Invalid image path")?;
     // SAFETY: `url` is a valid CFURL and no options are passed.
     let source = unsafe { CGImageSource::with_url(&url, None) }.ok_or("Unreadable image")?;
@@ -45,8 +46,15 @@ pub fn decode_image(path: &Path, max_px: u32) -> Result<DecodedImage, String> {
     if width.saturating_mul(height) > if is_tiff { MAX_TIFF_PIXELS } else { MAX_IMAGE_PIXELS } {
         return Err(format!("Image too large to preview ({width}×{height})"));
     }
-    let thumbnail = thumbnail(&source, index, max_px).ok_or("Unreadable image")?;
+    let thumbnail = thumbnail(&source, index, fitted_longest_side((width, height), fit_box)).ok_or("Unreadable image")?;
     Ok(DecodedImage { width, height, pixels: to_bgra(&thumbnail)? })
+}
+
+/// The longest side of `size` scaled to fit into `fit_box`, never enlarged: ImageIO only takes one
+/// maximum side, so a wide image in a narrow, tall box is limited by the box's width.
+fn fitted_longest_side((width, height): (usize, usize), (box_w, box_h): (u32, u32)) -> u32 {
+    let scale = (f64::from(box_w) / width as f64).min(f64::from(box_h) / height as f64).min(1.);
+    (width.max(height) as f64 * scale).round().max(1.) as u32
 }
 
 fn oriented_size(source: &CGImageSource, index: usize) -> Option<(usize, usize)> {
@@ -117,12 +125,27 @@ mod tests {
         let path = t.path().join("wide.png");
         RgbaImage::from_pixel(300, 100, Rgba([10, 20, 30, 255])).save(&path).unwrap();
 
-        let decoded = decode_image(&path, 60).unwrap();
+        let decoded = decode_image(&path, (60, 60)).unwrap();
         assert_eq!((decoded.width, decoded.height), (300, 100), "the file's own size");
         assert_eq!(decoded.pixels.dimensions(), (60, 20), "fitted into 60 × 60, aspect kept");
         assert_eq!(decoded.pixels.get_pixel(30, 10).0, [30, 20, 10, 255], "BGRA for GPUI");
 
-        assert_eq!(decode_image(&path, 1000).unwrap().pixels.dimensions(), (300, 100), "never enlarged");
+        assert_eq!(decode_image(&path, (1000, 1000)).unwrap().pixels.dimensions(), (300, 100), "never enlarged");
+    }
+
+    #[test]
+    fn a_narrow_tall_box_limits_a_landscape_image_by_width_and_a_portrait_image_by_height() {
+        let t = tempfile::tempdir().unwrap();
+        let (landscape, portrait) = (t.path().join("landscape.png"), t.path().join("portrait.png"));
+        RgbaImage::new(400, 300).save(&landscape).unwrap();
+        RgbaImage::new(300, 400).save(&portrait).unwrap();
+
+        assert_eq!(decode_image(&landscape, (100, 1000)).unwrap().pixels.dimensions(), (100, 75), "limited by the box width");
+        assert_eq!(decode_image(&portrait, (1000, 100)).unwrap().pixels.dimensions(), (75, 100), "limited by the box height");
+        assert_eq!(decode_image(&portrait, (100, 1000)).unwrap().pixels.dimensions(), (100, 133), "a portrait in a tall box: width");
+        let phone = t.path().join("phone.jpg");
+        oriented_jpeg(&phone);
+        assert_eq!(decode_image(&phone, (100, 20)).unwrap().pixels.dimensions(), (10, 20), "fitted as shown, after EXIF turning");
     }
 
     #[test]
@@ -131,7 +154,7 @@ mod tests {
         let path = t.path().join("glass.png");
         RgbaImage::from_pixel(4, 4, Rgba([200, 100, 50, 128])).save(&path).unwrap();
 
-        let [b, g, r, a] = decode_image(&path, 4).unwrap().pixels.get_pixel(1, 1).0;
+        let [b, g, r, a] = decode_image(&path, (4, 4)).unwrap().pixels.get_pixel(1, 1).0;
         assert_eq!(a, 128);
         // Premultiplied would be about half of each: 25, 50, 100.
         for (got, want) in [(b, 50), (g, 100), (r, 200)] {
@@ -155,7 +178,7 @@ mod tests {
         let path = t.path().join("phone.jpg");
         oriented_jpeg(&path);
 
-        let decoded = decode_image(&path, 100).unwrap();
+        let decoded = decode_image(&path, (100, 100)).unwrap();
         assert_eq!((decoded.width, decoded.height), (20, 40), "portrait, as shown");
         assert_eq!(decoded.pixels.dimensions(), (20, 40));
         let [b, _, r, _] = decoded.pixels.get_pixel(10, 5).0;
@@ -191,7 +214,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let path = t.path().join("bomb.png");
         std::fs::write(&path, png_header(20_000, 20_000)).unwrap();
-        assert_eq!(decode_image(&path, 100).err().as_deref(), Some("Image too large to preview (20000×20000)"));
+        assert_eq!(decode_image(&path, (100, 100)).err().as_deref(), Some("Image too large to preview (20000×20000)"));
     }
 
     /// An uncompressed 8-bit grey TIFF of `width` × `height`; the pixel data is a sparse zero tail.
@@ -223,8 +246,12 @@ mod tests {
         let (tiff, png) = (t.path().join("scan.tif"), t.path().join("scan.png"));
         sparse_tiff(&tiff, 12_000, 10_000);
         std::fs::write(&png, png_header(12_000, 10_000)).unwrap();
-        assert_eq!(decode_image(&tiff, 100).err().as_deref(), Some("Image too large to preview (12000×10000)"));
-        assert_ne!(decode_image(&png, 100).err().as_deref(), Some("Image too large to preview (12000×10000)"), "120 MP is fine for PNG");
+        assert_eq!(decode_image(&tiff, (100, 100)).err().as_deref(), Some("Image too large to preview (12000×10000)"));
+        assert_ne!(
+            decode_image(&png, (100, 100)).err().as_deref(),
+            Some("Image too large to preview (12000×10000)"),
+            "120 MP is fine for PNG"
+        );
     }
 
     #[test]
@@ -232,7 +259,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let path = t.path().join("fake.png");
         std::fs::write(&path, b"not a png").unwrap();
-        assert!(decode_image(&path, 100).is_err());
-        assert!(decode_image(&t.path().join("missing.png"), 100).is_err());
+        assert!(decode_image(&path, (100, 100)).is_err());
+        assert!(decode_image(&t.path().join("missing.png"), (100, 100)).is_err());
     }
 }

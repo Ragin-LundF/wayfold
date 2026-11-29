@@ -4,7 +4,7 @@
 use crate::app::state::TabId;
 use crate::ui::browser::{entry_context_menu, entry_icon, format_time, select_for_context, size_text, tag_dots};
 use crate::ui::fileops::{field, footer};
-use crate::ui::theme::{ROW_H, palette};
+use crate::ui::theme::{PANE_HEADER_H, ROW_H, palette};
 use crate::ui::workspace::{CancelGuard, Workspace};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -415,7 +415,7 @@ pub fn render_results(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> 
     let s = &w.search;
     let count = s.results.len();
     let header = h_flex()
-        .h(px(30.))
+        .h(px(PANE_HEADER_H))
         .px_3()
         .gap_2()
         .text_sm()
@@ -431,13 +431,13 @@ pub fn render_results(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> 
         .when_some(s.note.clone(), |d, n| d.child(div().text_color(p.warning).truncate().child(SharedString::from(n))))
         .child(div().flex_1())
         .when(s.running, |d| {
-            d.child(Button::new("search-stop").xsmall().label("Stop").on_click(cx.listener(|w, _, _, cx| {
+            d.child(Button::new("search-stop").label("Stop").on_click(cx.listener(|w, _, _, cx| {
                 w.search.task = None;
                 w.search.running = false;
                 cx.notify();
             })))
         })
-        .child(Button::new("search-close").xsmall().ghost().label("Close results").on_click(cx.listener(|w, _, _, cx| {
+        .child(Button::new("search-close").ghost().label("Close results").on_click(cx.listener(|w, _, _, cx| {
             w.search.clear();
             w.tag_filter = None;
             cx.notify();
@@ -467,7 +467,7 @@ pub fn render_results(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> 
                         .px_3()
                         .gap_2()
                         .text_sm()
-                        .when(is_sel, |d| d.bg(p.selection))
+                        .bg(crate::ui::browser::row_bg(is_sel, &e.tags, &p))
                         .when(!is_sel, |d| d.hover(|s| s.bg(p.hover)))
                         .child(entry_icon(e).small().text_color(if e.is_dir() { p.accent } else { p.muted }))
                         .child(

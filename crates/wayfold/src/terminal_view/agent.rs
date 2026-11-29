@@ -355,7 +355,7 @@ impl TerminalPanel {
             let shown = cut_start(&full, CHIP_PATH_CHARS);
             Button::new("terminal-agent-folder")
                 .ghost()
-                .xsmall()
+                .small()
                 .label(if chip_prefix { format!("Agent in {shown}") } else { shown })
                 .text_color(p.muted)
                 .max_w(px(320.))

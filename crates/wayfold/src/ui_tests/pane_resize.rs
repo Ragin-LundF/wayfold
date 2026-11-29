@@ -1,0 +1,299 @@
+//! T-248: drag handles for sidebar, split, terminal and transfer queue (the side preview's own
+//! drag tests are in `preview.rs`): drag, clamps, double-click reset, saving and window shrink.
+
+use super::harness::{Env, open, settle, settle_until};
+use crate::app::actions::{TogglePreview, ToggleQueue, ToggleSplit};
+use crate::terminal_view::TerminalPanel;
+use crate::ui::pane_resize::{BOTTOM_PANE_MIN_H, MIN_BROWSER_H, SIDEBAR_MAX_W, SIDEBAR_MIN_W};
+use crate::ui::theme::{MIN_LIST_W, PREVIEW_W, QUEUE_H, SIDEBAR_W, STATUS_BAR_H, TERMINAL_H, TOOLBAR_H};
+use crate::ui::workspace::{Prefs, Workspace};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{
+    Bounds, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, TestAppContext, VisualTestContext, point, px, size,
+};
+use std::path::PathBuf;
+use std::time::Duration;
+use wayfold_core::storage;
+
+/// Bottom panes have a 1 pt top border; their handle starts under it.
+const BORDER: f32 = 1.;
+
+fn bounds_of(cx: &mut VisualTestContext, id: &'static str) -> Option<Bounds<Pixels>> {
+    cx.update(|window, cx| window.render_frame(cx));
+    cx.debug_bounds(id)
+}
+
+fn drag(cx: &mut VisualTestContext, id: &'static str, to: impl FnOnce(Point<Pixels>) -> Point<Pixels>) {
+    let from = bounds_of(cx, id).unwrap_or_else(|| panic!("{id} is drawn")).center();
+    cx.update(|window, cx| window.drag(from, to(from), cx));
+}
+
+/// A single click (`[1]`) or double-click (`[1, 2]`) at `position`.
+fn click_at(cx: &mut VisualTestContext, position: Point<Pixels>, click_counts: &[usize]) {
+    for &click_count in click_counts {
+        let modifiers = Modifiers::none();
+        cx.simulate_event(MouseDownEvent { button: MouseButton::Left, position, modifiers, click_count, first_mouse: false });
+        cx.simulate_event(MouseUpEvent { button: MouseButton::Left, position, modifiers, click_count });
+    }
+}
+
+fn double_click(cx: &mut VisualTestContext, id: &'static str) {
+    let position = bounds_of(cx, id).unwrap_or_else(|| panic!("{id} is drawn")).center();
+    click_at(cx, position, &[1, 2]);
+}
+
+/// Location and selection of every browser pane.
+fn pane_states(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<(PathBuf, usize)> {
+    ws.read_with(cx, |w, _| w.panes.iter().map(|p| (p.tab().location.clone(), p.tab().selection.len())).collect())
+}
+
+/// Opens the terminal with a zsh session and waits until its grid is laid out.
+fn open_terminal(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<TerminalPanel> {
+    // SAFETY: serialized by the Env lock; ZDOTDIR would point zsh at the user's real config.
+    unsafe {
+        std::env::set_var("SHELL", "/bin/zsh");
+        std::env::remove_var("ZDOTDIR");
+    }
+    ws.update_in(cx, |w, window, cx| w.toggle_terminal(window, cx));
+    let panel = ws.read_with(cx, |w, _| w.terminal.clone().expect("terminal panel"));
+    settle_until(ws, cx, "terminal session", |cx| {
+        cx.update(|window, cx| window.render_frame(cx));
+        panel.read_with(cx, |p, _| p.active_grid_size()).is_some()
+    });
+    panel
+}
+
+fn prefs(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Prefs {
+    ws.read_with(cx, |w, _| w.prefs.clone())
+}
+
+/// Lets the debounced save run and waits until the saved prefs match.
+fn saved(ws: &Entity<Workspace>, cx: &mut VisualTestContext, what: &str, done: impl Fn(&Prefs) -> bool) {
+    cx.executor().advance_clock(Duration::from_secs(1));
+    settle_until(ws, cx, what, |_| done(&storage::load::<Prefs>("prefs")));
+}
+
+fn viewport_h(cx: &mut VisualTestContext) -> f32 {
+    cx.update(|window, _| window.viewport_size().height.to_f64() as f32)
+}
+
+/// Tallest a bottom pane gets when it is the only one open.
+fn max_bottom_h(cx: &mut VisualTestContext) -> f32 {
+    viewport_h(cx) - TOOLBAR_H - STATUS_BAR_H - MIN_BROWSER_H
+}
+
+#[test]
+fn prefs_without_pane_sizes_load_with_the_old_fixed_sizes() {
+    let prefs: Prefs = serde_json::from_str("{}").unwrap();
+    assert_eq!((prefs.sidebar_width, prefs.terminal_height, prefs.queue_height, prefs.split_ratio), (SIDEBAR_W, TERMINAL_H, QUEUE_H, 0.5));
+}
+
+#[gpui_kit::test]
+fn the_sidebar_handle_resizes_clamps_resets_and_persists(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    assert_eq!(bounds_of(cx, "sidebar-resize").expect("sidebar handle").center().x, px(SIDEBAR_W));
+
+    drag(cx, "sidebar-resize", |from| point(from.x + px(60.), from.y));
+    assert_eq!(prefs(&ws, cx).sidebar_width, SIDEBAR_W + 60.);
+    assert_eq!(bounds_of(cx, "sidebar-pane").unwrap().size.width, px(SIDEBAR_W + 60.), "the sidebar is drawn wider");
+    assert_eq!(bounds_of(cx, "sidebar-resize").unwrap().center().x, px(SIDEBAR_W + 60.), "the handle follows");
+    drag(cx, "sidebar-resize", |from| point(from.x + px(800.), from.y));
+    assert_eq!(prefs(&ws, cx).sidebar_width, SIDEBAR_MAX_W);
+    drag(cx, "sidebar-resize", |from| point(px(5.), from.y));
+    assert_eq!(prefs(&ws, cx).sidebar_width, SIDEBAR_MIN_W);
+    saved(&ws, cx, "sidebar width saved", |p| p.sidebar_width == SIDEBAR_MIN_W);
+
+    let (reopened, cx) = open(cx, &env);
+    assert_eq!(prefs(&reopened, cx).sidebar_width, SIDEBAR_MIN_W);
+    double_click(cx, "sidebar-resize");
+    assert_eq!(prefs(&reopened, cx).sidebar_width, SIDEBAR_W);
+    saved(&reopened, cx, "reset width saved", |p| p.sidebar_width == SIDEBAR_W);
+}
+
+#[gpui_kit::test]
+fn a_wide_sidebar_narrows_the_side_preview_limit_and_narrow_windows_keep_the_slim_sidebar(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    cx.simulate_resize(size(px(1000.), px(700.)));
+    cx.dispatch_action(TogglePreview);
+    drag(cx, "sidebar-resize", |from| point(from.x + px(800.), from.y));
+    drag(cx, "preview-resize", |from| point(px(10.), from.y));
+    assert_eq!(prefs(&ws, cx).preview_width, 1000. - SIDEBAR_MAX_W - MIN_LIST_W, "the list keeps its room beside the wide sidebar");
+    // A wider saved width (from a narrower sidebar) is clamped when drawn.
+    ws.update(cx, |w, cx| {
+        w.prefs.preview_width = 5000.;
+        cx.notify();
+    });
+    assert_eq!(bounds_of(cx, "preview-resize").unwrap().left(), px(SIDEBAR_MAX_W + MIN_LIST_W));
+
+    cx.simulate_resize(size(px(800.), px(600.)));
+    assert!(bounds_of(cx, "sidebar-resize").is_none(), "no handle in a narrow window");
+    assert_eq!(ws.read_with(cx, |w, _| w.sidebar_width(800.)), SIDEBAR_MIN_W);
+}
+
+#[gpui_kit::test]
+fn the_split_handle_resizes_both_panes_clamps_and_resets(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    cx.dispatch_action(ToggleSplit);
+    settle(&ws, cx);
+    let viewport_w = cx.update(|window, _| window.viewport_size().width.to_f64() as f32);
+    let area = viewport_w - SIDEBAR_W;
+    let middle = bounds_of(cx, "split-resize").expect("split handle").left();
+    assert_eq!(middle, px(SIDEBAR_W + area / 2.), "panes start equal");
+
+    drag(cx, "split-resize", |from| point(from.x + px(100.), from.y));
+    let ratio = prefs(&ws, cx).split_ratio;
+    assert!(ratio > 0.55, "ratio after drag: {ratio}");
+    let first = ws.read_with(cx, |w, _| w.pane_width(0, viewport_w));
+    assert!((first - area * ratio).abs() < 0.01 && first > area / 2. + 90., "first pane is {first} wide");
+
+    drag(cx, "split-resize", |from| point(px(viewport_w), from.y));
+    assert_eq!(ws.read_with(cx, |w, _| w.pane_width(1, viewport_w)).round(), MIN_LIST_W, "the second pane keeps its room");
+    drag(cx, "split-resize", |from| point(px(0.), from.y));
+    assert_eq!(ws.read_with(cx, |w, _| w.pane_width(0, viewport_w)).round(), MIN_LIST_W, "the first pane keeps its room");
+    saved(&ws, cx, "split ratio saved", |p| (p.split_ratio - MIN_LIST_W / area).abs() < 0.001);
+
+    double_click(cx, "split-resize");
+    assert_eq!(prefs(&ws, cx).split_ratio, 0.5);
+}
+
+#[gpui_kit::test]
+fn the_queue_handle_resizes_clamps_resets_persists_and_shrinks_with_the_window(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    cx.dispatch_action(ToggleQueue);
+    let top = bounds_of(cx, "queue-resize").expect("queue handle").top();
+    assert_eq!(top, px(viewport_h(cx) - STATUS_BAR_H - QUEUE_H + BORDER));
+
+    drag(cx, "queue-resize", |from| point(from.x, from.y - px(80.)));
+    let height = prefs(&ws, cx).queue_height;
+    assert_eq!(height, QUEUE_H + 80., "the drag starts without a jump");
+    assert_eq!(bounds_of(cx, "queue-resize").unwrap().top(), top - px(80.), "the queue is drawn taller");
+    drag(cx, "queue-resize", |from| point(from.x, px(0.)));
+    assert_eq!(prefs(&ws, cx).queue_height, max_bottom_h(cx), "the browser keeps its room");
+    let bottom = px(viewport_h(cx));
+    drag(cx, "queue-resize", |from| point(from.x, bottom));
+    assert_eq!(prefs(&ws, cx).queue_height, BOTTOM_PANE_MIN_H);
+    saved(&ws, cx, "queue height saved", |p| p.queue_height == BOTTOM_PANE_MIN_H);
+    double_click(cx, "queue-resize");
+    assert_eq!(prefs(&ws, cx).queue_height, QUEUE_H);
+    saved(&ws, cx, "reset height saved", |p| p.queue_height == QUEUE_H);
+
+    // A tall queue saved in a bigger window is clamped when the window shrinks.
+    ws.update(cx, |w, _| w.prefs.queue_height = 5000.);
+    cx.simulate_resize(size(px(1000.), px(560.)));
+    assert_eq!(bounds_of(cx, "queue-resize").unwrap().top(), px(TOOLBAR_H + MIN_BROWSER_H + BORDER));
+}
+
+#[gpui_kit::test]
+fn the_preview_handle_resets_on_double_click(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    cx.dispatch_action(TogglePreview);
+    drag(cx, "preview-resize", |from| point(from.x - px(100.), from.y));
+    assert_ne!(prefs(&ws, cx).preview_width, PREVIEW_W);
+    double_click(cx, "preview-resize");
+    assert_eq!(prefs(&ws, cx).preview_width, PREVIEW_W);
+}
+
+#[gpui_kit::test]
+fn the_terminal_handle_resizes_the_pane_and_the_shell_gets_the_new_rows(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    let panel = open_terminal(&ws, cx);
+    let grid = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| window.render_frame(cx));
+        panel.read_with(cx, |p, _| p.active_grid_size())
+    };
+    let (rows, cols) = grid(cx).unwrap();
+    assert_eq!(bounds_of(cx, "terminal-resize").expect("terminal handle").top(), px(viewport_h(cx) - STATUS_BAR_H - TERMINAL_H + BORDER));
+
+    drag(cx, "terminal-resize", |from| point(from.x, from.y - px(100.)));
+    assert_eq!(prefs(&ws, cx).terminal_height, TERMINAL_H + 100., "the drag starts without a jump");
+    let (taller_rows, taller_cols) = grid(cx).unwrap();
+    assert!(taller_rows > rows && taller_cols == cols, "grid {taller_rows}x{taller_cols} after growing from {rows}x{cols}");
+
+    let bottom = px(viewport_h(cx));
+    drag(cx, "terminal-resize", |from| point(from.x, bottom));
+    assert_eq!(prefs(&ws, cx).terminal_height, BOTTOM_PANE_MIN_H);
+    assert!(grid(cx).unwrap().0 < rows, "fewer rows in the smallest pane");
+    drag(cx, "terminal-resize", |from| point(from.x, px(0.)));
+    assert_eq!(prefs(&ws, cx).terminal_height, max_bottom_h(cx));
+
+    // With the queue open too, both share the room under the browser.
+    cx.dispatch_action(ToggleQueue);
+    let vh = viewport_h(cx);
+    let queue = ws.read_with(cx, |w, _| w.queue_height(vh));
+    let terminal_top = bounds_of(cx, "terminal-resize").unwrap().top();
+    assert_eq!(terminal_top, px(TOOLBAR_H + MIN_BROWSER_H + BORDER), "the browser keeps its room above terminal and queue ({queue})");
+    cx.dispatch_action(ToggleQueue);
+
+    let tallest = max_bottom_h(cx);
+    saved(&ws, cx, "terminal height saved", |p| p.terminal_height == tallest);
+    double_click(cx, "terminal-resize");
+    assert_eq!(prefs(&ws, cx).terminal_height, TERMINAL_H);
+    assert_eq!(grid(cx), Some((rows, cols)), "the default height gives the first grid back");
+
+    panel.update(cx, |p, cx| p.close_all_sessions(cx));
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn terminal_and_queue_fit_together_in_the_smallest_window(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    let panel = open_terminal(&ws, cx);
+    cx.dispatch_action(ToggleQueue);
+    cx.simulate_resize(size(px(760.), px(500.)));
+
+    let status = bounds_of(cx, "status-bar").expect("status bar is drawn");
+    let queue = bounds_of(cx, "queue").expect("queue is drawn");
+    assert_eq!(status.bottom(), px(500.), "the status bar stays inside the window");
+    assert!(queue.bottom() <= status.top(), "queue ends at {:?}, status bar starts at {:?}", queue.bottom(), status.top());
+    assert!(queue.size.height > px(0.), "the queue keeps some height");
+    let terminal_top = bounds_of(cx, "terminal-resize").expect("terminal handle").top();
+    assert_eq!(terminal_top, px(TOOLBAR_H + MIN_BROWSER_H + BORDER), "the browser keeps its room");
+
+    panel.update(cx, |p, cx| p.close_all_sessions(cx));
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn double_clicking_the_split_handle_over_a_folder_row_only_resets_the_split(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    std::fs::create_dir(env.work().join("sub")).unwrap();
+    let (ws, cx) = open(cx, &env);
+    cx.dispatch_action(ToggleSplit);
+    settle(&ws, cx);
+    drag(cx, "split-resize", |from| point(from.x + px(100.), from.y));
+    let before = pane_states(&ws, cx);
+
+    // The handle lies over the left edge of the second pane's rows.
+    let handle = bounds_of(cx, "split-resize").expect("split handle");
+    let row = bounds_of(cx, "list-row-sub").expect("folder row");
+    click_at(cx, point(handle.center().x, row.center().y), &[1, 2]);
+    settle(&ws, cx);
+
+    assert_eq!(prefs(&ws, cx).split_ratio, 0.5);
+    assert_eq!(pane_states(&ws, cx), before, "no pane entered or selected the folder");
+}
+
+#[gpui_kit::test]
+fn a_click_on_the_sidebar_handle_does_not_select_the_row_under_it(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    std::fs::create_dir(env.work().join("sub")).unwrap();
+    let (ws, cx) = open(cx, &env);
+    let before = pane_states(&ws, cx);
+
+    // The handle's right half lies over the first points of the file list.
+    let handle = bounds_of(cx, "sidebar-resize").expect("sidebar handle");
+    let row = bounds_of(cx, "list-row-sub").expect("folder row");
+    let position = point(handle.right() - px(1.), row.center().y);
+    assert!(row.contains(&position), "the row lies under the handle");
+    click_at(cx, position, &[1]);
+    settle(&ws, cx);
+
+    assert_eq!(pane_states(&ws, cx), before, "the row is not selected");
+}

@@ -8,6 +8,7 @@ pub mod connect;
 pub mod entry_menu;
 pub mod fileops;
 pub mod network;
+pub mod pane_resize;
 pub mod path_complete;
 pub mod pdf_reader;
 pub mod preview;

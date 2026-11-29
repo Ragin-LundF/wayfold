@@ -15,6 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+use wayfold_core::fs::tags::Tag;
 use wayfold_core::fs::{Entry, Kind, format_size};
 
 pub fn icon(name: &str) -> Icon {
@@ -273,7 +274,7 @@ fn render_tabs(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
                         .tooltip(move |window, cx| {
                             gpui_kit::component::tooltip::Tooltip::new(format!("Close {title} tab")).build(window, cx)
                         })
-                        .child(icon("x").xsmall()),
+                        .child(icon("x").small()),
                 )
         }))
         .child(
@@ -466,9 +467,17 @@ fn drag_source<E: StatefulInteractiveElement>(el: E, w: &Workspace, e: &Entry) -
     )
 }
 
-fn row_bg(sel: bool, p: &Palette) -> Hsla {
-    if sel { p.selection } else { gpui_kit::transparent_black() }
+/// Selection wins; otherwise a tagged item gets a light tint of its first tag colour, so tagged
+/// rows stand out beyond the small dots (the dots and the label still carry the tag names).
+pub(crate) fn row_bg(sel: bool, tags: &[Tag], p: &Palette) -> Hsla {
+    if sel {
+        return p.selection;
+    }
+    tags.iter().find_map(|t| theme::tag_color(t.color)).map_or(gpui_kit::transparent_black(), |c| c.opacity(TAG_TINT))
 }
+
+/// Strength of the tag tint behind a row: visible in both themes, text contrast unchanged.
+const TAG_TINT: f32 = 0.18;
 
 fn render_list(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
     let p = palette(cx);
@@ -578,7 +587,7 @@ fn render_list(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
                         .h(px(ROW_H))
                         .pr(gutter)
                         .text_sm()
-                        .bg(row_bg(sel, &p))
+                        .bg(row_bg(sel, &e.tags, &p))
                         .when(!sel, |d| d.hover(|s| s.bg(p.hover)))
                         .when(cut, |d| d.opacity(0.5))
                         .border_b_1()
@@ -721,11 +730,9 @@ fn render_icons(w: &Workspace, ix: usize, window: &mut Window, cx: &mut Context<
     let p = palette(cx);
     let tab = w.panes[ix].tab();
     let count = w.rows_for(tab).len();
-    // Pane width from the window layout: sidebar and optional side preview have known widths.
     let vw = window.viewport_size().width.to_f64() as f32;
-    let side = theme::SIDEBAR_W + if vw > theme::NARROW_W { w.side_preview_width(vw) } else { 0. };
     let gutter = bar_gutter(cx).to_f64() as f32;
-    let pane_w = ((vw - side) / w.panes.len() as f32 - 24. - gutter).max(TILE_W);
+    let pane_w = (w.pane_width(ix, vw) - 24. - gutter).max(TILE_W);
     let per_row = ((pane_w / (TILE_W + 8.)) as usize).max(1);
     w.icons_per_row.set(per_row);
     let row_count = count.div_ceil(per_row);
@@ -775,7 +782,7 @@ fn icon_rows(
                             .gap_1()
                             .items_center()
                             .rounded_md()
-                            .bg(row_bg(sel, &p))
+                            .bg(row_bg(sel, &e.tags, &p))
                             .when(!sel, |d| d.hover(|s| s.bg(p.hover)))
                             .when(cut, |d| d.opacity(0.5))
                             .child(entry_icon(e).size(px(36.)).text_color(if e.is_dir() { p.accent } else { p.muted }))
@@ -875,7 +882,7 @@ fn render_columns(w: &Workspace, ix: usize, window: &mut Window, cx: &mut Contex
                                     .pr(px(8.) + gutter)
                                     .gap_2()
                                     .text_sm()
-                                    .bg(row_bg(sel, &p))
+                                    .bg(row_bg(sel, &e.tags, &p))
                                     .when(!sel, |d| d.hover(|s| s.bg(p.hover)))
                                     .child(entry_icon(e).small().text_color(if e.is_dir() { p.accent } else { p.muted }))
                                     .child(div().flex_1().truncate().child(e.display_name()))

@@ -1,13 +1,15 @@
 //! U17/U40: accessible names. The test window builds no AccessKit tree (see 06-resume.md, T7), so the
 //! label strings are asserted through the helpers the views wire in.
 
-use super::harness::{Env, open};
+use super::harness::{Env, open, settle};
+use super::terminal::{close_terminal, open_terminal};
 use crate::ui::browser::a11y_label;
 use crate::ui::chrome::label_remove_favorite;
 use crate::ui::clipboard::{ClipMode, FileClipboard};
 use crate::ui::fileops::label_tag_chip;
 use crate::ui::settings::{LABEL_COPY, label_help_toggle, label_make, label_restore};
-use gpui_kit::TestAppContext;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{TestAppContext, px};
 use wayfold_core::fs::tags::{self, Tag};
 
 #[gpui_kit::test]
@@ -46,4 +48,25 @@ fn t5_settings_labels_name_the_action_and_the_current_handler() {
     assert_eq!(label_help_toggle(false), "About this setting, collapsed");
     assert_eq!(label_help_toggle(true), "About this setting, expanded");
     assert_eq!(LABEL_COPY, "Copy the Terminal command to go back to Finder");
+}
+
+/// T-250: pane title bar buttons are comfortable click targets (at least 24 pt each way).
+#[gpui_kit::test]
+fn t250_pane_header_buttons_have_a_24pt_hit_area(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, panel, cx) = open_terminal(cx, &env, "Independent");
+    ws.update(cx, |w, cx| {
+        w.set_preview_open(true, cx);
+        w.queue_open = true;
+    });
+    settle(&ws, cx);
+
+    for id in ["preview-mode", "preview-close", "terminal-new-session", "terminal-close", "queue-clear", "queue-close"] {
+        let bounds = cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.find(id).bounds()
+        });
+        assert!(bounds.size.width >= px(24.) && bounds.size.height >= px(24.), "{id} is only {:?}", bounds.size);
+    }
+    close_terminal(&panel, cx);
 }

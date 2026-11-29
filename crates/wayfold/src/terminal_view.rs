@@ -11,11 +11,11 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use crate::app::settings_model::Settings;
-use crate::ui::theme::palette;
+use crate::ui::theme::{PANE_HEADER_H, palette};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
-use gpui_kit::component::{Disableable as _, IndexPath, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, IndexPath, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use wayfold_core::pool::{self, Pool};
@@ -387,7 +387,7 @@ impl TerminalPanel {
 
         h_flex()
             .flex_none()
-            .h(px(32.))
+            .h(px(PANE_HEADER_H))
             .px_2()
             .gap_2()
             .bg(p.panel)
@@ -405,7 +405,6 @@ impl TerminalPanel {
                     // Follow and Sync need the shell hooks; offer them here instead of a cut-off reason.
                     row.child(
                         Button::new("terminal-enable-sync")
-                            .small()
                             // Once the opt-in is on (e.g. from the menu), only a new session is left to do.
                             .label(if self.shell_integration { "New synced session" } else { "Turn on folder sync" })
                             .tooltip("Starts a new shell session that can follow the browser (shell integration)")
@@ -432,7 +431,6 @@ impl TerminalPanel {
                     .w(px(140.))
                     .child(
                         Select::new(&self.mode_select)
-                            .small()
                             .accessibility_label(if agent_runs { agent::FOLLOW_MODE_WHILE_AGENT } else { "Follow mode" })
                             .disabled(follow_off),
                     )
@@ -442,7 +440,6 @@ impl TerminalPanel {
             )
             .child(
                 Button::new("terminal-sync-now")
-                    .small()
                     .label("Sync now")
                     .disabled(follow_off)
                     .when(agent_runs, |button| button.tooltip(agent::NOT_WHILE_AGENT))
@@ -450,9 +447,9 @@ impl TerminalPanel {
             )
             .child(
                 Button::new("terminal-close")
-                    .small()
                     .ghost()
                     .label("×")
+                    .compact()
                     .tooltip("Hide terminal")
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(TerminalPanelEvent::Hide))),
             )
@@ -473,7 +470,6 @@ impl TerminalPanel {
                 h_flex()
                     .child(
                         Button::new(("terminal-tab", tab.id))
-                            .xsmall()
                             .label(format!("{}{}", index + 1, if exited { " (exited)" } else { "" }))
                             .accessibility_label(label)
                             .when(active, |button| button.primary())
@@ -489,18 +485,18 @@ impl TerminalPanel {
                     )
                     .child(
                         Button::new(("terminal-tab-close", tab.id))
-                            .xsmall()
                             .ghost()
                             .label("×")
+                            .compact()
                             .tooltip("Close session")
                             .on_click(cx.listener(move |this, _, window, cx| this.close_session(index, window, cx))),
                     )
             }))
             .child(
                 Button::new("terminal-new-session")
-                    .xsmall()
                     .ghost()
                     .label("+")
+                    .compact()
                     .tooltip("New session")
                     .on_click(cx.listener(|this, _, window, cx| this.add_session(true, window, cx))),
             )

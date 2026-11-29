@@ -4,8 +4,8 @@ use super::harness::{Env, keys, open, settle, settle_until};
 use crate::app::actions::{Refresh, TogglePreview, TogglePreviewMode};
 use crate::ui::pdf_reader::{ReaderState, pdf_key};
 use crate::ui::preview::{PreviewKey, RECENT_IMAGE_BYTES, RECENT_IMAGES};
-use crate::ui::preview_window::{MIN_LIST_W, PREVIEW_MAX_W, PREVIEW_MIN_W, PreviewPanel};
-use crate::ui::theme::{PREVIEW_W, SIDEBAR_W};
+use crate::ui::preview_window::{PREVIEW_MAX_W, PREVIEW_MIN_W, PreviewPanel};
+use crate::ui::theme::{MIN_LIST_W, PREVIEW_W, SIDEBAR_W};
 use crate::ui::workspace::{Prefs, Workspace};
 use gpui_kit::base::Root;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
@@ -112,8 +112,7 @@ fn dragging_the_resize_handle_changes_the_side_preview_width_and_persists(cx: &m
 
     cx.update(|window, cx| window.drag(from, point(from.x - px(100.), from.y), cx));
     let width = ws.read_with(cx, |w, _| w.prefs.preview_width);
-    // The pointer grabbed the handle 2.5 px inside the pane's left edge.
-    assert!((width - (PREVIEW_W + 100. - 2.5)).abs() < 1., "width after drag: {width}");
+    assert_eq!(width, PREVIEW_W + 100., "the drag starts without a jump");
     pass_save_delay(cx);
     settle_until(&ws, cx, "width saved", |_| saved_prefs().preview_width == width);
 
@@ -510,12 +509,29 @@ fn widening_the_pane_slightly_keeps_the_decoded_image(cx: &mut TestAppContext) {
     keys(&ws, cx, "down");
     settle_until(&ws, cx, "image decoded", |cx| shown_image(&ws, cx).is_some());
     let decoded = painted_image(&ws, cx);
-    let requested = ws.read_with(cx, |w, _| w.preview.requested_px());
+    let requested = ws.read_with(cx, |w, _| w.preview.requested_box());
 
     set_pane_width(&ws, cx, 720.);
     // A new decode would set the request at once; its result arrives later from a worker.
-    assert_eq!(ws.read_with(cx, |w, _| w.preview.requested_px()), requested, "no new decode requested");
+    assert_eq!(ws.read_with(cx, |w, _| w.preview.requested_box()), requested, "no new decode requested");
     assert!(shown_image(&ws, cx).is_some_and(|image| Arc::ptr_eq(&image, &decoded)), "1.2× wider is not decoded again");
+}
+
+/// The drawn image's and its size line's bounds; asserts the image element has the image's
+/// `aspect` ratio, so it is exactly as large as the image drawn in it (no empty bands).
+fn drawn_image(cx: &mut VisualTestContext, aspect: f32) -> (Bounds<Pixels>, Bounds<Pixels>) {
+    let drawn = cx.debug_bounds("preview-image").expect("image is drawn");
+    let size_line = cx.debug_bounds("preview-image-size").expect("size line is drawn");
+    assert!((drawn.size.width / drawn.size.height - aspect).abs() < 0.01, "the element has the image's aspect ratio: {drawn:?}");
+    (drawn, size_line)
+}
+
+/// Draws a frame, then the one its measured room asks for.
+fn redraw(cx: &mut VisualTestContext) {
+    for _ in 0..2 {
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.run_until_parked();
+    }
 }
 
 fn set_pane_width(ws: &Entity<Workspace>, cx: &mut VisualTestContext, width: f32) {
@@ -667,4 +683,93 @@ fn the_keyboard_goes_back_to_the_main_window_when_the_read_pdf_goes_away(cx: &mu
 
     assert!(is_active(cx, None) && !is_active(cx, Some(panel_window)), "the main window is the key window again");
     close_preview(&ws, cx);
+}
+
+/// The image's height limit follows the window instead of a fixed 480 pt box: a portrait photo in a
+/// tall window with a wide pane is decoded and drawn taller than that, its element as tall as the
+/// drawn image (no empty bands), with the size line still in view.
+#[gpui_kit::test]
+fn the_image_uses_the_height_of_a_tall_window(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    image::RgbImage::from_pixel(2000, 3000, image::Rgb([200, 90, 20])).save(env.work().join("portrait.bmp")).unwrap();
+    let (ws, cx) = open(cx, &env);
+    cx.simulate_resize(size(px(1800.), px(1200.)));
+    set_pane_width(&ws, cx, PREVIEW_MAX_W);
+    cx.dispatch_action(TogglePreview);
+    keys(&ws, cx, "down");
+    settle_until(&ws, cx, "image decoded", |cx| shown_image(&ws, cx).is_some());
+
+    let height = painted_image(&ws, cx).size(0).height.0 as f32;
+    let scale = cx.update(|window, _| window.scale_factor());
+    assert!(height > 480. * scale, "decoded {height} px high at scale {scale}");
+    let (drawn, size_line) = drawn_image(cx, 2. / 3.);
+    assert!(drawn.size.height > px(480.), "drawn {drawn:?}");
+    // Limited by the window's height: the size line ends just above the window's bottom.
+    assert!(size_line.bottom() <= px(1200.) && size_line.bottom() > px(1100.), "the size line stays in view: {size_line:?}");
+}
+
+/// A portrait image in a short window is limited by the window's height, so a taller window decodes
+/// it again, taller.
+#[gpui_kit::test]
+fn a_taller_window_decodes_a_height_limited_image_again(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    image::RgbImage::from_pixel(2000, 3000, image::Rgb([200, 90, 20])).save(env.work().join("portrait.bmp")).unwrap();
+    let (ws, cx) = open(cx, &env);
+    cx.simulate_resize(size(px(1800.), px(700.)));
+    set_pane_width(&ws, cx, PREVIEW_MAX_W);
+    cx.dispatch_action(TogglePreview);
+    keys(&ws, cx, "down");
+    settle_until(&ws, cx, "image decoded", |cx| shown_image(&ws, cx).is_some());
+    let first = painted_image(&ws, cx);
+
+    cx.simulate_resize(size(px(1800.), px(1400.)));
+    redraw(cx);
+    settle_until(&ws, cx, "taller decode", |cx| shown_image(&ws, cx).is_some_and(|image| !Arc::ptr_eq(&image, &first)));
+    let (before, after) = (first.size(0).height.0, painted_image(&ws, cx).size(0).height.0);
+    assert!(after * 4 > before * 5, "decoded {after} px high, was {before}");
+}
+
+/// When one side of the room grows and the other shrinks, the new decode keeps the larger side of
+/// each: a taller window with a narrower pane never decodes the image smaller.
+#[gpui_kit::test]
+fn a_room_that_grows_on_one_side_and_shrinks_on_the_other_never_decodes_smaller(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    image::RgbImage::from_pixel(2000, 3000, image::Rgb([200, 90, 20])).save(env.work().join("portrait.bmp")).unwrap();
+    let (ws, cx) = open(cx, &env);
+    cx.simulate_resize(size(px(1800.), px(700.)));
+    set_pane_width(&ws, cx, PREVIEW_MAX_W);
+    cx.dispatch_action(TogglePreview);
+    keys(&ws, cx, "down");
+    settle_until(&ws, cx, "image decoded", |cx| shown_image(&ws, cx).is_some());
+    let first = ws.read_with(cx, |w, _| w.preview.requested_box());
+
+    // Both in one frame: the pane narrows while the window grows.
+    ws.update(cx, |w, _| w.prefs.preview_width = PREVIEW_MIN_W);
+    cx.simulate_resize(size(px(1800.), px(1400.)));
+    redraw(cx);
+    let second = ws.read_with(cx, |w, _| w.preview.requested_box());
+    assert_ne!(second, first, "the taller window asks for a new decode");
+    assert!(second.0 >= first.0 && second.1 >= first.1, "no side of the decode box shrinks: {first:?} -> {second:?}");
+}
+
+/// A landscape image in a narrow pane is limited by the pane's width, so a taller window gains it
+/// nothing and asks for no new decode.
+#[gpui_kit::test]
+fn a_taller_window_does_not_decode_a_width_limited_image_again(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    image::RgbImage::from_pixel(3000, 2000, image::Rgb([200, 90, 20])).save(env.work().join("landscape.bmp")).unwrap();
+    let (ws, cx) = open(cx, &env);
+    cx.simulate_resize(size(px(1800.), px(700.)));
+    set_pane_width(&ws, cx, PREVIEW_MIN_W);
+    cx.dispatch_action(TogglePreview);
+    keys(&ws, cx, "down");
+    settle_until(&ws, cx, "image decoded", |cx| shown_image(&ws, cx).is_some());
+    let requested = ws.read_with(cx, |w, _| w.preview.requested_box());
+
+    cx.simulate_resize(size(px(1800.), px(1400.)));
+    redraw(cx);
+    // A new decode would set the request at once; its result arrives later from a worker.
+    assert_eq!(ws.read_with(cx, |w, _| w.preview.requested_box()), requested, "no new decode requested");
+    let (drawn, size_line) = drawn_image(cx, 3. / 2.);
+    assert!((drawn.size.width - size_line.size.width).abs() < px(1.), "as wide as the content: {drawn:?}, {size_line:?}");
 }

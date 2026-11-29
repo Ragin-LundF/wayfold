@@ -46,6 +46,16 @@ pub struct Prefs {
     /// Width of the side preview pane; dragged by its left edge.
     #[serde(default = "default_preview_width")]
     pub preview_width: f32,
+    /// Pane sizes dragged by their handles (T-248); clamped to the window when used.
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: f32,
+    #[serde(default = "default_terminal_height")]
+    pub terminal_height: f32,
+    #[serde(default = "default_queue_height")]
+    pub queue_height: f32,
+    /// Share of the browser area the first pane takes in Split view.
+    #[serde(default = "default_split_ratio")]
+    pub split_ratio: f32,
     /// Preview shows in a floating panel window instead of the side pane (T-233).
     #[serde(default)]
     pub preview_window: bool,
@@ -63,6 +73,22 @@ pub struct Prefs {
 
 fn default_preview_width() -> f32 {
     theme::PREVIEW_W
+}
+
+fn default_sidebar_width() -> f32 {
+    theme::SIDEBAR_W
+}
+
+fn default_terminal_height() -> f32 {
+    theme::TERMINAL_H
+}
+
+fn default_queue_height() -> f32 {
+    theme::QUEUE_H
+}
+
+fn default_split_ratio() -> f32 {
+    crate::ui::pane_resize::DEFAULT_SPLIT_RATIO
 }
 
 fn yes() -> bool {
@@ -95,6 +121,10 @@ impl Default for Prefs {
             hidden_columns: vec![],
             folders_first: true,
             preview_width: theme::PREVIEW_W,
+            sidebar_width: theme::SIDEBAR_W,
+            terminal_height: theme::TERMINAL_H,
+            queue_height: theme::QUEUE_H,
+            split_ratio: crate::ui::pane_resize::DEFAULT_SPLIT_RATIO,
             preview_window: false,
             preview_window_bounds: None,
             preview_window_display: None,

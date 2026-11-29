@@ -3,7 +3,7 @@
 
 use crate::ui::browser::{format_time, icon, size_text, tag_dots};
 use crate::ui::pdf_reader::pdf_key;
-use crate::ui::theme::palette;
+use crate::ui::theme::{PANE_HEADER_H, palette};
 use crate::ui::workspace::{CancelGuard, Workspace};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -12,8 +12,10 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use image::Frame;
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::SystemTime;
 use wayfold_core::fs::{Entry, format_size};
@@ -25,16 +27,59 @@ use wayfold_core::preview::{self, Preview};
 /// only the newest stays (T-241).
 pub(crate) const RECENT_IMAGES: usize = 6;
 pub(crate) const RECENT_IMAGE_BYTES: usize = 64 << 20;
-/// Height the image box is drawn at most (points).
-const IMAGE_MAX_H: f32 = 480.;
+/// Smallest height an image gets, also in a short window.
+const IMAGE_MIN_H: f32 = 240.;
+
+/// Room an image gets in the preview, in points: the content width and the height that keeps the
+/// file info and the size line in view.
+#[derive(Clone, Copy)]
+struct ImageRoom {
+    width: f32,
+    max_h: f32,
+}
+
+impl ImageRoom {
+    fn differs(self, other: ImageRoom) -> bool {
+        (self.width - other.width).abs() > 0.5 || (self.max_h - other.max_h).abs() > 0.5
+    }
+
+    /// The image's drawn size: as wide as the room allows, at most `max_h` high and never beyond
+    /// its pixel size in points, keeping its aspect ratio.
+    fn fit(self, image: Size<DevicePixels>, scale: f32) -> Size<Pixels> {
+        let (w, h) = (image.width.0 as f32, image.height.0 as f32);
+        if w <= 0. || h <= 0. {
+            return Size::default();
+        }
+        let height = (self.width * h / w).min(self.max_h).min(h / scale);
+        size(px(height * w / h), px(height))
+    }
+}
+
+/// The preview's layout read back from the last frame drawn (T-246), so the image's room follows
+/// the real scroll area, file info and size line in the side pane and in the panel.
+#[derive(Clone, Copy, Default)]
+struct PreviewLayout {
+    /// The window `room` was measured in: a decode waits for a room measured in its own window.
+    window: Option<WindowId>,
+    room: Option<ImageRoom>,
+    /// Height from the file info's top to the content's top (file info, divider and gaps).
+    above: f32,
+    /// Height under the image: the gap and the size line or Quick Look button.
+    below: f32,
+    content_left: f32,
+    content_w: f32,
+    /// The image's height drawn this frame, 0 while it loads, `None` for other content: the
+    /// content's height minus it is `below`.
+    drawn_image_h: Option<f32>,
+}
 
 pub(crate) type PreviewKey = (PathBuf, Option<SystemTime>);
 
 /// A decoded image among the recent ones.
 struct RecentImage {
     key: PreviewKey,
-    /// The size it was decoded for; a pane that needs clearly more decodes it again.
-    decoded_px: u32,
+    /// The box (width × height in pixels) it was decoded for; a box clearly larger decodes it again.
+    decoded_box: (u32, u32),
     /// The file's size as shown, for an image file; `None` for a Quick Look thumbnail.
     file_size: Option<(usize, usize)>,
     image: Arc<RenderImage>,
@@ -47,9 +92,10 @@ pub struct PreviewState {
     /// Content other than images: those are shown from `recent`.
     pub content: Option<Preview>,
     task: Option<Task<()>>,
-    /// Largest decode size requested for the current file.
-    requested_px: u32,
+    /// The decode box of the latest request for the current file.
+    requested_box: (u32, u32),
     recent: VecDeque<RecentImage>,
+    layout: Rc<Cell<PreviewLayout>>,
 }
 
 impl PreviewState {
@@ -72,26 +118,29 @@ impl PreviewState {
     fn recall(&mut self, key: &PreviewKey) -> bool {
         let Some(at) = self.recent.iter().position(|r| r.key == *key) else { return false };
         let entry = self.recent.remove(at).expect("position is in range");
-        self.requested_px = entry.decoded_px;
+        self.requested_box = entry.decoded_box;
         self.recent.push_back(entry);
         true
     }
 
-    /// True when the shown image was cut down to its decode size and `max_px` is clearly larger
-    /// than what was asked for, e.g. after widening the pane or moving to the panel.
-    fn wants_sharper(&self, max_px: u32) -> bool {
+    /// True when the shown image was cut down to fit its decode box and `fit_box` is clearly larger
+    /// than what was asked for in that limiting side, e.g. after widening the pane or moving to the
+    /// panel. An image that touches neither side of its box is complete.
+    fn wants_sharper(&self, fit_box: (u32, u32)) -> bool {
         let Some(shown) = self.shown() else { return false };
         let size = shown.image.size(0);
-        let longest = u32::try_from(size.width.0.max(size.height.0)).unwrap_or(0);
-        // ImageIO rounds the scaled side; an image smaller than its decode size is complete.
-        let cut_down = longest + 2 >= shown.decoded_px;
-        cut_down && u64::from(max_px) * 4 > u64::from(self.requested_px) * 5
+        let (width, height) = (u32::try_from(size.width.0).unwrap_or(0), u32::try_from(size.height.0).unwrap_or(0));
+        let (decoded, requested) = (shown.decoded_box, self.requested_box);
+        // ImageIO rounds the scaled side, so "touches the box" allows 2 px.
+        let grows =
+            |shown: u32, decoded: u32, wanted: u32, asked: u32| shown + 2 >= decoded && u64::from(wanted) * 4 > u64::from(asked) * 5;
+        grows(width, decoded.0, fit_box.0, requested.0) || grows(height, decoded.1, fit_box.1, requested.1)
     }
 
-    /// Makes `content`, decoded for `decoded_px`, the current preview. An image's pixels become a
+    /// Makes `content`, decoded for `decoded_box`, the current preview. An image's pixels become a
     /// GPUI image among the recent ones, replacing an older decode of the same file; returns the
     /// images that fell out, whose GPU textures the caller frees.
-    fn show(&mut self, key: PreviewKey, decoded_px: u32, content: Preview) -> Vec<Arc<RenderImage>> {
+    fn show(&mut self, key: PreviewKey, decoded_box: (u32, u32), content: Preview) -> Vec<Arc<RenderImage>> {
         let (file_size, pixels) = match content {
             Preview::Image { width, height, pixels } => (Some((width, height)), pixels),
             Preview::Thumbnail(pixels) => (None, pixels),
@@ -106,7 +155,7 @@ impl PreviewState {
             evicted.extend(self.recent.remove(at).map(|r| r.image));
         }
         let image = Arc::new(RenderImage::new(vec![Frame::new(pixels)]));
-        self.recent.push_back(RecentImage { key, decoded_px, file_size, image });
+        self.recent.push_back(RecentImage { key, decoded_box, file_size, image });
         while self.recent.len() > RECENT_IMAGES || (self.recent.len() > 1 && self.recent_bytes() > RECENT_IMAGE_BYTES) {
             evicted.extend(self.recent.pop_front().map(|r| r.image));
         }
@@ -117,10 +166,10 @@ impl PreviewState {
         self.recent.iter().map(|r| r.image.as_bytes(0).map_or(0, <[u8]>::len)).sum()
     }
 
-    /// Decode size of the latest request: set when a decode starts, before its result arrives.
+    /// Decode box of the latest request: set when a decode starts, before its result arrives.
     #[cfg(test)]
-    pub(crate) fn requested_px(&self) -> u32 {
-        self.requested_px
+    pub(crate) fn requested_box(&self) -> (u32, u32) {
+        self.requested_box
     }
 
     #[cfg(test)]
@@ -135,15 +184,18 @@ fn thumb_dir() -> PathBuf {
 
 impl Workspace {
     /// Start decoding when the focused file changed, or when its image needs a clearly larger
-    /// decode; images are fitted into `max_px` × `max_px`. Dropping the old task discards its
+    /// decode; images are fitted into `fit_box` (width × height in pixels). Dropping the old task discards its
     /// result, skips its job if it has not started, and stops its Quick Look thumbnail.
-    fn request_preview(&mut self, e: &Entry, max_px: u32, cx: &mut Context<Self>) {
-        let max_px = max_px.min(preview::MAX_PREVIEW_PX);
+    fn request_preview(&mut self, e: &Entry, fit_box: (u32, u32), cx: &mut Context<Self>) {
+        let fit_box = (fit_box.0.min(preview::MAX_PREVIEW_PX), fit_box.1.min(preview::MAX_PREVIEW_PX));
         let key = (e.path.clone(), e.modified);
         if self.preview.key().as_ref() == Some(&key) {
-            if !self.preview.wants_sharper(max_px) {
+            if !self.preview.wants_sharper(fit_box) {
                 return;
             }
+            // Per side the larger box: a side that shrank must not make the new decode smaller.
+            let asked = self.preview.requested_box;
+            self.preview.requested_box = (asked.0.max(fit_box.0), asked.1.max(fit_box.1));
         } else {
             self.preview.path = Some(e.path.clone());
             self.preview.modified = e.modified;
@@ -159,19 +211,20 @@ impl Workspace {
                 }
                 return;
             }
+            self.preview.requested_box = fit_box;
         }
-        self.preview.requested_px = max_px;
+        let fit_box = self.preview.requested_box;
         let path = e.path.clone();
         // Dropping the task (the next preview) cancels a running Quick Look thumbnail.
         let guard = CancelGuard(CancelToken::new());
         let cancel = guard.0.clone();
-        let fut = self.preview_pool_for(&path).run(move || preview::load(&path, &thumb_dir(), max_px, &cancel));
+        let fut = self.preview_pool_for(&path).run(move || preview::load(&path, &thumb_dir(), fit_box, &cancel));
         self.preview.task = Some(cx.spawn(async move |this, cx| {
             let _guard = guard;
             let Some(content) = fut.await else { return };
             this.update(cx, |w, cx| {
                 if w.preview.key().as_ref() == Some(&key) {
-                    for image in w.preview.show(key, max_px, content) {
+                    for image in w.preview.show(key, fit_box, content) {
                         cx.drop_image(image, None);
                     }
                     cx.notify();
@@ -209,23 +262,72 @@ pub(crate) fn preview_size(w: &Workspace, e: &Entry) -> SharedString {
     }
 }
 
-/// Image decode size: the box the image is drawn in (pane width by `IMAGE_MAX_H` points) in device
-/// pixels, so it stays sharp on Retina.
-fn image_max_px(w: &Workspace, window: &Window) -> u32 {
-    let viewport_w = window.viewport_size().width.to_f64() as f32;
-    let pane_w = if w.is_preview_panel(window) { viewport_w } else { w.side_preview_width(viewport_w) };
-    (pane_w.max(IMAGE_MAX_H) * window.scale_factor()).ceil() as u32
+/// Image decode box: the image's room in device pixels, so it stays sharp on Retina.
+fn image_box(room: ImageRoom, window: &Window) -> (u32, u32) {
+    let device_px = |points: f32| (points * window.scale_factor()).ceil() as u32;
+    (device_px(room.width), device_px(room.max_h))
+}
+
+impl PreviewLayout {
+    /// The room measured in `window`; `None` until a frame was drawn there.
+    fn room_in(&self, window: &Window) -> Option<ImageRoom> {
+        self.room.filter(|_| self.window == Some(window.window_handle().window_id()))
+    }
+}
+
+/// Reads the preview body's parts (file info, divider, content) back after layout.
+fn measure_body(layout: &Rc<Cell<PreviewLayout>>) -> impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static {
+    let layout = layout.clone();
+    move |parts, _, _| {
+        let [meta, divider, content] = parts.as_slice() else { return };
+        let mut l = layout.get();
+        l.above = (content.top() - meta.top()).to_f64() as f32;
+        l.content_left = divider.left().to_f64() as f32;
+        l.content_w = divider.size.width.to_f64() as f32;
+        if let Some(image_h) = l.drawn_image_h {
+            l.below = content.size.height.to_f64() as f32 - image_h;
+        }
+        layout.set(l);
+    }
+}
+
+/// Reads the preview's scroll area back after layout and turns it into the image's room; a new
+/// room draws the preview again. The room does not depend on the image's height, so this settles
+/// after one more frame.
+fn measure_room(layout: &Rc<Cell<PreviewLayout>>, workspace: EntityId) -> impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static {
+    let layout = layout.clone();
+    move |parts, window, cx| {
+        let [_head, scroll] = parts.as_slice() else { return };
+        let mut l = layout.get();
+        // The body's padding: the same on every side.
+        let pad = l.content_left - scroll.left().to_f64() as f32;
+        let max_h = (scroll.size.height.to_f64() as f32 - 2. * pad - l.above - l.below).max(IMAGE_MIN_H);
+        let room = ImageRoom { width: l.content_w, max_h };
+        let id = window.window_handle().window_id();
+        let changed = l.window != Some(id) || l.room.is_none_or(|old| old.differs(room));
+        l.window = Some(id);
+        l.room = Some(room);
+        layout.set(l);
+        if changed {
+            // Deferred: a notify while the frame is drawn does not schedule another frame.
+            cx.defer(move |cx| cx.notify(workspace));
+        }
+    }
 }
 
 pub fn render_preview(w: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
     let p = palette(cx);
     let entry = w.focused_entry();
-    if let Some(e) = &entry {
-        w.request_preview(e, image_max_px(w, window), cx);
+    let room = w.preview.layout.get().room_in(window);
+    if let (Some(e), Some(room)) = (&entry, room) {
+        w.request_preview(e, image_box(room, window), cx);
     }
+    let layout = w.preview.layout.clone();
+    let mut drawn_image_h = None;
     let in_panel = w.is_preview_panel(window);
     let head = preview_head(w, cx);
 
+    let measured = entry.is_some();
     let body: AnyElement = match entry {
         None => {
             div().debug_selector(|| "preview-empty".into()).p_4().text_color(p.muted).child("Select a file to preview.").into_any_element()
@@ -248,11 +350,16 @@ pub fn render_preview(w: &mut Workspace, window: &mut Window, cx: &mut Context<W
             let content: AnyElement = if e.is_dir() {
                 folder_body(w, &e, cx)
             } else if let Some(shown) = w.preview.shown() {
-                image_body(shown, &e.path, cx)
+                // Before the first room in this window, the room of the window it was drawn in last.
+                let room = layout.get().room.unwrap_or(ImageRoom { width: 0., max_h: 0. });
+                let drawn = room.fit(shown.image.size(0), window.scale_factor());
+                drawn_image_h = Some(drawn.height.to_f64() as f32);
+                image_body(shown, &e.path, drawn, cx)
             } else {
                 match &w.preview.content {
                     // Images arrive in `recent`, never in `content`.
                     None | Some(Preview::Image { .. } | Preview::Thumbnail(_)) => {
+                        drawn_image_h = Some(0.);
                         div().text_color(p.muted).child("Loading preview…").into_any_element()
                     }
                     Some(Preview::Text { text, truncated }) => v_flex()
@@ -274,34 +381,49 @@ pub fn render_preview(w: &mut Workspace, window: &mut Window, cx: &mut Context<W
                         .into_any_element(),
                 }
             };
-            v_flex().p_4().gap_3().child(meta).child(div().h(px(1.)).bg(p.line)).child(content).into_any_element()
+            v_flex()
+                .p_4()
+                .gap_3()
+                .child(meta)
+                .child(div().h(px(1.)).bg(p.line))
+                .child(content)
+                .on_children_prepainted(measure_body(&layout))
+                .into_any_element()
         }
     };
-    preview_frame(cx).child(head).child(div().id("preview-scroll").flex_1().overflow_y_scroll().child(body))
+    let mut l = layout.get();
+    l.drawn_image_h = drawn_image_h;
+    layout.set(l);
+    preview_frame(cx)
+        .when(measured, |d| d.on_children_prepainted(measure_room(&layout, cx.entity_id())))
+        .id("preview")
+        .child(head)
+        .child(div().id("preview-scroll").flex_1().overflow_y_scroll().child(body))
 }
 
 /// The panel's preview while it opens or shows a PDF (T-244): `body` (PDFKit's view, or a note
 /// while the document opens) fills the room below the header.
 pub fn render_pdf_reader(w: &mut Workspace, body: impl IntoElement, cx: &mut Context<Workspace>) -> impl IntoElement {
-    preview_frame(cx).child(preview_head(w, cx)).child(div().flex_1().min_h_0().child(body))
+    preview_frame(cx).id("preview").child(preview_head(w, cx)).child(div().flex_1().min_h_0().child(body))
 }
 
-fn preview_frame(cx: &mut Context<Workspace>) -> Stateful<Div> {
+fn preview_frame(cx: &mut Context<Workspace>) -> Div {
     let p = palette(cx);
-    v_flex().id("preview").size_full().bg(p.panel).border_l_1().border_color(p.line)
+    v_flex().size_full().bg(p.panel).border_l_1().border_color(p.line)
 }
 
 fn preview_head(w: &Workspace, cx: &mut Context<Workspace>) -> Div {
     let p = palette(cx);
     h_flex()
+        .flex_none()
+        .h(px(PANE_HEADER_H))
         .px_4()
-        .py_2()
         .border_b_1()
         .border_color(p.line)
         .child(div().font_weight(FontWeight::SEMIBOLD).child("Preview"))
         .child(div().flex_1())
         .child(mode_button(w.prefs.preview_window, cx))
-        .child(Button::new("preview-close").ghost().xsmall().icon(icon("x")).tooltip("Close preview (Space / Esc)").on_click(cx.listener(
+        .child(Button::new("preview-close").ghost().icon(icon("x")).tooltip("Close preview (Space / Esc)").on_click(cx.listener(
             |w, _, window, cx| {
                 if !w.is_preview_panel(window) {
                     w.focus_browser(window, cx);
@@ -311,15 +433,25 @@ fn preview_head(w: &Workspace, cx: &mut Context<Workspace>) -> Div {
         )))
 }
 
-fn image_body(shown: &RecentImage, path: &std::path::Path, cx: &mut Context<Workspace>) -> AnyElement {
+/// The image at its `drawn` size, centered, with its size line (or a Quick Look button) under it.
+/// An explicit size: GPUI takes a `RenderImage`'s pixels as points, twice too tall on Retina.
+fn image_body(shown: &RecentImage, path: &std::path::Path, drawn: Size<Pixels>, cx: &mut Context<Workspace>) -> AnyElement {
     let p = palette(cx);
     v_flex()
         .gap_2()
-        .child(img(shown.image.clone()).w_full().max_h(px(IMAGE_MAX_H)).object_fit(ObjectFit::Contain))
+        .child(
+            h_flex()
+                .justify_center()
+                .child(img(shown.image.clone()).debug_selector(|| "preview-image".into()).w(drawn.width).h(drawn.height)),
+        )
         .map(|d| match shown.file_size {
-            Some((width, height)) => {
-                d.child(div().text_xs().text_color(p.muted).child(SharedString::from(format!("{width} × {height} px"))))
-            }
+            Some((width, height)) => d.child(
+                div()
+                    .debug_selector(|| "preview-image-size".into())
+                    .text_xs()
+                    .text_color(p.muted)
+                    .child(SharedString::from(format!("{width} × {height} px"))),
+            ),
             None => d.child(quick_look_button(path)),
         })
         .into_any_element()
@@ -329,7 +461,6 @@ fn mode_button(in_window: bool, cx: &mut Context<Workspace>) -> impl IntoElement
     let (ico, label) = if in_window { ("panel-right", "Show preview in side pane") } else { ("app-window", "Show preview in a window") };
     Button::new("preview-mode")
         .ghost()
-        .xsmall()
         .icon(icon(ico))
         .accessibility_label(label)
         .tooltip(label)

@@ -5,7 +5,7 @@
 
 use crate::ui::pdf_reader::{PdfReader, pdf_key};
 use crate::ui::preview::{render_pdf_reader, render_preview};
-use crate::ui::theme::{NARROW_W, SIDEBAR_W, palette};
+use crate::ui::theme::{MIN_LIST_W, NARROW_W, palette};
 use crate::ui::workspace::{Prefs, Workspace};
 use gpui_kit::*;
 use std::time::Duration;
@@ -13,17 +13,15 @@ use std::time::Duration;
 /// Side pane width limits while dragging its left edge.
 pub const PREVIEW_MIN_W: f32 = 220.;
 pub const PREVIEW_MAX_W: f32 = 900.;
-/// The file list keeps at least this width beside (or under) the side pane.
-pub const MIN_LIST_W: f32 = 240.;
 /// Top strip of the panel that must stay on a display, so its title bar can be grabbed.
 const TITLE_BAR_H: f32 = 28.;
 const MIN_TITLE_BAR_VISIBLE_W: f32 = 80.;
 const SAVE_DELAY: Duration = Duration::from_millis(300);
 
-/// Widest side pane that leaves the file list usable in a window `viewport_w` wide. Narrow
-/// windows overlay the pane over sidebar and list instead of placing it beside them.
-pub fn max_side_preview_width(viewport_w: f32) -> f32 {
-    let room = if viewport_w <= NARROW_W { viewport_w - MIN_LIST_W } else { viewport_w - SIDEBAR_W - MIN_LIST_W };
+/// Widest side pane that leaves the file list usable in a window `viewport_w` wide beside a
+/// `sidebar_w` sidebar. Narrow windows overlay the pane over sidebar and list instead.
+pub fn max_side_preview_width(viewport_w: f32, sidebar_w: f32) -> f32 {
+    let room = if viewport_w <= NARROW_W { viewport_w - MIN_LIST_W } else { viewport_w - sidebar_w - MIN_LIST_W };
     room.clamp(PREVIEW_MIN_W, PREVIEW_MAX_W)
 }
 
@@ -60,11 +58,11 @@ impl Workspace {
         if !self.preview_open || self.prefs.preview_window {
             return 0.;
         }
-        self.prefs.preview_width.clamp(PREVIEW_MIN_W, max_side_preview_width(viewport_w))
+        self.prefs.preview_width.clamp(PREVIEW_MIN_W, max_side_preview_width(viewport_w, self.sidebar_width(viewport_w)))
     }
 
     pub fn resize_side_preview(&mut self, width: f32, viewport_w: f32, cx: &mut Context<Self>) {
-        let width = width.clamp(PREVIEW_MIN_W, max_side_preview_width(viewport_w));
+        let width = width.clamp(PREVIEW_MIN_W, max_side_preview_width(viewport_w, self.sidebar_width(viewport_w)));
         self.update_prefs_soon(cx, |p| p.preview_width = width);
         cx.notify();
     }

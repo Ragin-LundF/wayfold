@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MAX_TEXT_BYTES: u64 = 512 * 1024;
 pub const MAX_CSV_ROWS: usize = 500;
-/// Longest side of a decoded preview image, whatever the pane size asks for.
+/// Largest width and height of a decoded preview image, whatever the pane size asks for.
 pub const MAX_PREVIEW_PX: u32 = 2048;
 /// Quick Look output older than this is a leftover (a thumbnail gives up after 20 s).
 const LEFTOVER_AGE: std::time::Duration = std::time::Duration::from_secs(120);
@@ -67,20 +67,20 @@ pub fn sanitize_html(html: &str) -> String {
 /// Markdown images and inline HTML images would be fetched by the renderer; replace them
 /// with their alt text.
 pub fn sanitize_markdown(md: &str) -> String {
-    let img = regex::Regex::new(r"!\[([^\]]*)\]\s*(\([^)]*\)|\[[^\]]*\])").unwrap();
+    let img = regex::Regex::new(r"!\[([^]]*)\]\s*(\([^)]*\)|\[[^]]*\])").unwrap();
     let html_img = regex::Regex::new(r"(?is)<\s*(img|script|iframe|object|embed|link|style)\b[^>]*>").unwrap();
     let s = img.replace_all(md, "[image: $1]");
     html_img.replace_all(&s, "").into_owned()
 }
 
 /// Decode a preview for `path`. Blocking; run on the CPU/IO pool. Images come back fitted into
-/// `max_px` × `max_px` (at most `MAX_PREVIEW_PX`). `thumb_dir` receives Quick Look PNGs for the
+/// `fit_box` (width × height in pixels, each at most `MAX_PREVIEW_PX`). `thumb_dir` receives Quick Look PNGs for the
 /// time of the call; `cancel` skips a job that is no longer wanted and stops a running thumbnail.
-pub fn load(path: &Path, thumb_dir: &Path, max_px: u32, cancel: &CancelToken) -> Preview {
+pub fn load(path: &Path, thumb_dir: &Path, fit_box: (u32, u32), cancel: &CancelToken) -> Preview {
     if cancel.is_cancelled() {
         return Preview::Unsupported("Preview cancelled".into());
     }
-    let max_px = max_px.clamp(1, MAX_PREVIEW_PX);
+    let fit_box = (fit_box.0.clamp(1, MAX_PREVIEW_PX), fit_box.1.clamp(1, MAX_PREVIEW_PX));
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let text = |cap| match read_capped(path, cap) {
         Ok((b, _)) if is_binary(&b) => Err("Binary file".to_string()),
@@ -99,12 +99,12 @@ pub fn load(path: &Path, thumb_dir: &Path, max_px: u32, cancel: &CancelToken) ->
         "csv" | "tsv" => csv_preview(path, if ext == "tsv" { b'\t' } else { b',' }),
         // Animated GIF and WebP show their first frame only.
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tiff" | "tif" | "ico" | "heic" | "heif" | "avif" | "psd" | "dng" | "cr2"
-        | "cr3" | "nef" | "nrw" | "arw" | "raf" | "orf" | "rw2" | "pef" | "srw" => match decode_image(path, max_px) {
+        | "cr3" | "nef" | "nrw" | "arw" | "raf" | "orf" | "rw2" | "pef" | "srw" => match decode_image(path, fit_box) {
             Ok(DecodedImage { width, height, pixels }) => Preview::Image { width, height, pixels },
             Err(e) => Preview::Unsupported(e),
         },
         "pdf" | "svg" | "key" | "pages" | "numbers" | "docx" | "xlsx" | "pptx" | "rtf" | "mov" | "mp4" => {
-            match thumbnail(path, thumb_dir, max_px, cancel) {
+            match thumbnail(path, thumb_dir, fit_box, cancel) {
                 Ok(pixels) => Preview::Thumbnail(pixels),
                 Err(e) => Preview::Unsupported(e),
             }
@@ -116,8 +116,9 @@ pub fn load(path: &Path, thumb_dir: &Path, max_px: u32, cancel: &CancelToken) ->
     }
 }
 
-/// Quick Look PNG of `path` at `max_px`, decoded; the PNG's own folder is removed afterwards.
-fn thumbnail(path: &Path, thumb_dir: &Path, max_px: u32, cancel: &CancelToken) -> Result<RgbaImage, String> {
+/// Quick Look PNG of `path` at the box's longest side, decoded fitted into the box; the PNG's own
+/// folder is removed afterwards.
+fn thumbnail(path: &Path, thumb_dir: &Path, fit_box: (u32, u32), cancel: &CancelToken) -> Result<RgbaImage, String> {
     // Own folder per call: two files with the same name never share an output PNG.
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let out_dir = thumb_dir.join(format!("{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
@@ -126,9 +127,9 @@ fn thumbnail(path: &Path, thumb_dir: &Path, max_px: u32, cancel: &CancelToken) -
         let thumb_dir = thumb_dir.to_path_buf();
         crate::pool::preview().execute(move || remove_leftovers(&thumb_dir));
     });
-    let pixels = crate::platform::quick_look_thumbnail(path, max_px, &out_dir, cancel)
+    let pixels = crate::platform::quick_look_thumbnail(path, fit_box.0.max(fit_box.1), &out_dir, cancel)
         .map_err(|e| e.to_string())
-        .and_then(|png| decode_image(&png, max_px).map(|decoded| decoded.pixels));
+        .and_then(|png| decode_image(&png, fit_box).map(|decoded| decoded.pixels));
     let _ = std::fs::remove_dir_all(&out_dir);
     pixels
 }
@@ -203,21 +204,21 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let big = t.path().join("big.txt");
         fs::write(&big, vec![b'a'; (MAX_TEXT_BYTES + 10) as usize]).unwrap();
-        match load(&big, t.path(), 4096, &CancelToken::new()) {
+        match load(&big, t.path(), (4096, 4096), &CancelToken::new()) {
             Preview::Text { text, truncated } => assert!(truncated && text.len() as u64 == MAX_TEXT_BYTES),
             p => panic!("{p:?}"),
         }
         let bin = t.path().join("x.dat");
         fs::write(&bin, b"\x00\x01\x02").unwrap();
-        assert!(matches!(load(&bin, t.path(), 4096, &CancelToken::new()), Preview::Unsupported(_)));
+        assert!(matches!(load(&bin, t.path(), (4096, 4096), &CancelToken::new()), Preview::Unsupported(_)));
         let csv = t.path().join("a.csv");
         fs::write(&csv, (0..600).map(|i| format!("{i},x\n")).collect::<String>()).unwrap();
         assert!(
-            matches!(load(&csv, t.path(), 4096, &CancelToken::new()), Preview::Csv { truncated: true, ref rows } if rows.len() == MAX_CSV_ROWS)
+            matches!(load(&csv, t.path(), (4096, 4096), &CancelToken::new()), Preview::Csv { truncated: true, ref rows } if rows.len() == MAX_CSV_ROWS)
         );
         let bad_png = t.path().join("bad.png");
         fs::write(&bad_png, b"not a png").unwrap();
-        assert!(matches!(load(&bad_png, t.path(), 4096, &CancelToken::new()), Preview::Unsupported(_)));
+        assert!(matches!(load(&bad_png, t.path(), (4096, 4096), &CancelToken::new()), Preview::Unsupported(_)));
     }
 
     #[test]
@@ -226,7 +227,9 @@ mod tests {
         let photo = t.path().join("photo.png");
         image::RgbaImage::new(3000, 1000).save(&photo).unwrap();
 
-        let Preview::Image { pixels, .. } = load(&photo, t.path(), u32::MAX, &CancelToken::new()) else { panic!("an image preview") };
+        let Preview::Image { pixels, .. } = load(&photo, t.path(), (u32::MAX, u32::MAX), &CancelToken::new()) else {
+            panic!("an image preview")
+        };
         assert_eq!(pixels.width(), MAX_PREVIEW_PX, "never larger than the hard cap");
     }
 
@@ -237,7 +240,7 @@ mod tests {
         image::RgbaImage::new(10, 10).save(&photo).unwrap();
         let cancel = CancelToken::new();
         cancel.cancel();
-        assert_eq!(load(&photo, t.path(), 600, &cancel), Preview::Unsupported("Preview cancelled".into()));
+        assert_eq!(load(&photo, t.path(), (600, 600), &cancel), Preview::Unsupported("Preview cancelled".into()));
     }
 
     #[test]

@@ -111,3 +111,16 @@ fn u06_without_finder_prefs_tags_fall_back_to_english(cx: &mut TestAppContext) {
     assert_eq!(sidebar_tag(&ws, cx, "Blue"), tag("Blue", 4));
     assert_eq!(shown_label(&ws, cx, "Blue"), "Blue");
 }
+
+/// Tagged rows get a light tint of their first tag colour; selection always wins.
+#[test]
+fn a_tagged_row_is_tinted_with_its_tag_colour_unless_selected() {
+    let p = crate::ui::theme::Palette::dark();
+    let blue = Tag { name: "Blue".into(), color: tags::color_index("Blue").expect("standard tag") };
+    let tint = crate::ui::browser::row_bg(false, std::slice::from_ref(&blue), &p);
+    let dot = crate::ui::theme::tag_color(blue.color).expect("blue dot");
+    assert!(tint.a > 0.0 && tint.a < 0.5, "a light tint, not a solid fill: {tint:?}");
+    assert_eq!((tint.h, tint.s, tint.l), (dot.h, dot.s, dot.l), "the tag's own colour");
+    assert_eq!(crate::ui::browser::row_bg(true, &[blue], &p), p.selection, "selection wins");
+    assert_eq!(crate::ui::browser::row_bg(false, &[], &p).a, 0.0, "untagged rows stay plain");
+}

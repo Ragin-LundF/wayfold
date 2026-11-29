@@ -2,7 +2,7 @@
 //! only turns them into view state and forwards user decisions.
 
 use crate::ui::browser::icon;
-use crate::ui::theme::{QUEUE_H, palette};
+use crate::ui::theme::{PANE_HEADER_H, palette};
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -289,30 +289,27 @@ pub fn render_queue(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElem
     let p = palette(cx);
     v_flex()
         .id("queue")
-        .h(px(QUEUE_H))
-        .flex_none()
+        .debug_selector(|| "queue".into())
+        .size_full()
         .bg(p.panel)
-        .border_t_1()
-        .border_color(p.line)
         .child(
             h_flex()
+                .flex_none()
+                .h(px(PANE_HEADER_H))
                 .px_4()
-                .py_2()
                 .gap_2()
                 .border_b_1()
                 .border_color(p.line)
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("Transfer queue"))
                 .child(div().flex_1())
-                .child(Button::new("queue-clear").ghost().xsmall().label("Clear finished").on_click(cx.listener(|w, _, _, cx| {
+                .child(Button::new("queue-clear").ghost().label("Clear finished").on_click(cx.listener(|w, _, _, cx| {
                     w.transfers.retain(|t| !t.state.is_final());
                     cx.notify();
                 })))
-                .child(Button::new("queue-close").ghost().xsmall().icon(icon("x")).tooltip("Close").on_click(cx.listener(
-                    |w, _, _, cx| {
-                        w.queue_open = false;
-                        cx.notify();
-                    },
-                ))),
+                .child(Button::new("queue-close").ghost().icon(icon("x")).tooltip("Close").on_click(cx.listener(|w, _, _, cx| {
+                    w.queue_open = false;
+                    cx.notify();
+                }))),
         )
         .child(
             v_flex()
@@ -361,7 +358,7 @@ pub fn render_queue(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElem
                                     let id = t.id.clone();
                                     d.child(
                                         Button::new(SharedString::from(format!("retry-{}", t.id)))
-                                            .xsmall()
+                                            .small()
                                             .label("Retry failed")
                                             .on_click(cx.listener(move |w, _, window, cx| w.retry_transfer(&id, window, cx))),
                                     )
@@ -398,12 +395,12 @@ fn pause_cancel_buttons(id_prefix: &str, id: &str, name: &str, handle: &Rc<Trans
     let pause = if paused { "Resume" } else { "Pause" };
     [
         Button::new(SharedString::from(format!("{id_prefix}pause-{id}")))
-            .xsmall()
+            .small()
             .label(pause)
             .accessibility_label(SharedString::from(format!("{pause} {name}")))
             .on_click(move |_, _, _| if paused { h1.resume() } else { h1.pause() }),
         Button::new(SharedString::from(format!("{id_prefix}cancel-{id}")))
-            .xsmall()
+            .small()
             .label("Cancel")
             .accessibility_label(SharedString::from(format!("Cancel {name}")))
             .on_click(move |_, _, _| h2.cancel()),

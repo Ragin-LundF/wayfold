@@ -2,7 +2,29 @@
 
 All notable changes to WayFold are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.1.0] - 2026-11-28
+## 0.2.0 - Unreleased
+
+### Added
+- **Terminal knows your AI coding agent.** When Claude Code or Codex runs in a terminal, a status line shows what it is doing (working, waiting for you, done) and which folder it works in. Click the folder to open it in the browser.
+- The browser can jump to the agent's folder by itself when an agent starts. Turn this off in Settings if you want the browser to stay where it is.
+- **Read PDFs in the preview.** The floating preview panel shows the whole PDF, so you can scroll, zoom and read it like in Finder, not just see the first page.
+- **Every pane can be resized.** Drag the edge of the terminal, the preview, the transfer list or the search results to give it more or less room. The sizes are remembered.
+- Choose which shell the terminal uses (Settings › General › Terminal). "Automatic" keeps using your login shell.
+- Scroll bars are visible by default, so you can see when a list goes on. You can hide them in Settings › Browser.
+
+### Changed
+- Tagged files and folders stand out better: their row has a light background in the tag's color.
+- Images in the preview pane fill all the space available instead of a small fixed box.
+- The buttons in pane title bars (preview, terminal, transfers, search results) are larger and easier to click.
+- Previews of images and PDFs appear faster.
+- "Make WayFold the default" now works on macOS 27. It sends "Show in Finder" requests from other apps to WayFold. Folders you double-click in Finder, the Dock or the Desktop still open in Finder, because macOS does not allow apps to change that. Settings explains this.
+
+### Fixed
+- WayFold no longer uses up a lot of memory when you preview many images and PDFs in a row. Before, it could grow past 4 GB.
+- Right-clicking a search result, for example after clicking a tag in the sidebar, opens the context menu again.
+- If the settings file is damaged, WayFold keeps a copy of it before starting with the default settings, so nothing is lost silently.
+
+## 0.1.0 - 2026-11-28
 
 First version. WayFold is a file manager for macOS that puts folders, previews and a terminal in one window.
 

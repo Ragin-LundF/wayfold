@@ -36,7 +36,9 @@ impl Pool {
                 .name(format!("{name}-{i}"))
                 .spawn(move || {
                     while let Ok(job) = rx.recv_blocking() {
-                        job();
+                        // ImageIO, PDFKit and Foundation autorelease objects; a thread without a
+                        // pool keeps them until it exits, and workers never exit (T-247).
+                        objc2::rc::autoreleasepool(|_| job());
                     }
                 })
                 .expect("spawn worker thread");
@@ -96,4 +98,29 @@ pub fn proc() -> &'static Pool {
 /// a symlink counts as local here; callers that know the resolved path pass that one.
 pub fn for_path(path: &std::path::Path) -> &'static Pool {
     if crate::fs::is_network_path(path) { remote() } else { local() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2::rc::{Retained, Weak};
+    use objc2::runtime::NSObject;
+    use std::cell::RefCell;
+
+    #[test]
+    fn objects_a_job_autoreleases_are_released_when_the_job_ends() {
+        thread_local! {
+            static AUTORELEASED: RefCell<Option<Weak<NSObject>>> = const { RefCell::new(None) };
+        }
+        let pool = Pool::new("wp-test", 1);
+        pool.execute(|| {
+            let object = NSObject::new();
+            AUTORELEASED.set(Some(Weak::from_retained(&object)));
+            let _ = Retained::autorelease_ptr(object);
+        });
+        // The same single worker runs this after the first job has ended.
+        let (tx, rx) = std::sync::mpsc::channel();
+        pool.execute(move || tx.send(AUTORELEASED.with_borrow(|weak| weak.as_ref().unwrap().load().is_none())).unwrap());
+        assert!(rx.recv().unwrap(), "the job's autoreleased object is gone");
+    }
 }

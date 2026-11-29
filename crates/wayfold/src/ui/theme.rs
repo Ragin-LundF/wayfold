@@ -140,9 +140,15 @@ pub const SIDEBAR_W: f32 = 180.;
 pub const TOOLBAR_H: f32 = 44.;
 pub const TABSTRIP_H: f32 = 34.;
 pub const HEADER_H: f32 = 28.;
+/// Title bar of a pane (preview, terminal, transfer queue, search results): room for default-size (26 pt) buttons.
+pub const PANE_HEADER_H: f32 = 36.;
 pub const ROW_H: f32 = 30.;
 pub const STATUS_H: f32 = 26.;
+/// Height the status bar is drawn with.
+pub const STATUS_BAR_H: f32 = STATUS_H + 4.;
 pub const PREVIEW_W: f32 = 320.;
 pub const TERMINAL_H: f32 = 200.;
 pub const QUEUE_H: f32 = 260.;
 pub const NARROW_W: f32 = 900.;
+/// The file list keeps at least this width beside (or under) the side pane, and each split pane too.
+pub const MIN_LIST_W: f32 = 240.;
