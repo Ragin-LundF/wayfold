@@ -729,7 +729,7 @@ impl Workspace {
     }
 
     /// Shows a folder, or a file selected in its folder. False when the path does not exist.
-    fn reveal(&mut self, target: PathBuf, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn reveal(&mut self, target: PathBuf, cx: &mut Context<Self>) -> bool {
         if target.is_dir() {
             self.navigate(target, cx);
         } else if let Some(parent) = target.parent().filter(|_| target.exists()) {

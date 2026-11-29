@@ -1,12 +1,15 @@
 //! Tools dialogs: shared segmented mode control (T-210) and aligned result tables (T-207).
 
-use super::harness::{Env, dialog_open, open, settle_until};
+use super::harness::{Env, dialog_open, menu_item, open, settle, settle_until};
 use crate::ui::tools_compare::CompareView;
 use crate::ui::tools_diskusage::DiskUsageView;
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
-use gpui_kit::{AppContext as _, Entity, ParentElement as _, Render, TestAppContext, VisualTestContext, px};
+use gpui_kit::{
+    AppContext as _, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Render, TestAppContext,
+    VisualTestContext, px,
+};
 use wayfold_core::compare::CompareMode;
 
 /// A name long enough to overflow the flexible column at any dialog width.
@@ -44,7 +47,7 @@ fn compare_view(ws: &Entity<Workspace>, cx: &mut VisualTestContext, env: &Env) -
 }
 
 fn disk_usage_view(ws: &Entity<Workspace>, cx: &mut VisualTestContext, env: &Env) -> Entity<DiskUsageView> {
-    let view = cx.update(|_, cx| cx.new(|cx| DiskUsageView::new(env.work(), cx)));
+    let view = cx.update(|_, cx| cx.new(|cx| DiskUsageView::new(env.work(), ws.downgrade(), cx)));
     settle_until(ws, cx, "disk usage scan", |cx| view.read_with(cx, |v, _| !v.running));
     view
 }
@@ -168,4 +171,60 @@ fn opening_an_archive_shows_the_extract_dialog(cx: &mut TestAppContext) {
     ws.update_in(cx, |w, window, cx| w.open_entry(&entry, window, cx));
     cx.run_until_parked();
     assert!(dialog_open(cx), "Extract dialog did not open");
+}
+
+/// Right-clicks the disk usage row whose name is `name` and clicks `label` in its menu.
+fn du_row_menu(ws: &Entity<Workspace>, view: &Entity<DiskUsageView>, cx: &mut VisualTestContext, name: &str, label: &str) {
+    let ix = view.read_with(cx, |v, _| v.child_index(name)).unwrap_or_else(|| panic!("{name} is a row"));
+    cx.update(|window, cx| window.render_frame(cx));
+    let selector: &'static str = Box::leak(format!("du-name-{ix}").into_boxed_str());
+    let position = cx.debug_bounds(selector).expect("row is drawn").center();
+    cx.simulate_event(MouseDownEvent {
+        button: MouseButton::Right,
+        position,
+        modifiers: Modifiers::none(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    cx.simulate_event(MouseUpEvent { button: MouseButton::Right, position, modifiers: Modifiers::none(), click_count: 1 });
+    let item = menu_item(cx, label).unwrap_or_else(|| panic!("{label} is in the menu"));
+    cx.simulate_click(item.bounds().center(), Modifiers::none());
+    settle(ws, cx);
+}
+
+#[gpui_kit::test]
+fn disk_usage_moves_a_row_to_the_trash_and_shrinks_the_totals(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt", "b.txt"]);
+    let (ws, cx) = open(cx, &env);
+    let view = disk_usage_view(&ws, cx, &env);
+    show(cx, &view, 900.);
+    let before = view.read_with(cx, |v, _| v.totals());
+
+    du_row_menu(&ws, &view, cx, "a.txt", "Move to Trash");
+    settle_until(&ws, cx, "row removed", |cx| view.read_with(cx, |v, _| v.child_index("a.txt").is_none()));
+
+    assert!(!env.work().join("a.txt").exists(), "a.txt is still in the folder");
+    assert!(env.root.join("data/test-trash").read_dir().unwrap().next().is_some(), "nothing reached the test trash");
+    let after = view.read_with(cx, |v, _| v.totals());
+    assert_eq!(after.2, before.2 - 1, "item count");
+    assert!(after.1 < before.1 || before.1 == 0, "allocated total did not shrink: {before:?} -> {after:?}");
+    assert!(view.read_with(cx, |v, _| v.child_index("b.txt").is_some()), "the other row stays");
+    assert_eq!(ws.read_with(cx, |w, _| w.undo_stack.len()), 1, "the trash is undoable in the browser");
+    assert!(dialog_open(cx), "the dialog stays open for the next item");
+}
+
+#[gpui_kit::test]
+fn disk_usage_shows_a_folder_in_the_browser(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let sub = env.work().join("big");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join("f.bin"), b"xyz").unwrap();
+    let (ws, cx) = open(cx, &env);
+    let view = disk_usage_view(&ws, cx, &env);
+    show(cx, &view, 900.);
+
+    du_row_menu(&ws, &view, cx, "big", "Show in Browser");
+
+    assert!(!dialog_open(cx), "the dialog closes");
+    assert_eq!(ws.read_with(cx, |w, _| w.tab().location.clone()), sub);
 }

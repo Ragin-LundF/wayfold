@@ -2,6 +2,11 @@
 
 All notable changes to WayFold are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Added
+- **Clean up from Disk Usage.** Right-click a folder or file in the Disk Usage list or map to free space straight away. **Move to Trash** removes it, and the dialog stays open with updated totals, so you can go on with the next big item. You can undo it with ⌘Z in the browser. **Show in Browser** closes the dialog and opens the folder, or the file's folder with the file selected.
+
 ## 0.3.0 - 2026-11-29
 
 ### Changed

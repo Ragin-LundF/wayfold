@@ -1,21 +1,25 @@
 //! Disk usage dialog (P04): scan progress + Cancel, squarified treemap of the current node
 //! (plain absolutely positioned divs), breadcrumb drill-down, sortable list of children and
 //! a logical/allocated toggle. The scan runs on the pools; its tree lives only in this view.
+//! Right-click on a row or tile: show it in the browser, or move it to the Trash.
 
 use crate::ui::browser::icon;
 use crate::ui::fileops::{Segment, footer, segmented};
 use crate::ui::theme::{Palette, palette};
 use crate::ui::tools::table_cell;
-use crate::ui::workspace::CancelGuard;
+use crate::ui::workspace::{CancelGuard, Workspace};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::Button;
+use gpui_kit::component::menu::{ContextMenu, ContextMenuExt, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use wayfold_core::diskusage::{self, UsageEvent, UsageNode, UsageReport, squarify};
 use wayfold_core::fs::format_size;
+use wayfold_core::ops::{self, ItemOutcome};
 
 const MAP_W: f32 = 860.;
 const MAP_H: f32 = 260.;
@@ -44,10 +48,13 @@ pub struct DiskUsageView {
     sort: SortKey,
     scan: (CancelGuard, Task<()>),
     pub(crate) running: bool,
+    workspace: WeakEntity<Workspace>,
+    /// Last failed Move to Trash, shown until the next one.
+    trash_error: Option<String>,
 }
 
 impl DiskUsageView {
-    pub fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub fn new(root: PathBuf, workspace: WeakEntity<Workspace>, cx: &mut Context<Self>) -> Self {
         let handle = diskusage::start_scan(root.clone());
         let events = handle.events.clone();
         let task = cx.spawn(async move |this, cx| {
@@ -81,6 +88,8 @@ impl DiskUsageView {
             sort: SortKey::Allocated,
             scan: (CancelGuard(handle.cancel), task),
             running: true,
+            workspace,
+            trash_error: None,
         }
     }
 
@@ -117,6 +126,114 @@ impl DiskUsageView {
         }
     }
 
+    /// Full path of a child of the shown node; `None` for a folded "smaller files" summary.
+    fn child_path(&self, ix: usize) -> Option<PathBuf> {
+        let mut n = &self.report.as_ref()?.root;
+        let mut path = self.root.clone();
+        for &i in self.drill.iter().chain([&ix]) {
+            n = n.children.get(i)?;
+            path.push(&n.name);
+        }
+        (!n.folded).then_some(path)
+    }
+
+    /// Closes the dialog and shows the item in the browser (a file selected in its folder).
+    fn reveal_child(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.child_path(ix) else { return };
+        window.close_dialog(cx);
+        self.workspace
+            .update(cx, |w, cx| {
+                if !w.reveal(path.clone(), cx) {
+                    w.notify_status(format!("Not found: {}", path.display()), cx);
+                }
+                w.focus_browser(window, cx);
+            })
+            .ok();
+    }
+
+    /// Moves the item to the Trash (undoable in the browser) and takes it out of the tree, so the
+    /// totals above it shrink without a new scan.
+    fn trash_child(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(path) = self.child_path(ix) else { return };
+        let target = path.clone();
+        let Ok(job) = self.workspace.update(cx, |w, _| w.pool_for(&path).run(move || ops::trash(&[target]))) else { return };
+        let workspace = self.workspace.clone();
+        cx.spawn(async move |this, cx| {
+            let (results, undo) = job.await.unwrap_or_else(|| (vec![], None));
+            let error = match results.first().map(|r| &r.outcome) {
+                Some(ItemOutcome::Done(_)) => None,
+                Some(ItemOutcome::Failed(e) | ItemOutcome::Skipped(e)) => Some(format!("{}: {e}", path.display())),
+                None => Some(format!("{}: the operation failed unexpectedly", path.display())),
+            };
+            this.update(cx, |v, cx| {
+                if error.is_none() {
+                    v.remove_path(&path);
+                }
+                v.trash_error = error;
+                cx.notify();
+            })
+            .ok();
+            workspace
+                .update(cx, |w, cx| {
+                    w.undo_stack.extend(undo);
+                    let here = w.tab().location.clone();
+                    w.load(here, cx);
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Removes the node at `path` and subtracts its sizes from every ancestor. Walks by name, not
+    /// index, because another trash may have shifted the indices since this one started.
+    fn remove_path(&mut self, path: &Path) {
+        let Some(report) = self.report.as_mut() else { return };
+        let Ok(rel) = path.strip_prefix(&self.root) else { return };
+        let names: Vec<&OsStr> = rel.iter().collect();
+        let Some((last, parents)) = names.split_last() else { return };
+        // Index path first (read-only), then subtract along it.
+        let mut ixs = Vec::with_capacity(names.len());
+        let mut n = &report.root;
+        for name in &names {
+            let Some(i) = n.children.iter().position(|c| c.name == *name) else { return };
+            ixs.push(i);
+            n = &n.children[i];
+        }
+        debug_assert_eq!(n.name, **last);
+        let (logical, allocated, items) = (n.logical, n.allocated, n.items);
+        let mut n = &mut report.root;
+        for &i in &ixs[..parents.len()] {
+            n.logical -= logical;
+            n.allocated -= allocated;
+            n.items -= items;
+            n = &mut n.children[i];
+        }
+        n.logical -= logical;
+        n.allocated -= allocated;
+        n.items -= items;
+        let (depth, removed) = (parents.len(), ixs[parents.len()]);
+        n.children.remove(removed);
+        // Keep the shown folder: shift past the removed sibling, or go up if it was removed.
+        if self.drill.len() > depth && self.drill[..depth] == ixs[..depth] {
+            match self.drill[depth].cmp(&removed) {
+                std::cmp::Ordering::Equal => self.drill.truncate(depth),
+                std::cmp::Ordering::Greater => self.drill[depth] -= 1,
+                std::cmp::Ordering::Less => {}
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn child_index(&self, name: &str) -> Option<usize> {
+        self.node()?.children.iter().position(|c| c.name == name)
+    }
+
+    /// (logical, allocated, items) of the shown node.
+    #[cfg(test)]
+    pub(crate) fn totals(&self) -> (u64, u64, u64) {
+        self.node().map_or((0, 0, 0), |n| (n.logical, n.allocated, n.items))
+    }
+
     fn render_treemap(&self, node: &UsageNode, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let mut order: Vec<usize> = (0..node.children.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(self.size(&node.children[i])));
@@ -130,7 +247,7 @@ impl DiskUsageView {
                 let base = if c.is_dir { p.accent } else { p.muted };
                 let tint = Hsla { h: (base.h + rank as f32 * 0.045) % 1.0, ..base }.opacity(0.35);
                 let label = format!("{} · {}", c.name.to_string_lossy(), format_size(self.size(c)));
-                div()
+                let tile = div()
                     .id(("tile", ix))
                     .absolute()
                     .left(px(x))
@@ -145,7 +262,8 @@ impl DiskUsageView {
                     .text_color(p.text)
                     .when(c.is_dir, |d| d.cursor_pointer().hover(|s| s.bg(p.hover)))
                     .when(w > 70. && h > 18., |d| d.child(div().px_1().truncate().child(label)))
-                    .on_click(cx.listener(move |v, _, _, cx| v.open_child(ix, cx)))
+                    .on_click(cx.listener(move |v, _, _, cx| v.open_child(ix, cx)));
+                item_menu(tile, ix, c.folded, cx.entity().downgrade())
             }),
         )
     }
@@ -205,7 +323,7 @@ impl DiskUsageView {
                     .map(|ix| {
                         let c = &node.children[ix];
                         let name = c.name.to_string_lossy().into_owned();
-                        h_flex()
+                        let row = h_flex()
                             .id(("du-row", ix))
                             .w_full()
                             .h(px(ROW_H))
@@ -232,8 +350,8 @@ impl DiskUsageView {
                                     .text_color(p.muted)
                                     .child(c.items.to_string()),
                             )
-                            .on_click(cx.listener(move |v, _, _, cx| v.open_child(ix, cx)))
-                            .into_any_element()
+                            .on_click(cx.listener(move |v, _, _, cx| v.open_child(ix, cx)));
+                        item_menu(row, ix, c.folded, cx.entity().downgrade()).into_any_element()
                     })
                     .collect()
             }),
@@ -324,6 +442,9 @@ impl Render for DiskUsageView {
             )
             .child(body)
             .when(cancelled, |d| d.child(div().text_sm().text_color(p.warning).child("⚠ Scan stopped: totals are incomplete")))
+            .when_some(self.trash_error.clone(), |d, e| {
+                d.child(div().text_sm().text_color(p.warning).child(format!("⚠ Could not move to Trash: {e}")))
+            })
             .when(error_count > 0, |d| {
                 d.child(
                     v_flex()
@@ -341,4 +462,21 @@ impl Render for DiskUsageView {
             )
             .child(footer(cx).child(Button::new("du-close").label("Close").on_click(|_, window, cx| window.close_dialog(cx))))
     }
+}
+
+/// Right-click menu of a row or tile. Folded "smaller files" summaries have no path, so no items.
+fn item_menu<E: ContextMenuExt + 'static>(el: E, ix: usize, folded: bool, view: WeakEntity<DiskUsageView>) -> ContextMenu<E> {
+    el.context_menu(move |menu, _, _| {
+        if folded {
+            return menu;
+        }
+        let (reveal, trash) = (view.clone(), view.clone());
+        menu.item(PopupMenuItem::new("Show in Browser").on_click(move |_, window, cx| {
+            reveal.update(cx, |v, cx| v.reveal_child(ix, window, cx)).ok();
+        }))
+        .separator()
+        .item(PopupMenuItem::new("Move to Trash").on_click(move |_, _, cx| {
+            trash.update(cx, |v, cx| v.trash_child(ix, cx)).ok();
+        }))
+    })
 }
