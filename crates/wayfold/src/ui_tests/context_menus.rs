@@ -311,6 +311,26 @@ fn search_for_note(ws: &Entity<Workspace>, cx: &mut VisualTestContext, note: &st
     assert_eq!(result_paths(ws, cx), [note.to_path_buf()]);
 }
 
+// A tagged result's tint spans the whole row, whatever the name's length (rows of one width).
+#[gpui_kit::test]
+fn search_result_rows_span_the_full_width(cx: &mut TestAppContext) {
+    let env = Env::new(&["note.txt", "note-with-a-much-longer-name-than-the-other.txt"]);
+    let (short, long) = (env.work().join("note.txt"), env.work().join("note-with-a-much-longer-name-than-the-other.txt"));
+    tag_blue(&short);
+    let (ws, cx) = open(cx, &env);
+    ws.update(cx, |w, cx| {
+        w.search.scope = crate::ui::search::Scope::Recursive;
+        crate::ui::search::run_search(w, "note".into(), cx);
+    });
+    settle_until(&ws, cx, "both results drawn", |cx| {
+        cx.debug_bounds(result_row(&short)).is_some() && cx.debug_bounds(result_row(&long)).is_some()
+    });
+    let width = |cx: &mut VisualTestContext, selector: &'static str| cx.debug_bounds(selector).expect("drawn").size.width;
+    let full = width(cx, "search-results-header");
+    let (a, b) = (width(cx, result_row(&short)), width(cx, result_row(&long)));
+    assert_eq!((a, b), (full, full), "every result row is as wide as the results list");
+}
+
 #[gpui_kit::test]
 fn t242_result_menu_acts_in_the_result_folder_and_updates_the_results(cx: &mut TestAppContext) {
     let env = Env::new(&["plain.txt"]);

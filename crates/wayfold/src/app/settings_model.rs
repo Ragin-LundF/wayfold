@@ -115,6 +115,7 @@ pub enum UiSize {
 #[serde(rename_all = "snake_case")]
 pub enum SidebarSection {
     Favorites,
+    Cloud,
     Recent,
     Tags,
     Locations,
@@ -123,11 +124,12 @@ pub enum SidebarSection {
 
 impl SidebarSection {
     /// The default order.
-    pub const ALL: [Self; 5] = [Self::Favorites, Self::Recent, Self::Tags, Self::Locations, Self::Network];
+    pub const ALL: [Self; 6] = [Self::Favorites, Self::Cloud, Self::Recent, Self::Tags, Self::Locations, Self::Network];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Favorites => "Favorites",
+            Self::Cloud => "Cloud",
             Self::Recent => "Recent",
             Self::Tags => "Tags",
             Self::Locations => "Locations",
@@ -179,14 +181,23 @@ impl Settings {
         self.terminal_font_size.clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE)
     }
 
-    /// The sidebar sections in display order: the stored order without duplicates, then every
-    /// section missing from it in the default order, so a new section always shows.
+    /// The sidebar sections in display order: the stored order without duplicates. A section
+    /// missing from it (e.g. one added after the order was saved) goes right after its
+    /// predecessor in the default order (first when it has none). Missing sections are placed in
+    /// default order, so the predecessor is always placed already.
     pub fn sidebar_order(&self) -> Vec<SidebarSection> {
         let mut order: Vec<SidebarSection> = Vec::with_capacity(SidebarSection::ALL.len());
-        for section in self.sidebar_order.iter().chain(&SidebarSection::ALL) {
+        for section in &self.sidebar_order {
             if !order.contains(section) {
                 order.push(*section);
             }
+        }
+        for (ix, section) in SidebarSection::ALL.iter().enumerate() {
+            if order.contains(section) {
+                continue;
+            }
+            let after_predecessor = ix.checked_sub(1).and_then(|p| order.iter().position(|s| *s == SidebarSection::ALL[p]));
+            order.insert(after_predecessor.map_or(0, |p| p + 1), *section);
         }
         order
     }

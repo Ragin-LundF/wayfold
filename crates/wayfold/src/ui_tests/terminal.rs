@@ -6,13 +6,14 @@
 
 use super::harness::{Env, keys, open, settle, settle_until};
 use super::settings_tabs::saved_settings_match;
+use super::terminal_agent::has_label;
 use crate::app::settings_model::Settings;
 use crate::terminal_view::{TerminalPanel, app_terminal_font, cell_width, register_bundled_fonts, shape_row, terminal_font};
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
-use gpui_kit::{Entity, Hsla, ScrollDelta, ScrollEvent, SharedString, TestAppContext, VisualTestContext, point, px, rgb};
+use gpui_kit::{Entity, Focusable as _, Hsla, ScrollDelta, ScrollEvent, SharedString, TestAppContext, VisualTestContext, point, px, rgb};
 use std::path::{Path, PathBuf};
 use wayfold_core::terminal::{CellStyle, FollowMode, PromptState, SnapshotCell};
 
@@ -40,6 +41,24 @@ pub(super) fn open_terminal<'a>(
     });
     panel.update(cx, |p, cx| p.choose_mode(mode, cx));
     settle(&ws, cx);
+    (ws, panel, cx)
+}
+
+/// An executable that exits at once, standing in for a broken shell chosen in Settings.
+pub(super) const FAILING_SHELL: &str = "/usr/bin/false";
+
+/// Opens the workspace with the terminal shown and `shell` as the shell chosen in Settings.
+pub(super) fn open_terminal_with_shell<'a>(
+    cx: &'a mut TestAppContext,
+    env: &Env,
+    shell: &Path,
+) -> (Entity<Workspace>, Entity<TerminalPanel>, &'a mut VisualTestContext) {
+    let (ws, cx) = open(cx, env);
+    ws.update_in(cx, |w, window, cx| {
+        cx.global_mut::<Settings>().terminal_shell = Some(shell.into());
+        w.toggle_terminal(window, cx);
+    });
+    let panel = ws.read_with(cx, |w, _| w.terminal.clone().expect("terminal panel"));
     (ws, panel, cx)
 }
 
@@ -455,5 +474,111 @@ fn threads_a_new_shell_in_a_folder_linked_into_a_share_starts_on_the_network_poo
     settle_until(&ws, cx, "location resolved", |cx| ws.read_with(cx, |w, _| w.tab().resolved_location.is_some()));
 
     assert!(std::ptr::eq(panel.read_with(cx, |p, _| p.start_pool()), pool::remote()), "the share's isolated pool");
+    close_terminal(&panel, cx);
+}
+
+fn session_count(panel: &Entity<TerminalPanel>, cx: &mut VisualTestContext) -> usize {
+    panel.read_with(cx, |p, _| p.session_count())
+}
+
+fn idle_prompt(panel: &Entity<TerminalPanel>, cx: &mut VisualTestContext) -> bool {
+    panel.read_with(cx, |p, _| p.active_follow().is_some_and(|f| f.prompt_state() == PromptState::Idle))
+}
+
+#[gpui_kit::test]
+fn t254_typing_exit_closes_that_tab_and_the_others_stay(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, panel, cx) = open_terminal(cx, &env, "Independent");
+    let first = panel.read_with(cx, |p, _| p.active_tab_id());
+    cx.update(|window, cx| window.click("terminal-new-session", cx));
+    settle_until(&ws, cx, "second session at its prompt", |cx| session_count(&panel, cx) == 2 && idle_prompt(&panel, cx));
+
+    keys(&ws, cx, "e x i t enter");
+    settle_until(&ws, cx, "exited tab closed", |cx| session_count(&panel, cx) == 1);
+
+    assert_eq!(panel.read_with(cx, |p, _| p.active_tab_id()), first, "the other session stays");
+    assert!(ws.read_with(cx, |w, _| w.terminal_open), "the pane stays open");
+    close_terminal(&panel, cx);
+}
+
+#[gpui_kit::test]
+fn t254_a_shell_that_dies_later_without_typing_keeps_its_tab_labelled_exited(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    // Like a login script that fails after a delay, or `ssh` timing out.
+    let shell = env.root.join("late-failing-shell");
+    std::fs::write(&shell, "#!/bin/sh\nsleep 0.3\nexit 1\n").unwrap();
+    std::fs::set_permissions(&shell, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let (ws, panel, cx) = open_terminal_with_shell(cx, &env, &shell);
+    cx.executor().advance_clock(std::time::Duration::from_secs(5));
+    settle_until(&ws, cx, "exited label", |cx| has_label(cx, "Session 1, exited"));
+    for _ in 0..3 {
+        cx.executor().advance_clock(std::time::Duration::from_secs(2));
+        settle(&ws, cx);
+    }
+
+    assert_eq!(session_count(&panel, cx), 1, "no close and no respawn loop");
+    assert!(has_label(cx, "Session 1, exited"), "the exited tab stays");
+    assert!(ws.read_with(cx, |w, _| w.terminal_open), "the pane stays open");
+    close_terminal(&panel, cx);
+}
+
+#[gpui_kit::test]
+fn t254_closing_a_tab_left_of_the_active_one_keeps_the_active_tab(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, panel, cx) = open_terminal_with_shell(cx, &env, Path::new(FAILING_SHELL));
+    settle_until(&ws, cx, "first session", |cx| session_count(&panel, cx) == 1);
+    let first = panel.read_with(cx, |p, _| p.active_tab_id());
+    cx.update(|window, cx| window.click("terminal-new-session", cx));
+    cx.update(|window, cx| window.click("terminal-new-session", cx));
+    settle_until(&ws, cx, "three sessions", |cx| session_count(&panel, cx) == 3);
+    panel.update_in(cx, |p, window, cx| p.activate_tab(1, window, cx));
+    let middle = panel.read_with(cx, |p, _| p.active_tab_id());
+
+    cx.update(|window, cx| window.click(("terminal-tab-close", first), cx));
+    settle(&ws, cx);
+
+    assert_eq!(session_count(&panel, cx), 2);
+    assert_eq!(panel.read_with(cx, |p, _| p.active_tab_id()), middle, "keystrokes still go to the same shell");
+    close_terminal(&panel, cx);
+}
+
+#[gpui_kit::test]
+fn t254_the_last_session_closing_in_a_hidden_pane_leaves_the_focus_alone(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, panel, cx) = open_terminal_with_shell(cx, &env, Path::new(FAILING_SHELL));
+    settle_until(&ws, cx, "first session", |cx| session_count(&panel, cx) == 1);
+    ws.update_in(cx, |w, window, cx| {
+        w.toggle_terminal(window, cx);
+        w.start_path_edit(window, cx);
+    });
+    settle(&ws, cx);
+    let path_field = ws.read_with(cx, |w, cx| w.path_input.read(cx).focus_handle(cx));
+    assert!(cx.update(|window, _| path_field.is_focused(window)));
+
+    panel.update_in(cx, |p, window, cx| p.close_tab(0, window, cx));
+    settle(&ws, cx);
+
+    assert!(cx.update(|window, _| path_field.is_focused(window)), "the path field keeps the keyboard");
+    assert!(!ws.read_with(cx, |w, _| w.terminal_open), "the pane stays hidden");
+    close_terminal(&panel, cx);
+}
+
+#[gpui_kit::test]
+fn t254_exiting_the_last_shell_hides_the_pane_and_f4_opens_a_fresh_one(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, panel, cx) = open_terminal(cx, &env, "Independent");
+    let first = panel.read_with(cx, |p, _| p.active_tab_id());
+
+    // Typed by the user: a wanted exit.
+    keys(&ws, cx, "e x i t enter");
+    settle_until(&ws, cx, "pane hidden", |cx| !ws.read_with(cx, |w, _| w.terminal_open));
+    let browser = ws.read_with(cx, |w, _| w.pane_focus[w.active_pane].clone());
+    assert!(cx.update(|window, _| browser.is_focused(window)), "the browser has the keyboard");
+
+    keys(&ws, cx, "f4");
+    settle_until(&ws, cx, "fresh session at its prompt", |cx| session_count(&panel, cx) == 1 && idle_prompt(&panel, cx));
+    assert!(ws.read_with(cx, |w, _| w.terminal_open));
+    assert_ne!(panel.read_with(cx, |p, _| p.active_tab_id()), first, "a new shell, not the exited one");
+    assert!(cx.update(|window, cx| panel.focus_handle(cx).is_focused(window)), "the terminal has the keyboard");
     close_terminal(&panel, cx);
 }

@@ -69,7 +69,7 @@ fn footprint_while_arrowing_through_photos_in_the_preview(cx: &mut TestAppContex
     let scratch = tempfile::tempdir().unwrap();
     photos(&env.work(), scratch.path());
     let (ws, cx) = open(cx, &env);
-    // A large window and the widest side pane: decodes near the 2048 px cap, as in a big panel.
+    // A large window and the widest side pane: decodes up to the decode cap, as in a big panel.
     cx.simulate_resize(size(px(2400.), px(1500.)));
     ws.update(cx, |w, _| w.prefs.preview_width = PREVIEW_MAX_W);
     cx.dispatch_action(TogglePreview);

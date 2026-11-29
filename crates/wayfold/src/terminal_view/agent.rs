@@ -228,15 +228,14 @@ fn sample_foreground(query: &ForegroundQuery) -> Option<ForegroundProcess> {
     query.foreground()
 }
 
-/// Test seam: every poll counts in `POLLS`, and `FAKE` (when set) is every session's foreground.
+/// Test seam: every poll records its session id in `POLLS`, and `FAKE` (when set) is every session's foreground.
 #[cfg(test)]
 pub(crate) mod test_foreground {
     use std::sync::Mutex;
-    use std::sync::atomic::AtomicUsize;
     use wayfold_core::terminal::ForegroundProcess;
 
     pub(crate) static FAKE: Mutex<Option<ForegroundProcess>> = Mutex::new(None);
-    pub(crate) static POLLS: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static POLLS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 }
 
 /// What the UI thread takes from a session for one sample.
@@ -278,7 +277,7 @@ impl TerminalPanel {
 
     fn session_signals(&self, id: u64) -> Option<SessionSignals> {
         #[cfg(test)]
-        test_foreground::POLLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        test_foreground::POLLS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(id);
         let session = &self.tabs.iter().find(|tab| tab.id == id)?.session;
         Some(SessionSignals { statuses: session.take_agent_statuses(), window_title: session.window_title(), exited: session.is_exited() })
     }

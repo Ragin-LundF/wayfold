@@ -415,6 +415,7 @@ pub fn render_results(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> 
     let s = &w.search;
     let count = s.results.len();
     let header = h_flex()
+        .debug_selector(|| "search-results-header".into())
         .h(px(PANE_HEADER_H))
         .px_3()
         .gap_2()
@@ -463,6 +464,7 @@ pub fn render_results(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> 
                         .role(Role::Row)
                         .aria_label(SharedString::from(format!("{} in {}", e.display_name(), parent)))
                         .aria_selected(is_sel)
+                        .w_full()
                         .h(px(ROW_H + 8.))
                         .px_3()
                         .gap_2()

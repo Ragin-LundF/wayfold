@@ -275,6 +275,12 @@ pub(crate) fn tag_aria_label(label: &str) -> String {
     format!("Filter by tag {label}")
 }
 
+/// Tooltip and accessible name of a CLOUD entry: the label plus the full path, which carries the
+/// account that the shown label leaves out.
+fn label_cloud_drive(label: &str, path: &Path) -> String {
+    format!("{label}, {}", path.display())
+}
+
 /// Accessible name of the x that removes favorite `name` from the sidebar (the folder itself is kept).
 pub(crate) fn label_remove_favorite(name: &str) -> String {
     format!("Remove {name} from Favorites")
@@ -373,6 +379,7 @@ fn render_sidebar(w: &Workspace, width: f32, window: &mut Window, cx: &mut Conte
         .sidebar_order()
         .into_iter()
         .filter(|s| *s != SidebarSection::Recent || show_recent)
+        .filter(|s| *s != SidebarSection::Cloud || !w.clouds.is_empty())
         .map(|s| (s, settings.is_collapsed(s)))
         .collect();
 
@@ -425,6 +432,20 @@ fn section_items(
             .map(|r| {
                 sidebar_item(format!("recent-{}", r.display()).into(), icon("clock"), display_name(r).into(), loc == r, p)
                     .on_click(cx.listener(navigate_on_click(r.clone())))
+                    .into_any_element()
+            })
+            .collect(),
+        SidebarSection::Cloud => w
+            .clouds
+            .iter()
+            .map(|c| {
+                let id = format!("cloud-{}", c.path.display());
+                let full = SharedString::from(label_cloud_drive(&c.label, &c.path));
+                sidebar_item(id.clone().into(), icon("cloud"), c.label.clone().into(), loc == c.path, p)
+                    .debug_selector(move || id.clone())
+                    .aria_label(full.clone())
+                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(full.clone()).build(window, cx))
+                    .on_click(cx.listener(navigate_on_click(c.path.clone())))
                     .into_any_element()
             })
             .collect(),

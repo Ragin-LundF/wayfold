@@ -1,5 +1,6 @@
 //! Read-only filesystem access: entries, progressive listing, volumes, watching.
 
+pub mod cloud;
 mod list;
 mod resolve;
 pub mod size;

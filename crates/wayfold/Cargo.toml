@@ -25,5 +25,7 @@ image = { version = "0.25", default-features = false }
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
+# PNG fixtures (song covers, T-253); GPUI builds this codec anyway.
+image = { version = "0.25", default-features = false, features = ["png"] }
 # T-247 footprint measurement (proc_pid_rusage).
 libc.workspace = true

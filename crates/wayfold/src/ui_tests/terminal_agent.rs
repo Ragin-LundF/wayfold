@@ -5,7 +5,7 @@
 
 use super::harness::{Env, keys, settle, settle_until};
 use super::settings_tabs::saved_settings_match;
-use super::terminal::{close_terminal, open_terminal};
+use super::terminal::{FAILING_SHELL, close_terminal, open_terminal, open_terminal_with_shell};
 use crate::app::actions::GoBack;
 use crate::app::settings_model::Settings;
 use crate::terminal_view::{
@@ -15,9 +15,8 @@ use crate::ui::workspace::Workspace;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{Entity, Focusable as _, VisualTestContext};
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use wayfold_core::terminal::{AgentStatus, BlockedKind, ForegroundProcess, ProgramState, PromptState};
 
@@ -59,7 +58,7 @@ fn label(cx: &mut VisualTestContext, id: &'static str) -> Option<String> {
     cx.update(|window, _| window.find(id).label().map(str::to_owned))
 }
 
-fn has_label(cx: &mut VisualTestContext, label: &str) -> bool {
+pub(super) fn has_label(cx: &mut VisualTestContext, label: &str) -> bool {
     cx.update(|window, cx| {
         window.render_frame(cx);
         window.try_find_by_label(label).is_some()
@@ -258,12 +257,17 @@ fn t5_focus_on_the_row_moves_to_the_terminal_when_the_agent_ends(cx: &mut gpui_k
 }
 
 #[gpui_kit::test]
-fn t5_an_exited_session_says_so_in_its_label(cx: &mut gpui_kit::TestAppContext) {
+fn t5_a_shell_that_exits_at_once_keeps_its_tab_labelled_exited(cx: &mut gpui_kit::TestAppContext) {
     let env = Env::new(&["a.txt"]);
-    let (ws, panel, cx) = open_terminal(cx, &env, "Independent");
-    assert!(has_label(cx, "Session 1"));
-    keys(&ws, cx, "e x i t enter");
+    let (ws, panel, cx) = open_terminal_with_shell(cx, &env, Path::new(FAILING_SHELL));
     settle_until(&ws, cx, "exited label", |cx| has_label(cx, "Session 1, exited"));
+    for _ in 0..3 {
+        cx.executor().advance_clock(Duration::from_secs(2));
+        settle(&ws, cx);
+    }
+    assert!(has_label(cx, "Session 1, exited"), "the failed shell stays so its message can be read");
+    assert_eq!(panel.read_with(cx, |p, _| p.session_count()), 1, "no respawn loop");
+    assert!(ws.read_with(cx, |w, _| w.terminal_open), "the pane stays open");
     close_terminal(&panel, cx);
 }
 
@@ -283,8 +287,9 @@ impl Drop for FakeAgent {
     }
 }
 
-fn samples() -> usize {
-    test_foreground::POLLS.load(Ordering::SeqCst)
+/// How often the session `id` was polled so far.
+fn samples(id: u64) -> usize {
+    test_foreground::POLLS.lock().unwrap().iter().filter(|polled| **polled == id).count()
 }
 
 /// One poll interval on the test clock; the sample itself runs on the real `wp-proc` thread.
@@ -312,29 +317,31 @@ fn t5_each_session_is_polled_until_it_exits_or_closes(cx: &mut gpui_kit::TestApp
     let (ws, panel, cx) = open_terminal(cx, &env, "Independent");
     let _fake = FakeAgent::new(claude_in(env.work()));
     tick_until(&ws, cx, "polled agent", |cx| panel.read_with(cx, |p, _| p.agent_state(0).is_some()));
-    let before = samples();
+    let first = panel.read_with(cx, |p, _| p.active_tab_id());
+    let before = samples(first);
     tick(&ws, cx);
     tick(&ws, cx);
-    assert!(samples() > before, "a running session is polled every second");
+    assert!(samples(first) > before, "a running session is polled every second");
 
-    keys(&ws, cx, "e x i t enter");
-    tick_until(&ws, cx, "shell exited, agent gone", |cx| panel.read_with(cx, |p, _| p.agent_state(0).is_none()));
-    let exited = samples();
-    for _ in 0..3 {
-        tick(&ws, cx);
-    }
-    assert_eq!(samples(), exited, "an exited session is not polled any more");
-
+    // An untyped exit keeps its tab, so the exited session stays beside the running one.
+    cx.update(|_, cx| cx.global_mut::<Settings>().terminal_shell = Some(FAILING_SHELL.into()));
     cx.update(|window, cx| window.click("terminal-new-session", cx));
-    tick_until(&ws, cx, "new session polled", |cx| panel.read_with(cx, |p, _| p.agent_state(1).is_some()));
-    let tab = panel.read_with(cx, |p, _| p.active_tab_id());
-    cx.update(|window, cx| window.click(("terminal-tab-close", tab), cx));
-    settle(&ws, cx);
-    let closed = samples();
+    settle_until(&ws, cx, "second session exited", |cx| has_label(cx, "Session 2, exited"));
+    let second = panel.read_with(cx, |p, _| p.active_tab_id());
+    let exited = samples(second);
     for _ in 0..3 {
         tick(&ws, cx);
     }
-    assert_eq!(samples(), closed, "a closed session is not polled any more");
+    assert_eq!(samples(second), exited, "the exited session is not polled any more");
+
+    cx.update(|window, cx| window.click(("terminal-tab-close", first), cx));
+    settle(&ws, cx);
+    assert_eq!(panel.read_with(cx, |p, _| p.session_count()), 1);
+    let closed = samples(first);
+    for _ in 0..3 {
+        tick(&ws, cx);
+    }
+    assert_eq!(samples(first), closed, "the closed session is not polled any more");
     close_terminal(&panel, cx);
 }
 

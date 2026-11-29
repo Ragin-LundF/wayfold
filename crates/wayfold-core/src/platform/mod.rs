@@ -6,15 +6,19 @@ pub mod bonjour;
 pub mod clipboard;
 mod file_viewer;
 mod image_io;
+mod media;
 mod netfs;
 mod pdf;
 mod quicklook;
+mod scene;
 pub mod spotlight;
 
 pub use file_viewer::{app_for_bundle_id, file_viewer, own_bundle_id, set_file_viewer};
-pub use image_io::{DecodedImage, decode_image};
+pub use image_io::{DecodedImage, decode_image, decode_image_data};
+pub use media::{MediaAsset, MediaPlayerView};
 pub use pdf::{PdfDocument, PdfView};
 pub use quicklook::{close_quick_look, quick_look, quick_look_thumbnail};
+pub use scene::{MAX_MODEL_BYTES, ModelScene, ModelView};
 
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::NSWorkspace;

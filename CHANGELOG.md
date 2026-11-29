@@ -2,7 +2,7 @@
 
 All notable changes to WayFold are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## 0.2.0 - Unreleased
+## 0.2.0 - 2026-11-29
 
 ### Added
 - **Terminal knows your AI coding agent.** When Claude Code or Codex runs in a terminal, a status line shows what it is doing (working, waiting for you, done) and which folder it works in. Click the folder to open it in the browser.
@@ -11,6 +11,9 @@ All notable changes to WayFold are listed here. The format follows [Keep a Chang
 - **Every pane can be resized.** Drag the edge of the terminal, the preview, the transfer list or the search results to give it more or less room. The sizes are remembered.
 - Choose which shell the terminal uses (Settings › General › Terminal). "Automatic" keeps using your login shell.
 - Scroll bars are visible by default, so you can see when a list goes on. You can hide them in Settings › Browser.
+- **Play videos and music in the preview.** Movies and songs (MP4, MOV, MP3, M4A, WAV, AIFF, FLAC and more) play right in the preview pane or panel with Apple's own player. Nothing starts until you press Play, and playback stops when you select another file. Songs show their cover art above a compact control bar: the picture embedded in the file, else a matching image or album cover in the same folder.
+- **3D models in the preview.** STL, OBJ, PLY and USDZ files show as a 3D model in the preview pane or panel. Drag to turn it, scroll or pinch to zoom. Files over 200 MB show the normal preview.
+- **Cloud drives in the sidebar.** A new Cloud section lists iCloud Drive and your Google Drive, OneDrive, Dropbox, Box and Proton Drive folders, like in Finder. Click one to open it.
 
 ### Changed
 - Tagged files and folders stand out better: their row has a light background in the tag's color.
@@ -18,8 +21,10 @@ All notable changes to WayFold are listed here. The format follows [Keep a Chang
 - The buttons in pane title bars (preview, terminal, transfers, search results) are larger and easier to click.
 - Previews of images and PDFs appear faster.
 - "Make WayFold the default" now works on macOS 27. It sends "Show in Finder" requests from other apps to WayFold. Folders you double-click in Finder, the Dock or the Desktop still open in Finder, because macOS does not allow apps to change that. Settings explains this.
+- Leaving a shell you typed into (`exit` or Ctrl+D) closes its terminal tab; when it was the last one, the terminal pane closes too. A shell that quits on its own, before you typed anything, stays open as "(exited)", so you can read why.
 
 ### Fixed
+- Tags named after a Finder color (for example "Grün") now always show that color, like in Finder, even when another app saved the tag with a different color.
 - WayFold no longer uses up a lot of memory when you preview many images and PDFs in a row. Before, it could grow past 4 GB.
 - Right-clicking a search result, for example after clicking a tag in the sidebar, opens the context menu again.
 - If the settings file is damaged, WayFold keeps a copy of it before starting with the default settings, so nothing is lost silently.

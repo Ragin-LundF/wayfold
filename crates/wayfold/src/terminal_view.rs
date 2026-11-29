@@ -47,6 +47,7 @@ const BUNDLED_FONTS: [&[u8]; 4] = [
     include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-Italic.ttf"),
     include_bytes!("../assets/fonts/JetBrainsMonoNerdFontMono-BoldItalic.ttf"),
 ];
+
 const MODES: [(FollowMode, &str); 3] =
     [(FollowMode::Independent, "Independent"), (FollowMode::FollowBrowser, "Follow browser"), (FollowMode::TwoWay, "Two-way")];
 
@@ -71,6 +72,12 @@ struct TerminalTab {
     agent_row: Option<agent::AgentRow>,
     /// "New output": wakes the agent poll early; full means a wake-up is already pending.
     agent_kick: async_channel::Sender<()>,
+    /// Only a shell the user typed into closes on exit. An untyped exit (a broken shell in Settings,
+    /// a failing login script, `ssh` timing out) keeps its tab as "(exited)", so the user sees why,
+    /// and closing it would respawn a hidden shell that dies the same way, in a loop.
+    typed: bool,
+    /// The exit was judged once, so a later change event cannot close an exited tab that stays.
+    exit_seen: bool,
     _changes: Task<()>,
     _agent_poll: Task<()>,
 }
@@ -81,6 +88,12 @@ impl TerminalTab {
         #[cfg(test)]
         test_pty::WRITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(bytes.clone());
         self.session.write(bytes);
+    }
+
+    fn write_typed(&mut self, bytes: Vec<u8>) {
+        self.typed = true;
+        self.follow.on_user_input(&bytes);
+        self.write(bytes);
     }
 }
 
@@ -255,9 +268,9 @@ impl TerminalPanel {
         let id = self.next_id;
         self.next_id += 1;
         let changes = session.changes();
-        let task = cx.spawn(async move |this, cx| {
+        let task = cx.spawn_in(window, async move |this, cx| {
             while changes.recv().await.is_ok() {
-                if this.update(cx, |panel, cx| panel.session_changed(id, cx)).is_err() {
+                if this.update_in(cx, |panel, window, cx| panel.session_changed(id, window, cx)).is_err() {
                     break;
                 }
             }
@@ -272,6 +285,8 @@ impl TerminalPanel {
             agent: AgentTracker::default(),
             agent_row: None,
             agent_kick,
+            typed: false,
+            exit_seen: false,
             _changes: task,
             _agent_poll: agent_poll,
         });
@@ -293,6 +308,9 @@ impl TerminalPanel {
                 self.add_session(false, window, cx);
             }
             return;
+        }
+        if index < self.active {
+            self.active -= 1;
         }
         self.activate(self.active.min(self.tabs.len() - 1), window, cx);
     }
@@ -316,11 +334,12 @@ impl TerminalPanel {
         cx.notify();
     }
 
-    fn session_changed(&mut self, id: u64, cx: &mut Context<Self>) {
+    fn session_changed(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let is_active = self.tabs.get(self.active).is_some_and(|tab| tab.id == id);
-        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
+        let tab = &mut self.tabs[index];
         tab.agent_kick.try_send(()).ok();
         for event in tab.session.take_events() {
             let output = tab.follow.on_shell_event(event);
@@ -329,6 +348,13 @@ impl TerminalPanel {
             }
             if let Some(path) = output.user_cwd.filter(|_| is_active) {
                 cx.emit(TerminalPanelEvent::CwdChanged(path));
+            }
+        }
+        if !tab.exit_seen && tab.session.is_exited() {
+            tab.exit_seen = true;
+            if tab.typed {
+                self.close_session(index, window, cx);
+                return;
             }
         }
         cx.notify();
@@ -343,16 +369,14 @@ impl TerminalPanel {
         if modifiers.platform && keystroke.key == "v" {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 let bytes = tab.session.paste_bytes(&text);
-                tab.follow.on_user_input(&bytes);
-                tab.write(bytes);
+                tab.write_typed(bytes);
             }
             cx.stop_propagation();
             return;
         }
         let mods = KeyMods { control: modifiers.control, alt: modifiers.alt, shift: modifiers.shift, platform: modifiers.platform };
         if let Some(bytes) = encode_key(&keystroke.key, keystroke.key_char.as_deref(), mods, tab.session.app_cursor()) {
-            tab.follow.on_user_input(&bytes);
-            tab.write(bytes);
+            tab.write_typed(bytes);
             cx.stop_propagation();
         }
     }
@@ -786,6 +810,15 @@ impl TerminalPanel {
     pub(crate) fn active_grid_size(&self) -> Option<(usize, usize)> {
         let snapshot = self.tabs.get(self.active)?.session.snapshot();
         Some((snapshot.rows.len(), snapshot.rows.first().map_or(0, Vec::len)))
+    }
+
+    pub(crate) fn session_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    /// Closes a tab as its close button does, also while the pane is hidden.
+    pub(crate) fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_session(index, window, cx);
     }
 
     /// Drops every session (killing its shell) without spawning a new one, unlike closing the last tab.

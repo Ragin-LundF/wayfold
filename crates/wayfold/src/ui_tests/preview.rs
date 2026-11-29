@@ -2,6 +2,7 @@
 
 use super::harness::{Env, keys, open, settle, settle_until};
 use crate::app::actions::{Refresh, TogglePreview, TogglePreviewMode};
+use crate::ui::media_player::{STAND_IN_PLAYERS, media_key};
 use crate::ui::pdf_reader::{ReaderState, pdf_key};
 use crate::ui::preview::{PreviewKey, RECENT_IMAGE_BYTES, RECENT_IMAGES};
 use crate::ui::preview_window::{PREVIEW_MAX_W, PREVIEW_MIN_W, PreviewPanel};
@@ -10,9 +11,11 @@ use crate::ui::workspace::{Prefs, Workspace};
 use gpui_kit::base::Root;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, Keystroke, Pixels, RenderImage, TestAppContext, VisualTestContext, point, px, size,
+    AnyWindowHandle, AppContext as _, Bounds, Entity, Focusable as _, Keystroke, NativeView, Pixels, RenderImage, TestAppContext,
+    VisualTestContext, point, px, size,
 };
 use std::path::PathBuf;
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::Duration;
 use wayfold_core::storage;
@@ -685,6 +688,245 @@ fn the_keyboard_goes_back_to_the_main_window_when_the_read_pdf_goes_away(cx: &mu
     close_preview(&ws, cx);
 }
 
+/// T-249: headless tests have no AVKit player (AppKit exists on the main thread only), so every real
+/// open falls back; tests stand in for an opening or shown player by setting the player's state.
+/// True when the element `id` (a plain div) is painted in the main window.
+fn painted(cx: &mut VisualTestContext, id: &'static str) -> bool {
+    cx.update(|window, cx| window.render_frame(cx));
+    cx.debug_bounds(id).is_some()
+}
+
+fn media_state<R>(ws: &Entity<Workspace>, cx: &mut VisualTestContext, f: impl FnOnce(&mut ReaderState) -> R) -> R {
+    ws.update(cx, |w, _| f(&mut w.preview.media.state))
+}
+
+fn media_key_of(ws: &Entity<Workspace>, cx: &mut VisualTestContext, name: &str) -> PreviewKey {
+    let key = ws.read_with(cx, |w, _| w.rows().iter().find(|e| e.name == name).and_then(|e| media_key(e)));
+    key.expect("a listed media file").0
+}
+
+/// Puts the cursor on the media file `name` with its player state prepared by `set`, in one step:
+/// a frame drawn in between would clear the state, and no real open starts.
+fn cursor_on_media(
+    ws: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    name: &str,
+    set: impl FnOnce(&mut ReaderState, &PreviewKey),
+) -> PreviewKey {
+    let key = media_key_of(ws, cx, name);
+    ws.update(cx, |w, cx| {
+        w.tab_mut().select_only(&key.0);
+        set(&mut w.preview.media.state, &key);
+        cx.notify();
+    });
+    find(cx, "preview");
+    key
+}
+
+/// Opens the side preview with the player for `a.mp3` shown.
+fn side_pane_playing<'a>(cx: &'a mut TestAppContext, env: &Env) -> (Entity<Workspace>, &'a mut VisualTestContext, PreviewKey) {
+    let (ws, cx) = open(cx, env);
+    cx.dispatch_action(TogglePreview);
+    let key = cursor_on_media(&ws, cx, "a.mp3", |state, key| {
+        state.step(Some(key));
+        state.finish(key, true);
+    });
+    assert!(media_state(&ws, cx, |state| state.is_reading()), "the player is kept while its file is under the cursor");
+    (ws, cx, key)
+}
+
+#[gpui_kit::test]
+fn a_media_file_that_cannot_play_shows_the_normal_preview(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt", "broken.mp3"]);
+    let (ws, cx) = open(cx, &env);
+    cx.dispatch_action(TogglePreview);
+    keys(&ws, cx, "down down");
+
+    let broken = env.work().join("broken.mp3");
+    settle_until(&ws, cx, "normal preview of the broken file", |cx| {
+        find(cx, "preview");
+        previewed(&ws, cx).as_ref() == Some(&broken)
+    });
+    let key = media_key_of(&ws, cx, "broken.mp3");
+    assert!(!painted(cx, "preview-media-opening") && !painted(cx, "preview-player"));
+    assert!(!media_state(&ws, cx, |state| state.is_reading() || state.is_loading(&key)), "not opened again on every frame");
+}
+
+#[gpui_kit::test]
+fn the_preview_says_a_media_file_opens_and_decodes_nothing_meanwhile(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.mov", "b.txt"]);
+    let (ws, cx) = open(cx, &env);
+    cx.dispatch_action(TogglePreview);
+    // Marked as opening, with no open running, so the state holds while the preview renders.
+    cursor_on_media(&ws, cx, "a.mov", |state, key| {
+        state.step(Some(key));
+    });
+
+    assert!(painted(cx, "preview-media-opening"), "the preview says the file opens");
+    assert_eq!(previewed(&ws, cx), None, "no Quick Look thumbnail of the video was requested");
+    close_preview(&ws, cx);
+}
+
+#[gpui_kit::test]
+fn selecting_another_file_drops_the_player(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.mp3", "b.txt"]);
+    let (ws, cx, key) = side_pane_playing(cx, &env);
+
+    keys(&ws, cx, "down");
+    find(cx, "preview");
+    assert!(!media_state(&ws, cx, |state| state.is_reading() || state.is_loading(&key)), "the player is released");
+    close_preview(&ws, cx);
+}
+
+#[gpui_kit::test]
+fn switching_the_preview_mode_drops_the_player(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.mp3"]);
+    let (ws, cx, _) = side_pane_playing(cx, &env);
+
+    cx.dispatch_action(TogglePreviewMode);
+    assert!(!media_state(&ws, cx, |state| state.is_reading()), "moving to the panel stops the player");
+    close_preview(&ws, cx);
+}
+
+#[gpui_kit::test]
+fn closing_the_preview_drops_the_player(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.mp3"]);
+    let (ws, cx, _) = side_pane_playing(cx, &env);
+
+    close_preview(&ws, cx);
+    assert!(!media_state(&ws, cx, |state| state.is_reading()), "closing the preview stops the player");
+}
+
+/// Gives the side pane's shown player a view of the test platform and focuses it, as a click into the
+/// player does.
+fn focus_player_stand_in(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    let focus = cx.update(|window, cx| {
+        // SAFETY: the test platform never reads the view it is given.
+        let native = unsafe { NativeView::new(NonNull::dangling(), window, cx) }.expect("the test platform attaches native views");
+        let focus = native.focus_handle(cx);
+        let here = window.window_handle();
+        ws.update(cx, |w, _| w.preview.media.show_stand_in(native, here));
+        window.focus(&focus, cx);
+        focus
+    });
+    find(cx, "preview");
+    assert!(cx.update(|window, _| focus.is_focused(window)) && !browser_focused(ws, cx), "the player holds the keyboard");
+}
+
+fn cursor_name(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<String> {
+    ws.read_with(cx, |w, _| w.focused_entry().map(|e| e.name.to_string_lossy().into_owned()))
+}
+
+#[gpui_kit::test]
+fn the_browser_gets_the_keyboard_back_when_a_focused_player_is_dropped(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.mp3", "b.txt", "c.txt"]);
+    let (ws, cx, _) = side_pane_playing(cx, &env);
+    focus_player_stand_in(&ws, cx);
+
+    ws.update(cx, |w, cx| {
+        w.tab_mut().select_only(&env.work().join("b.txt"));
+        cx.notify();
+    });
+    find(cx, "preview");
+    cx.run_until_parked();
+
+    assert!(browser_focused(&ws, cx), "the browser has the keyboard again");
+    keys(&ws, cx, "down");
+    assert_eq!(cursor_name(&ws, cx).as_deref(), Some("c.txt"), "arrow keys move the cursor");
+    close_preview(&ws, cx);
+}
+
+#[gpui_kit::test]
+fn closing_the_preview_gives_the_keyboard_of_a_focused_player_back_to_the_browser(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.mp3"]);
+    let (ws, cx, _) = side_pane_playing(cx, &env);
+    focus_player_stand_in(&ws, cx);
+
+    close_preview(&ws, cx);
+    assert!(browser_focused(&ws, cx), "the browser has the keyboard again");
+}
+
+/// Opens the panel with the player for `name` shown (state only, see `media_state`) and makes the
+/// panel the key window.
+fn play_in_key_panel<'a>(
+    cx: &'a mut TestAppContext,
+    env: &Env,
+    name: &str,
+) -> (Entity<Workspace>, &'a mut VisualTestContext, AnyWindowHandle) {
+    let (ws, cx) = open_in_window_mode(cx, env);
+    let panel_window = panel(&ws, cx).expect("the panel window is open");
+    cursor_on_media(&ws, cx, name, |state, key| {
+        state.step(Some(key));
+        state.finish(key, true);
+    });
+    render_panel(cx, panel_window);
+    cx.update_window(panel_window, |_, window, _| window.activate_window()).unwrap();
+    render_panel(cx, panel_window);
+    assert!(is_active(cx, Some(panel_window)), "a shown player keeps the keyboard in the panel");
+    (ws, cx, panel_window)
+}
+
+#[gpui_kit::test]
+fn esc_in_the_panel_with_a_shown_model_hands_the_keyboard_back(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.stl"]);
+    let (ws, cx, panel_window) = play_in_key_panel(cx, &env, "a.stl");
+
+    cx.update_window(panel_window, |_, window, cx| window.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx)).unwrap();
+    cx.run_until_parked();
+
+    assert!(is_active(cx, None) && !is_active(cx, Some(panel_window)), "Esc made the main window the key window");
+    close_preview(&ws, cx);
+}
+
+#[gpui_kit::test]
+fn the_keyboard_goes_back_to_the_main_window_when_the_played_file_goes_away(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.mp3"]);
+    let (ws, cx, panel_window) = play_in_key_panel(cx, &env, "a.mp3");
+
+    std::fs::remove_file(env.work().join("a.mp3")).unwrap();
+    // As the folder watcher does.
+    cx.dispatch_action(Refresh);
+    settle_until(&ws, cx, "the deleted file left the listing", |cx| {
+        render_panel(cx, panel_window);
+        ws.read_with(cx, |w, _| w.rows().is_empty())
+    });
+    render_panel(cx, panel_window);
+
+    assert!(is_active(cx, None) && !is_active(cx, Some(panel_window)), "the main window is the key window again");
+    close_preview(&ws, cx);
+}
+
+#[gpui_kit::test]
+fn a_model_that_cannot_open_shows_the_normal_preview(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt", "broken.stl"]);
+    let (ws, cx) = open(cx, &env);
+    cx.dispatch_action(TogglePreview);
+    keys(&ws, cx, "down down");
+
+    let broken = env.work().join("broken.stl");
+    settle_until(&ws, cx, "normal preview of the broken model", |cx| {
+        find(cx, "preview");
+        previewed(&ws, cx).as_ref() == Some(&broken)
+    });
+    let key = media_key_of(&ws, cx, "broken.stl");
+    assert!(!painted(cx, "preview-media-opening") && !painted(cx, "preview-player"));
+    assert!(!media_state(&ws, cx, |state| state.is_reading() || state.is_loading(&key)), "not opened again on every frame");
+}
+
+#[gpui_kit::test]
+fn the_preview_says_a_model_opens_and_decodes_nothing_meanwhile(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.stl", "b.txt"]);
+    let (ws, cx) = open(cx, &env);
+    cx.dispatch_action(TogglePreview);
+    cursor_on_media(&ws, cx, "a.stl", |state, key| {
+        state.step(Some(key));
+    });
+
+    assert!(painted(cx, "preview-media-opening"), "the preview says the model opens");
+    assert_eq!(previewed(&ws, cx), None, "no normal preview of the model was requested");
+    close_preview(&ws, cx);
+}
+
 /// The image's height limit follows the window instead of a fixed 480 pt box: a portrait photo in a
 /// tall window with a wide pane is decoded and drawn taller than that, its element as tall as the
 /// drawn image (no empty bands), with the size line still in view.
@@ -772,4 +1014,79 @@ fn a_taller_window_does_not_decode_a_width_limited_image_again(cx: &mut TestAppC
     assert_eq!(ws.read_with(cx, |w, _| w.preview.requested_box()), requested, "no new decode requested");
     let (drawn, size_line) = drawn_image(cx, 3. / 2.);
     assert!((drawn.size.width - size_line.size.width).abs() < px(1.), "as wide as the content: {drawn:?}, {size_line:?}");
+}
+
+/// A short mono 16-bit PCM WAV of silence: a song AVFoundation opens, without cover art.
+fn write_wav(path: &std::path::Path) {
+    let samples = 800u32;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + samples * 2).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    for field in [16u32, 1 | 1 << 16, 8000, 16000, 2 | 16 << 16] {
+        wav.extend(field.to_le_bytes()); // size, PCM + mono, rate, bytes/s, block align + bits
+    }
+    wav.extend(b"data");
+    wav.extend((samples * 2).to_le_bytes());
+    wav.resize(wav.len() + samples as usize * 2, 0);
+    std::fs::write(path, wav).unwrap();
+}
+
+fn select(ws: &Entity<Workspace>, cx: &mut VisualTestContext, path: PathBuf) {
+    ws.update(cx, |w, cx| {
+        w.tab_mut().select_only(&path);
+        cx.notify();
+    });
+}
+
+fn shown_cover(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<Arc<RenderImage>> {
+    ws.read_with(cx, |w, _| w.preview.media.shown_cover())
+}
+
+/// T-253: a song shows the cover image next to it (same stem) above the player, one without any
+/// shows the music icon, and the cover's texture goes with the player.
+#[gpui_kit::test]
+fn a_song_shows_its_cover_file_or_a_placeholder_and_frees_the_cover_with_the_player(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    for song in ["a song.wav", "b.wav"] {
+        write_wav(&env.work().join(song));
+    }
+    image::RgbImage::from_pixel(300, 200, image::Rgb([200, 90, 20])).save(env.work().join("a song.png")).unwrap();
+    STAND_IN_PLAYERS.set(true);
+    let (ws, cx) = open(cx, &env);
+    cx.dispatch_action(TogglePreview);
+
+    select(&ws, cx, env.work().join("a song.wav"));
+    settle_until(&ws, cx, "the song's player is shown", |cx| painted(cx, "preview-player"));
+    assert!(painted(cx, "preview-cover") && !painted(cx, "preview-cover-placeholder"), "the cover file is shown");
+    let cover = shown_cover(&ws, cx).expect("the player holds the cover");
+    assert_eq!((cover.size(0).width.0, cover.size(0).height.0), (300, 200), "decoded whole: smaller than the room");
+    assert!(cx.update(|window, _| window.has_image_atlas_entry(&cover)), "the cover is drawn");
+
+    select(&ws, cx, env.work().join("b.wav"));
+    settle_until(&ws, cx, "the other song's player is shown", |cx| painted(cx, "preview-cover-placeholder"));
+    assert!(!painted(cx, "preview-cover"), "no cover for a song without one");
+    assert_eq!(Arc::strong_count(&cover), 1, "only this test still holds the old cover");
+    assert!(!cx.update(|window, _| window.has_image_atlas_entry(&cover)), "its texture is freed");
+    close_preview(&ws, cx);
+}
+
+#[gpui_kit::test]
+fn the_panel_shows_a_songs_cover_above_the_player(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    write_wav(&env.work().join("song.wav"));
+    image::RgbImage::from_pixel(300, 200, image::Rgb([200, 90, 20])).save(env.work().join("song.png")).unwrap();
+    STAND_IN_PLAYERS.set(true);
+    let (ws, cx) = open_in_window_mode(cx, &env);
+    let panel_window = panel(&ws, cx).expect("the panel window is open");
+
+    select(&ws, cx, env.work().join("song.wav"));
+    let panel_bounds = |cx: &mut VisualTestContext, id: &'static str| {
+        render_panel(cx, panel_window);
+        VisualTestContext::from_window(panel_window, cx).debug_bounds(id)
+    };
+    settle_until(&ws, cx, "the song's player is shown in the panel", |cx| panel_bounds(cx, "preview-player").is_some());
+    let cover = panel_bounds(cx, "preview-cover").expect("the cover is shown in the panel");
+    let player = panel_bounds(cx, "preview-player").expect("the player is shown in the panel");
+    assert!(cover.bottom() <= player.top(), "the cover sits above the player: {cover:?}, {player:?}");
+    close_preview(&ws, cx);
 }

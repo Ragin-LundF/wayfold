@@ -18,13 +18,21 @@ image = { version = "0.25", default-features = false }
 regex = "1.13"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL", "NSArray", "NSDictionary", "NSValue", "NSObject", "NSEnumerator", "NSBundle", "NSData"] }
 objc2 = "0.6"
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFBase", "CFDictionary", "CFNumber", "CFString", "CFURL", "CFCGTypes"] }
-objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFBase", "CFData", "CFDictionary", "CFNumber", "CFString", "CFURL", "CFCGTypes"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGBitmapContext", "CGColor", "CGColorSpace", "CGContext", "CGImage"] }
 objc2-image-io = { version = "0.3.2", default-features = false, features = ["std", "CGImageSource", "CGImageProperties", "objc2-core-graphics"] }
 block2 = "0.6"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSApplication", "NSImage", "NSResponder", "NSColor", "NSView", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSApplication", "NSImage", "NSResponder", "NSColor", "NSView", "objc2-core-foundation", "objc2-quartz-core"] }
 # PDF reading in the preview panel (T-244).
 objc2-pdf-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-app-kit", "PDFDocument", "PDFView"] }
+# Video and music in the preview (T-249): Apple's own player view.
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "AVAsset", "AVMetadataFormat", "AVMetadataItem", "AVPlayer", "AVPlayerItem"] }
+# Music: an opaque layer over AVKit's audio placeholder (T-253).
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CALayer", "objc2-core-graphics"] }
+objc2-av-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-app-kit", "objc2-av-foundation", "AVPlayerView"] }
+# 3D models in the preview (T-252): ModelIO reads the file, SceneKit shows it.
+objc2-model-io = { version = "0.3.2", default-features = false, features = ["std", "MDLAsset", "MDLObject"] }
+objc2-scene-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-app-kit", "objc2-core-foundation", "objc2-model-io", "ModelIO", "SCNBoundingVolume", "SCNCamera", "SCNGeometry", "SCNMaterial", "SCNMaterialProperty", "SCNNode", "SCNScene", "SCNSceneRenderer", "SCNTransaction", "SCNView", "SceneKitTypes"] }
 portable-pty = "0.9"
 alacritty_terminal = { version = "0.26", default-features = false }
 blake3 = "1.8"

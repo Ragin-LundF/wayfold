@@ -1,7 +1,7 @@
 //! Preview modes (T-233): the side pane or a floating panel window, like Quick Look. The panel
 //! never takes focus and renders the same preview as the side pane for the main window's cursor;
-//! a PDF it shows in PDFKit's reader (T-244), which keeps the keyboard when clicked until Esc or until
-//! the PDF goes away.
+//! a PDF it shows in PDFKit's reader (T-244) and media in AVKit's player (T-249), which keep the
+//! keyboard when clicked until Esc or until the file goes away.
 
 use crate::ui::pdf_reader::{PdfReader, pdf_key};
 use crate::ui::preview::{render_pdf_reader, render_preview};
@@ -39,6 +39,8 @@ impl Workspace {
     /// Switches between side pane and panel window; the mode is saved until switched back.
     pub fn toggle_preview_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let from_panel = self.is_preview_panel(window);
+        // Playback stops when the preview moves (Q-164).
+        self.reset_media(cx);
         self.update_prefs(cx, |p| p.preview_window = !p.preview_window);
         self.sync_preview_window(cx);
         if !from_panel {
@@ -150,12 +152,13 @@ impl PreviewPanel {
             cx.observe_release_in(&ws, window, |_, _, window, _| window.remove_window()),
             // Like Quick Look the panel never keeps the keyboard: a click on it makes it the key
             // window, so hand that straight back and arrows keep browsing the main window. A PDF
-            // being read keeps it, for scrolling, selecting and Cmd+C; Esc hands it back.
+            // being read keeps it, for scrolling, selecting and Cmd+C, and a player for Space; Esc
+            // hands it back.
             cx.observe_window_activation(window, |panel: &mut Self, window, cx| {
                 if !window.is_window_active() {
                     return;
                 }
-                if panel.reader.state.is_reading() {
+                if panel.keeps_keyboard(cx) {
                     window.focus(&panel.focus, cx);
                 } else {
                     panel.hand_back_keyboard(cx);
@@ -191,6 +194,11 @@ impl PreviewPanel {
         Self { workspace: ws.downgrade(), main, reader: PdfReader::default(), focus: cx.focus_handle(), _subscriptions: subscriptions }
     }
 
+    /// True while a PDF is read or a player is shown: a click into it keeps the keyboard here.
+    fn keeps_keyboard(&self, cx: &App) -> bool {
+        self.reader.state.is_reading() || self.workspace.upgrade().is_some_and(|ws| ws.read(cx).preview.media.state.is_reading())
+    }
+
     /// Makes the main window the key window again. Deferred: also called while the panel renders.
     fn hand_back_keyboard(&self, cx: &mut App) {
         let main = self.main;
@@ -210,23 +218,27 @@ impl Render for PreviewPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(ws) = self.workspace.upgrade() else { return div().into_any_element() };
         let wanted = ws.read(cx).focused_entry().as_ref().and_then(pdf_key);
-        let was_reading = self.reader.state.is_reading();
+        let was_reading = self.keeps_keyboard(cx);
         self.reader.sync(wanted.as_ref(), &ws, window, cx);
-        if was_reading && !self.reader.state.is_reading() && window.is_window_active() {
-            // The PDF went away (deleted, changed, deselected): the keyboard must not stay on an unpainted view.
-            self.hand_back_keyboard(cx);
-        }
         let opening = wanted.as_ref().is_some_and(|key| self.reader.state.is_loading(key));
         let reader = self.reader.shown_view(wanted.as_ref());
         let preview = ws.update(cx, |w, cx| match reader {
-            Some(reader) => render_pdf_reader(w, reader, cx).into_any_element(),
+            Some(reader) => {
+                w.reset_media(cx);
+                render_pdf_reader(w, reader, cx).into_any_element()
+            }
             // No Quick Look thumbnail while the reader opens the file; after a failed open the normal preview shows.
             None if opening => {
+                w.reset_media(cx);
                 let note = div().debug_selector(|| "preview-pdf-opening".into()).p_4().text_color(palette(cx).muted).child("Opening PDF…");
                 render_pdf_reader(w, note, cx).into_any_element()
             }
             None => render_preview(w, window, cx).into_any_element(),
         });
+        if was_reading && !self.keeps_keyboard(cx) && window.is_window_active() {
+            // The PDF or player went away (deleted, changed, deselected): the keyboard must not stay on an unpainted view.
+            self.hand_back_keyboard(cx);
+        }
         div().size_full().track_focus(&self.focus).on_key_down(cx.listener(Self::on_escape)).child(preview).into_any_element()
     }
 }

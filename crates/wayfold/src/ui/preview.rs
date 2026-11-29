@@ -2,6 +2,7 @@
 //! content decodes on a worker with generation-based cancellation.
 
 use crate::ui::browser::{format_time, icon, size_text, tag_dots};
+use crate::ui::media_player::{MediaBody, MediaPlayer};
 use crate::ui::pdf_reader::pdf_key;
 use crate::ui::theme::{PANE_HEADER_H, palette};
 use crate::ui::workspace::{CancelGuard, Workspace};
@@ -21,7 +22,7 @@ use std::time::SystemTime;
 use wayfold_core::fs::{Entry, format_size};
 use wayfold_core::platform;
 use wayfold_core::pool::{self, CancelToken, Pool};
-use wayfold_core::preview::{self, Preview};
+use wayfold_core::preview::{self, MediaKind, Preview};
 
 /// Decoded images kept for going back, newest last: at most this many, and over the byte budget
 /// only the newest stays (T-241).
@@ -39,6 +40,11 @@ struct ImageRoom {
 }
 
 impl ImageRoom {
+    /// The room a song's cover gets: the image room above the control strip.
+    fn cover_room(self) -> ImageRoom {
+        ImageRoom { width: self.width, max_h: (self.max_h - AUDIO_PLAYER_H - MEDIA_GAP).max(COVER_PLACEHOLDER_H) }
+    }
+
     fn differs(self, other: ImageRoom) -> bool {
         (self.width - other.width).abs() > 0.5 || (self.max_h - other.max_h).abs() > 0.5
     }
@@ -96,6 +102,8 @@ pub struct PreviewState {
     requested_box: (u32, u32),
     recent: VecDeque<RecentImage>,
     layout: Rc<Cell<PreviewLayout>>,
+    /// Plays the media file under the cursor; dropped with the preview.
+    pub(crate) media: MediaPlayer,
 }
 
 impl PreviewState {
@@ -243,6 +251,7 @@ impl Workspace {
 
     /// Forgets the preview and frees the recent images' GPU textures, when the preview closes.
     pub(crate) fn forget_preview(&mut self, cx: &mut Context<Self>) {
+        self.release_media(cx);
         let images: Vec<_> = std::mem::take(&mut self.preview).recent.into_iter().map(|r| r.image).collect();
         // Deferred: inside a window's update `drop_image` cannot reach that window's atlas.
         cx.defer(move |cx| {
@@ -319,7 +328,11 @@ pub fn render_preview(w: &mut Workspace, window: &mut Window, cx: &mut Context<W
     let p = palette(cx);
     let entry = w.focused_entry();
     let room = w.preview.layout.get().room_in(window);
-    if let (Some(e), Some(room)) = (&entry, room) {
+    // Before the first room, a fair guess: the cover is decoded once per open.
+    let cover_box = room.map_or((COVER_GUESS_PX, COVER_GUESS_PX), |room| image_box(room.cover_room(), window));
+    let media = w.sync_media(entry.as_ref(), cover_box, window, cx);
+    // A media file that opens or plays needs no decode; one that cannot play gets the normal preview.
+    if let (Some(e), Some(room), None) = (&entry, room, &media) {
         w.request_preview(e, image_box(room, window), cx);
     }
     let layout = w.preview.layout.clone();
@@ -349,6 +362,14 @@ pub fn render_preview(w: &mut Workspace, window: &mut Window, cx: &mut Context<W
                 .when(!in_panel && pdf_key(&e).is_some(), |d| d.child(h_flex().child(read_in_panel_button(cx))));
             let content: AnyElement = if e.is_dir() {
                 folder_body(w, &e, cx)
+            } else if let Some(media) = media {
+                let room = layout.get().room;
+                let (body, height) = media_body(media, room, window.scale_factor(), cx);
+                if let Some(room) = room {
+                    w.preview.media.fit_model(room.width, height);
+                }
+                drawn_image_h = Some(height);
+                body
             } else if let Some(shown) = w.preview.shown() {
                 // Before the first room in this window, the room of the window it was drawn in last.
                 let room = layout.get().room.unwrap_or(ImageRoom { width: 0., max_h: 0. });
@@ -455,6 +476,55 @@ fn image_body(shown: &RecentImage, path: &std::path::Path, drawn: Size<Pixels>, 
             None => d.child(quick_look_button(path)),
         })
         .into_any_element()
+}
+
+/// Height of the control strip for music: AVKit's inline control bar, with nothing above it.
+const AUDIO_PLAYER_H: f32 = 56.;
+/// Gap between a song's cover and its control strip.
+const MEDIA_GAP: f32 = 12.;
+/// Height of the music icon's box when a song has no cover.
+const COVER_PLACEHOLDER_H: f32 = 160.;
+/// Cover decode box (pixels per side) while the image room is not measured yet.
+const COVER_GUESS_PX: u32 = 1024;
+
+/// The player, or a note while the file opens, and its height. A video fills the image's room; the
+/// player letterboxes it. Music shows its cover (or a music icon) above the control strip.
+fn media_body(media: MediaBody, room: Option<ImageRoom>, scale: f32, cx: &mut Context<Workspace>) -> (AnyElement, f32) {
+    let (native, kind, cover) = match media {
+        MediaBody::Opening => {
+            let note = div().debug_selector(|| "preview-media-opening".into()).text_color(palette(cx).muted).child("Opening…");
+            return (note.into_any_element(), 0.);
+        }
+        MediaBody::Player { native, kind, cover } => (native, kind, cover),
+    };
+    let height = match kind {
+        MediaKind::Audio => AUDIO_PLAYER_H,
+        MediaKind::Video | MediaKind::Model => room.map_or(IMAGE_MIN_H, |r| r.max_h),
+    };
+    let player = div().debug_selector(|| "preview-player".into()).w_full().h(px(height)).child(native);
+    if kind != MediaKind::Audio {
+        return (player.into_any_element(), height);
+    }
+    let (art, art_h) = cover_art(cover, room, scale, cx);
+    (v_flex().gap(px(MEDIA_GAP)).child(art).child(player).into_any_element(), art_h + MEDIA_GAP + height)
+}
+
+/// A song's cover at its fitted size, centered, or a muted music icon; and its height.
+fn cover_art(cover: Option<Arc<RenderImage>>, room: Option<ImageRoom>, scale: f32, cx: &mut Context<Workspace>) -> (AnyElement, f32) {
+    let row = h_flex().justify_center();
+    match cover {
+        Some(image) => {
+            let room = room.map_or(ImageRoom { width: 0., max_h: 0. }, ImageRoom::cover_room);
+            let drawn = room.fit(image.size(0), scale);
+            let art = img(image).debug_selector(|| "preview-cover".into()).w(drawn.width).h(drawn.height);
+            (row.child(art).into_any_element(), drawn.height.to_f64() as f32)
+        }
+        None => {
+            let note = icon("music").size(px(64.)).text_color(palette(cx).muted);
+            let art = row.debug_selector(|| "preview-cover-placeholder".into()).items_center().h(px(COVER_PLACEHOLDER_H)).child(note);
+            (art.into_any_element(), COVER_PLACEHOLDER_H)
+        }
+    }
 }
 
 fn mode_button(in_window: bool, cx: &mut Context<Workspace>) -> impl IntoElement {

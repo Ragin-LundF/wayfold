@@ -1,19 +1,20 @@
 //! Bounded preview decoding (P01/P02). Every reader is capped: text bytes, CSV rows, image
 //! pixels, one PDF page. HTML and Markdown are sanitized: no scripts, no remote resources.
 
-use crate::platform::{DecodedImage, decode_image};
+use crate::platform::{DecodedImage, MediaAsset, decode_image, decode_image_data};
 use crate::pool::CancelToken;
 use image::RgbaImage;
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MAX_TEXT_BYTES: u64 = 512 * 1024;
 pub const MAX_CSV_ROWS: usize = 500;
-/// Largest width and height of a decoded preview image, whatever the pane size asks for.
-pub const MAX_PREVIEW_PX: u32 = 2048;
+/// Largest width and height of a decoded preview image, whatever the pane size asks for: a
+/// full-screen panel on a Retina display needs about 3500 px; the recent-image byte budget keeps memory bounded.
+pub const MAX_PREVIEW_PX: u32 = 4096;
 /// Quick Look output older than this is a leftover (a thumbnail gives up after 20 s).
 const LEFTOVER_AGE: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -40,6 +41,77 @@ pub enum Preview {
     /// Quick Look rendering (PDF first page, documents), scaled like `Image::pixels`.
     Thumbnail(RgbaImage),
     Unsupported(String),
+}
+
+/// Media the preview plays with AVFoundation (T-249), or a 3D model it shows with SceneKit (T-252).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKind {
+    Video,
+    Audio,
+    Model,
+}
+
+/// The media kind of `path` by its extension, for the formats AVFoundation plays and ModelIO reads.
+/// Whether a file really plays shows only when it opens (`platform::MediaAsset::open`,
+/// `platform::ModelScene::open`); one that does not gets the normal preview.
+pub fn media_kind(path: &Path) -> Option<MediaKind> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "m4v" | "mov" | "qt" | "3gp" | "3g2" => Some(MediaKind::Video),
+        "mp3" | "m4a" | "m4b" | "aac" | "wav" | "aif" | "aiff" | "aifc" | "caf" | "flac" => Some(MediaKind::Audio),
+        "stl" | "obj" | "ply" | "usdz" | "usda" | "usdc" | "usd" => Some(MediaKind::Model),
+        _ => None,
+    }
+}
+
+/// Extensions of a song's cover file, best first.
+const COVER_EXTS: [&str; 5] = ["png", "jpg", "jpeg", "heic", "webp"];
+/// Names of an album's cover in the song's folder, best first; any case, after an optional leading
+/// number (`00 - Album Cover.png`).
+const FOLDER_COVER_NAMES: [&str; 5] = ["cover", "folder", "front", "albumart", "album cover"];
+/// Covers sit outside the recent-image byte budget, so they get a smaller cap than `MAX_PREVIEW_PX`.
+const MAX_COVER_PX: u32 = 2048;
+/// Larger embedded artwork is ignored (cover files are tried instead).
+const MAX_EMBEDDED_COVER_BYTES: usize = 32 * 1024 * 1024;
+
+/// The cover of the song `asset` at `path`, fitted into `fit_box`: the embedded artwork, else the
+/// first cover file that decodes (`cover_files`); `None` when there is none. Blocking; call on a worker.
+pub fn audio_cover(asset: &MediaAsset, path: &Path, fit_box: (u32, u32)) -> Option<RgbaImage> {
+    let fit_box = (fit_box.0.clamp(1, MAX_COVER_PX), fit_box.1.clamp(1, MAX_COVER_PX));
+    let embedded = asset.artwork(MAX_EMBEDDED_COVER_BYTES).and_then(|data| decode_image_data(&data, fit_box).ok());
+    embedded.or_else(|| cover_files(path).iter().find_map(|file| decode_image(file, fit_box).ok())).map(|decoded| decoded.pixels)
+}
+
+/// Cover image files for the song at `path`, best first: images with the song's stem, then album
+/// covers in the same folder (`FOLDER_COVER_NAMES`). Names and extensions match in any case; hidden
+/// files (AppleDouble `._cover.jpg`) never match. One read of the folder.
+pub fn cover_files(path: &Path) -> Vec<PathBuf> {
+    let Some(dir) = path.parent() else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let stem = path.file_stem().and_then(|stem| stem.to_str()).map(str::to_lowercase);
+    let mut ranked: Vec<_> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| !kind.is_dir()))
+        .filter_map(|entry| Some((cover_rank(entry.file_name().to_str()?, stem.as_deref())?, entry.path())))
+        .collect();
+    ranked.sort_unstable();
+    ranked.into_iter().map(|(_, path)| path).collect()
+}
+
+/// (name rank, extension rank) of a cover file `name`, lower is better: 0 is the song's own stem
+/// (`song_stem`, lowercase), then the folder cover names.
+fn cover_rank(name: &str, song_stem: Option<&str>) -> Option<(usize, usize)> {
+    if name.starts_with('.') {
+        return None;
+    }
+    let (base, ext) = name.rsplit_once('.')?;
+    let ext_rank = COVER_EXTS.iter().position(|e| ext.eq_ignore_ascii_case(e))?;
+    let base = base.to_lowercase();
+    if song_stem == Some(base.as_str()) {
+        return Some((0, ext_rank));
+    }
+    let cover_name = base.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches([' ', '-', '_', '.']);
+    FOLDER_COVER_NAMES.iter().position(|n| *n == cover_name).map(|name_rank| (1 + name_rank, ext_rank))
 }
 
 fn read_capped(path: &Path, cap: u64) -> std::io::Result<(Vec<u8>, bool)> {
@@ -181,6 +253,67 @@ mod tests {
     use super::*;
     use std::fs;
 
+    fn covers_of(song: &str, files: &[&str]) -> Vec<String> {
+        let t = tempfile::tempdir().unwrap();
+        for name in files {
+            fs::write(t.path().join(name), b"x").unwrap();
+        }
+        cover_files(&t.path().join(song)).iter().map(|p| p.file_name().unwrap().to_str().unwrap().to_owned()).collect()
+    }
+
+    #[test]
+    fn covers_with_the_songs_stem_in_any_case_come_before_the_folder_cover() {
+        let covers = covers_of("02 - Song.live.wav", &["02 - Song.live.wav", "cover.jpg", "02 - song.LIVE.JPG", "02 - Song.live.png"]);
+
+        assert_eq!(covers, ["02 - Song.live.png", "02 - song.LIVE.JPG", "cover.jpg"]);
+    }
+
+    #[test]
+    fn a_numbered_folder_cover_in_any_case_is_found() {
+        let covers = covers_of("01 - Song.mp3", &["01 - Song.mp3", "booklet.png", "00 - Album Cover.PNG", "notes.txt"]);
+
+        assert_eq!(covers, ["00 - Album Cover.PNG"]);
+    }
+
+    #[test]
+    fn the_better_folder_cover_name_comes_first() {
+        let covers = covers_of("song.mp3", &["song.mp3", "albumart.jpg", "Folder.jpg", "Cover.jpeg"]);
+
+        assert_eq!(covers, ["Cover.jpeg", "Folder.jpg", "albumart.jpg"]);
+    }
+
+    #[test]
+    fn hidden_appledouble_files_are_never_covers() {
+        let covers = covers_of("song.mp3", &["song.mp3", "._cover.jpg", "cover.jpg", "._song.png"]);
+
+        assert_eq!(covers, ["cover.jpg"]);
+    }
+
+    #[test]
+    fn a_song_without_any_image_around_has_no_cover() {
+        let t = tempfile::tempdir().unwrap();
+        for name in ["song.mp3", "song.txt", "cover.gif", "recover.png"] {
+            fs::write(t.path().join(name), b"x").unwrap();
+        }
+        fs::create_dir(t.path().join("song.png")).unwrap();
+
+        assert_eq!(cover_files(&t.path().join("song.mp3")), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn media_is_told_apart_by_extension_in_any_case() {
+        let kind = |name: &str| media_kind(Path::new(name));
+        assert_eq!(kind("/m/Holiday.MOV"), Some(MediaKind::Video));
+        assert_eq!(kind("clip.m4v"), Some(MediaKind::Video));
+        assert_eq!(kind("song.mp3"), Some(MediaKind::Audio));
+        assert_eq!(kind("take.FLAC"), Some(MediaKind::Audio));
+        assert_eq!(kind("/p/Bracket.STL"), Some(MediaKind::Model));
+        assert_eq!(kind("chair.usdz"), Some(MediaKind::Model));
+        assert_eq!(kind("notes.txt"), None);
+        assert_eq!(kind("movie.mkv"), None, "AVFoundation does not play Matroska");
+        assert_eq!(kind("mp4"), None, "a bare name without an extension");
+    }
+
     #[test]
     fn p02_html_cannot_execute_or_fetch() {
         let out = sanitize_html(
@@ -225,7 +358,7 @@ mod tests {
     fn an_image_is_never_decoded_larger_than_the_hard_cap() {
         let t = tempfile::tempdir().unwrap();
         let photo = t.path().join("photo.png");
-        image::RgbaImage::new(3000, 1000).save(&photo).unwrap();
+        image::RgbaImage::new(5000, 1000).save(&photo).unwrap();
 
         let Preview::Image { pixels, .. } = load(&photo, t.path(), (u32::MAX, u32::MAX), &CancelToken::new()) else {
             panic!("an image preview")

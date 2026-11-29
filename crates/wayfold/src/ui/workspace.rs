@@ -171,6 +171,8 @@ pub struct Workspace {
     /// which share the change with every window; a direct write is lost at the next Global update.
     pub prefs: Prefs,
     pub volumes: Vec<Mount>,
+    /// iCloud Drive and File Provider folders for the CLOUD section, refreshed with the volumes.
+    pub clouds: Vec<wfs::cloud::CloudDrive>,
     pub tag_filter: Option<String>,
     /// Standard tags as (English key, dot color, Finder's localized tag), resolved once at start (D-3).
     pub standard_tags: Vec<(&'static str, u32, wfs::tags::Tag)>,
@@ -359,6 +361,7 @@ impl Workspace {
             path_editing: false,
             prefs,
             volumes: vec![],
+            clouds: vec![],
             tag_filter: None,
             standard_tags: theme::TAGS.iter().filter_map(|&(name, rgb)| Some((name, rgb, wfs::tags::standard(name)?))).collect(),
             preview_open: false,
@@ -400,7 +403,7 @@ impl Workspace {
             this._tasks.push(t);
         }
         this._tasks.push(Self::poll_volumes(cx));
-        Self::load_volumes(cx);
+        Self::load_volumes(this.home.clone(), cx);
         subs.push(cx.observe_window_activation(window, |_, window, cx| {
             // External clipboard and mounted volumes may change while the app is inactive.
             if window.is_window_active() {
@@ -658,16 +661,21 @@ impl Workspace {
         })
     }
 
-    /// Fills the volume list at start on the worker pool: the first mount table read asks NSURL per volume.
-    fn load_volumes(cx: &mut Context<Self>) {
+    /// Fills the volume and cloud lists at start on the worker pool: the first mount table read
+    /// asks NSURL per volume.
+    fn load_volumes(home: PathBuf, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let Some(v) = pool::local().run(wfs::mounts).await.map(crate::ui::network::sidebar_mounts) else { return };
-            // Only an empty list: a refresh (or a test) may have filled it already.
+            let Some((v, clouds)) = pool::local().run(move || (wfs::mounts(), wfs::cloud::cloud_drives(&home))).await else { return };
+            let v = crate::ui::network::sidebar_mounts(v);
+            // Only empty lists: a refresh (or a test) may have filled them already.
             let _ = this.update(cx, |w, cx| {
                 if w.volumes.is_empty() {
                     w.volumes = v;
-                    cx.notify();
                 }
+                if w.clouds.is_empty() {
+                    w.clouds = clouds;
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -683,10 +691,15 @@ impl Workspace {
 
     /// False when the workspace or the worker pool is gone.
     async fn refresh_volumes(this: &WeakEntity<Self>, cx: &mut AsyncApp) -> bool {
-        let Some(v) = pool::local().run(wfs::refresh_mounts).await.map(crate::ui::network::sidebar_mounts) else { return false };
+        let Ok(home) = this.read_with(cx, |w, _| w.home.clone()) else { return false };
+        let Some((v, clouds)) = pool::local().run(move || (wfs::refresh_mounts(), wfs::cloud::cloud_drives(&home))).await else {
+            return false;
+        };
+        let v = crate::ui::network::sidebar_mounts(v);
         this.update(cx, |w, cx| {
-            if w.volumes != v {
+            if w.volumes != v || w.clouds != clouds {
                 w.volumes = v;
+                w.clouds = clouds;
                 cx.notify();
             }
         })
@@ -1159,8 +1172,10 @@ impl Workspace {
             let panel = cx.new(|cx| TerminalPanel::new(loc, window, cx));
             self._subscriptions.push(cx.subscribe_in(&panel, window, |w, _, ev: &TerminalPanelEvent, window, cx| match ev {
                 TerminalPanelEvent::Hide => {
-                    w.terminal_open = false;
-                    w.focus_browser(window, cx);
+                    // A shell that exits while the pane is hidden must not take the keyboard from a dialog.
+                    if std::mem::take(&mut w.terminal_open) {
+                        w.focus_browser(window, cx);
+                    }
                     cx.notify();
                 }
                 TerminalPanelEvent::CwdChanged(p) => {

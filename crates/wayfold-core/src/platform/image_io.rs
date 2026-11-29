@@ -7,7 +7,7 @@
 //! drop), and return `None` for a null result.
 
 use image::RgbaImage;
-use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CFURL, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, CFURL, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
 };
@@ -38,15 +38,26 @@ pub fn decode_image(path: &Path, fit_box: (u32, u32)) -> Result<DecodedImage, St
     let url = CFURL::from_file_path(path).ok_or("Invalid image path")?;
     // SAFETY: `url` is a valid CFURL and no options are passed.
     let source = unsafe { CGImageSource::with_url(&url, None) }.ok_or("Unreadable image")?;
+    decode_source(&source, fit_box)
+}
+
+/// Decodes the image file held in `data` (e.g. a song's embedded cover), like `decode_image`.
+pub fn decode_image_data(data: &CFData, fit_box: (u32, u32)) -> Result<DecodedImage, String> {
+    // SAFETY: `data` is a valid CFData and no options are passed.
+    let source = unsafe { CGImageSource::with_data(data, None) }.ok_or("Unreadable image")?;
+    decode_source(&source, fit_box)
+}
+
+fn decode_source(source: &CGImageSource, fit_box: (u32, u32)) -> Result<DecodedImage, String> {
     // SAFETY: `source` is a valid image source; the index is checked by the calls below (None).
     let index = unsafe { source.primary_image_index() };
-    let (width, height) = oriented_size(&source, index).ok_or("Unreadable image")?;
+    let (width, height) = oriented_size(source, index).ok_or("Unreadable image")?;
     // SAFETY: `source` is a valid image source.
     let is_tiff = unsafe { source.r#type() }.is_some_and(|uti| uti.to_string() == "public.tiff");
     if width.saturating_mul(height) > if is_tiff { MAX_TIFF_PIXELS } else { MAX_IMAGE_PIXELS } {
         return Err(format!("Image too large to preview ({width}×{height})"));
     }
-    let thumbnail = thumbnail(&source, index, fitted_longest_side((width, height), fit_box)).ok_or("Unreadable image")?;
+    let thumbnail = thumbnail(source, index, fitted_longest_side((width, height), fit_box)).ok_or("Unreadable image")?;
     Ok(DecodedImage { width, height, pixels: to_bgra(&thumbnail)? })
 }
 

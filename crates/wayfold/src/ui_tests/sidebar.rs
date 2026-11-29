@@ -1,12 +1,13 @@
 //! Spec 10 T18/T19: the "Show recent folders" setting and the sidebar sections' order and
-//! collapsed state (click, keyboard, heading menu, drag), kept in `settings.json`.
+//! collapsed state (click, keyboard, heading menu, drag), kept in `settings.json`. T-251: the
+//! CLOUD section.
 
-use super::harness::{Env, keys, menu_item, open, settle};
+use super::harness::{Env, keys, menu_item, open, settle, settle_until};
 use super::settings_tabs::saved_settings_match;
 use crate::app::settings_model::{Settings, SidebarSection};
 use crate::ui::chrome::label_section_heading;
 use crate::ui::workspace::Workspace;
-use SidebarSection::{Favorites, Locations, Network, Recent, Tags};
+use SidebarSection::{Cloud, Favorites, Locations, Network, Recent, Tags};
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
 use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext};
 
@@ -129,7 +130,7 @@ fn t19_option_up_and_down_on_a_focused_heading_move_it_among_the_shown_sections(
     press(&ws, cx, "alt-down");
     press(&ws, cx, "alt-down");
     assert_eq!(shown_sections(cx), [Favorites, Locations, Tags, Network]);
-    saved_settings_match(&ws, cx, |s| s.sidebar_order == [Favorites, Recent, Locations, Tags, Network]);
+    saved_settings_match(&ws, cx, |s| s.sidebar_order == [Favorites, Cloud, Recent, Locations, Tags, Network]);
 }
 
 #[gpui_kit::test]
@@ -163,7 +164,7 @@ fn t19_with_recent_hidden_move_down_skips_it_and_the_stored_order_keeps_it(cx: &
     heading_menu(&ws, cx, Favorites, "Move Down");
 
     assert_eq!(shown_sections(cx), [Tags, Favorites, Locations, Network]);
-    saved_settings_match(&ws, cx, |s| s.sidebar_order == [Recent, Tags, Favorites, Locations, Network]);
+    saved_settings_match(&ws, cx, |s| s.sidebar_order == [Cloud, Recent, Tags, Favorites, Locations, Network]);
 }
 
 #[gpui_kit::test]
@@ -199,7 +200,7 @@ fn t19_order_and_collapsed_sections_survive_a_restart(cx: &mut TestAppContext) {
     heading_menu(&ws, vcx, Locations, "Move Up");
     click(&ws, vcx, "sidebar-heading-Network".into());
     saved_settings_match(&ws, vcx, |s| {
-        s.sidebar_order == [Favorites, Recent, Locations, Tags, Network] && s.sidebar_collapsed == [Network]
+        s.sidebar_order == [Favorites, Cloud, Recent, Locations, Tags, Network] && s.sidebar_collapsed == [Network]
     });
 
     let (_ws, cx) = open(cx, &env);
@@ -208,7 +209,7 @@ fn t19_order_and_collapsed_sections_survive_a_restart(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn t19_sections_missing_from_the_stored_order_show_in_default_order_and_unknown_ones_are_ignored(cx: &mut TestAppContext) {
+fn t19_sections_missing_from_the_stored_order_show_after_their_default_predecessor_and_unknown_ones_are_ignored(cx: &mut TestAppContext) {
     let env = Env::new(&[]);
     std::fs::write(
         env.root.join("data/settings.json"),
@@ -218,6 +219,48 @@ fn t19_sections_missing_from_the_stored_order_show_in_default_order_and_unknown_
     let (_ws, cx) = open(cx, &env);
 
     assert!(cx.read(|cx| cx.global::<Settings>().light_theme), "an unknown section does not break the file");
-    assert_eq!(shown_sections(cx), [Network, Tags, Favorites, Recent, Locations]);
+    // Favorites has no predecessor, so it goes first; Recent follows (hidden) Cloud; Locations follows Tags.
+    assert_eq!(shown_sections(cx), [Favorites, Recent, Network, Tags, Locations]);
     assert_eq!(heading_label(cx, Tags), label_section_heading(Tags, true));
+}
+
+#[gpui_kit::test]
+fn t251_cloud_section_lists_the_cloud_drives_and_a_click_opens_one(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    // An order saved by 0.1.0, which had no CLOUD section.
+    std::fs::write(env.root.join("data/settings.json"), r#"{"sidebar_order":["favorites","recent","tags","locations","network"]}"#)
+        .unwrap();
+    let storage = env.root.join("home/Library/CloudStorage");
+    let drive = storage.join("GoogleDrive-a@example.com");
+    std::fs::create_dir_all(&drive).unwrap();
+    std::fs::create_dir_all(storage.join("Dropbox")).unwrap();
+    let (ws, cx) = open(cx, &env);
+    // Plain divs are not test-observed: find the rows by debug selector (`debug_bounds` wants 'static).
+    let bounds = |cx: &mut VisualTestContext, path: &std::path::Path| {
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.debug_bounds(format!("cloud-{}", path.display()).leak())
+    };
+    settle_until(&ws, cx, "the cloud drives are listed", |cx| bounds(cx, &drive).is_some());
+
+    assert_eq!(shown_sections(cx), [Favorites, Cloud, Recent, Tags, Locations, Network]);
+    assert!(bounds(cx, &storage.join("Dropbox")).is_some());
+
+    let row = bounds(cx, &drive).expect("Google Drive row");
+    cx.simulate_click(row.center(), Modifiers::none());
+    settle_until(&ws, cx, "the drive opens", |cx| ws.read_with(cx, |w, _| w.tab().location == drive));
+}
+
+#[gpui_kit::test]
+fn t251_cloud_section_is_hidden_without_cloud_drives(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    std::fs::create_dir_all(env.root.join("home/Library/CloudStorage/Dropbox")).unwrap();
+    let (ws, cx) = open(cx, &env);
+    settle_until(&ws, cx, "the drive is listed", |cx| heading(cx, Cloud).is_some());
+    // The drive was disconnected: the next refresh finds none.
+    ws.update(cx, |w, cx| {
+        w.clouds.clear();
+        cx.notify();
+    });
+    settle(&ws, cx);
+    assert!(heading(cx, Cloud).is_none(), "an empty Cloud section is hidden");
 }
