@@ -366,7 +366,7 @@ fn click_entry(w: &mut Workspace, ix: usize, path: &Path, ev: &ClickEvent, windo
     *w.tab_mut() = t;
     if open {
         if let Some(e) = entry {
-            w.open_entry(&e, cx);
+            w.open_entry(&e, window, cx);
         }
     } else if w.tab().view == ViewMode::Columns {
         w.refresh_visible(cx);

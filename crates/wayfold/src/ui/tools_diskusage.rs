@@ -268,7 +268,6 @@ impl Render for DiskUsageView {
             &SIZE_MODES,
             self.allocated,
             |_| false,
-            cx,
             cx.listener(|v, on: &bool, _, cx| {
                 v.allocated = *on;
                 cx.notify();

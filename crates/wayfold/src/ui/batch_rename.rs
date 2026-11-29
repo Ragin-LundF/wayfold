@@ -178,10 +178,12 @@ impl Render for BatchRenameView {
         let blocked = self.rows.iter().filter(|r| r.problem.is_some()).count();
         let case_button =
             |id: &'static str, label: &'static str, rule: Option<CaseRule>, current: Option<CaseRule>, cx: &mut Context<Self>| {
-                Button::new(id).small().label(label).selected(current == rule).on_click(cx.listener(move |v, _, _, cx| {
-                    v.case = rule;
-                    v.replan(cx);
-                }))
+                Button::new(id).small().label(label).selected(current == rule).when(current == rule, |b| b.primary()).on_click(cx.listener(
+                    move |v, _, _, cx| {
+                        v.case = rule;
+                        v.replan(cx);
+                    },
+                ))
             };
         let current_case = self.case;
         v_flex()

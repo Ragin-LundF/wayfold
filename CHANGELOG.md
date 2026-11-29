@@ -2,6 +2,13 @@
 
 All notable changes to WayFold are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 0.3.0 - 2026-11-29
+
+### Changed
+- Double-clicking an archive (ZIP, TAR, GZ, ZST, 7z, RAR), or opening it with ⌘O, shows WayFold's Extract dialog. Before, macOS's Archive Utility unpacked it and opened a Finder window.
+- The selected option in choice buttons is now a filled blue button and easier to see: the archive format in Compress, the case options in Batch Rename, the search method, the copy direction in Compare, and the choices in Settings, Compare and Disk Usage.
+- Main dialog buttons such as Extract, Create and Rename are blue too. Before, they were almost white.
+
 ## 0.2.0 - 2026-11-29
 
 ### Added

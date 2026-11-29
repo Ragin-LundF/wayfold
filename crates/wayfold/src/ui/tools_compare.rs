@@ -159,12 +159,16 @@ impl CompareView {
             Some(s) => s.size.map(format_size).unwrap_or_else(|| "?".into()),
         };
         let dir_button = |id: &'static str, label: &'static str, d: Direction, cx: &mut Context<Self>| {
-            Button::new((id, ix)).xsmall().label(label).selected(*dir == d).disabled(!row.allows(d)).on_click(cx.listener(
-                move |v, _, _, cx| {
+            Button::new((id, ix))
+                .xsmall()
+                .label(label)
+                .selected(*dir == d)
+                .when(*dir == d, |b| b.primary())
+                .disabled(!row.allows(d))
+                .on_click(cx.listener(move |v, _, _, cx| {
                     v.rows[ix].1 = d;
                     cx.notify();
-                },
-            ))
+                }))
         };
         h_flex()
             .id(("cmp-row", ix))
@@ -250,7 +254,6 @@ impl Render for CompareView {
             &MODES,
             self.mode,
             |_| running,
-            cx,
             cx.listener(|v, m: &CompareMode, _, cx| {
                 v.mode = *m;
                 cx.notify();

@@ -35,3 +35,19 @@ fn u15_theme_toggle_switches_mode_and_persists_settings(cx: &mut TestAppContext)
     let (_reopened, cx) = open(cx, &env);
     assert!(light_theme(cx));
 }
+
+/// Primary buttons (and the selected option of a choice row) use the accent blue in both themes.
+#[gpui_kit::test]
+fn primary_buttons_use_the_accent_color(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (_ws, cx) = open(cx, &env);
+    for _ in 0..2 {
+        let (accent, button, selected) = cx.update(|_, cx| {
+            let t = cx.theme();
+            (crate::ui::theme::palette(cx).accent, t.tokens.button_primary.color, t.tokens.button_primary_active.color)
+        });
+        assert_eq!(button, accent);
+        assert_eq!(selected.h, accent.h, "selected primary keeps the accent hue");
+        cx.dispatch_action(ToggleTheme);
+    }
+}

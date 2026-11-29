@@ -98,6 +98,13 @@ pub fn apply(cx: &mut App) {
         t.primary = p.accent;
         t.primary_hover = p.accent.opacity(0.85);
         t.primary_active = p.accent.opacity(0.75);
+        // Buttons read their own fields, which otherwise keep the stock theme's neutral primary.
+        t.button_primary = t.primary;
+        t.button_primary_hover = t.primary_hover;
+        t.button_primary_active = t.primary_active;
+        // Canvas on accent: white on the light theme's blue, near-black on the dark theme's light blue.
+        t.primary_foreground = p.canvas;
+        t.button_primary_foreground = p.canvas;
         t.ring = p.accent;
         t.popover = p.panel;
         t.popover_foreground = p.text;

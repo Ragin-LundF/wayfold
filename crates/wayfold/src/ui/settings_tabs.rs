@@ -88,7 +88,7 @@ fn hint(text: impl Into<SharedString>, cx: &App) -> Div {
 /// the answer of the last folder check, made by the dialog whenever the text changes.
 pub(crate) fn start_section(input: &Entity<InputState>, missing: bool, cx: &App) -> impl IntoElement {
     let mode = cx.global::<Settings>().start;
-    let modes = segmented("settings-start", &START_MODES, mode, |_| false, cx, |m, _, cx| Settings::update(cx, |s| s.start = *m));
+    let modes = segmented("settings-start", &START_MODES, mode, |_| false, |m, _, cx| Settings::update(cx, |s| s.start = *m));
     let input = input.clone();
     section(LABEL_START, true, cx).child(group(LABEL_START, modes)).when(mode == StartMode::Folder, |d| {
         d.child(
@@ -126,7 +126,6 @@ pub(crate) fn browser_tab(cx: &App) -> Vec<AnyElement> {
         &FOLDER_CLICKS,
         settings.folder_click,
         |_| false,
-        cx,
         |click, _, cx| Settings::update(cx, |s| s.folder_click = *click),
     );
     let size_base = segmented(
@@ -134,7 +133,6 @@ pub(crate) fn browser_tab(cx: &App) -> Vec<AnyElement> {
         &SIZE_BASES,
         settings.size_base,
         |_| false,
-        cx,
         |base, _, cx| Settings::update(cx, |s| s.size_base = *base),
     );
     vec![
@@ -241,7 +239,6 @@ pub(crate) fn compression_tab(cx: &App) -> Vec<AnyElement> {
         &ARCHIVE_DESTINATIONS,
         archive_to,
         |_| false,
-        cx,
         |d, _, cx| Settings::update(cx, |s| s.archive_destination = *d),
     );
     let extract = segmented(
@@ -249,7 +246,6 @@ pub(crate) fn compression_tab(cx: &App) -> Vec<AnyElement> {
         &EXTRACT_DESTINATIONS,
         extract_to,
         |_| false,
-        cx,
         |d, _, cx| Settings::update(cx, |s| s.extract_destination = *d),
     );
     vec![
@@ -295,7 +291,6 @@ pub(crate) fn appearance_tab(cx: &App) -> Vec<AnyElement> {
         &THEMES,
         settings.light_theme,
         |_| false,
-        cx,
         |light, _, cx| {
             Settings::update(cx, |s| s.light_theme = *light);
             theme::apply(cx);
@@ -306,7 +301,6 @@ pub(crate) fn appearance_tab(cx: &App) -> Vec<AnyElement> {
         &UI_SIZES,
         settings.ui_size,
         |_| false,
-        cx,
         |size, _, cx| {
             Settings::update(cx, |s| s.ui_size = *size);
             theme::apply(cx);

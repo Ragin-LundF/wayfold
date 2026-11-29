@@ -130,12 +130,15 @@ pub fn open_search_dialog(w: &mut Workspace, window: &mut Window, cx: &mut Conte
                 "Search method",
                 h_flex().flex_wrap().gap_2().children(Scope::ALL.iter().map(|s| {
                     let (s, scope) = (*s, scope.clone());
-                    Button::new(SharedString::from(format!("scope-{s:?}"))).small().label(s.label()).selected(current == s).on_click(
-                        move |_, window, _| {
+                    Button::new(SharedString::from(format!("scope-{s:?}")))
+                        .small()
+                        .label(s.label())
+                        .selected(current == s)
+                        .when(current == s, |b| b.primary())
+                        .on_click(move |_, window, _| {
                             scope.set(s);
                             window.refresh();
-                        },
-                    )
+                        })
                 })),
             ))
             .when(current == Scope::Content, |d| {
@@ -481,7 +484,7 @@ pub fn render_results(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> 
                         )
                         .child(div().w(px(90.)).text_color(p.muted).child(size_text(w, e)))
                         .child(div().w(px(130.)).text_color(p.muted).child(format_time(e.modified)))
-                        .on_click(cx.listener(move |w, ev: &ClickEvent, _, cx| {
+                        .on_click(cx.listener(move |w, ev: &ClickEvent, window, cx| {
                             w.active_pane = ix;
                             if ev.click_count() == 2 {
                                 // Open reveals the item in its folder, or opens the file.
@@ -489,7 +492,7 @@ pub fn render_results(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> 
                                     w.search.clear();
                                     w.navigate(entry.path.clone(), cx);
                                 } else {
-                                    w.open_entry(&entry, cx);
+                                    w.open_entry(&entry, window, cx);
                                 }
                             } else {
                                 w.tab_mut().select_only(&path);

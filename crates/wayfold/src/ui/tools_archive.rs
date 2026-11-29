@@ -448,12 +448,16 @@ impl Render for CreateArchiveView {
             .gap_2()
             .child(field("Archive name", Input::new(&self.name).disabled(running)))
             .child(h_flex().gap_2().children(ArchiveFormat::CREATE.into_iter().map(|f| {
-                Button::new(f.label()).small().label(f.label()).selected(current == f).disabled(running).on_click(cx.listener(
-                    move |v, _, _, cx| {
+                Button::new(f.label())
+                    .small()
+                    .label(f.label())
+                    .selected(current == f)
+                    .when(current == f, |b| b.primary())
+                    .disabled(running)
+                    .on_click(cx.listener(move |v, _, _, cx| {
                         v.format = f;
                         cx.notify();
-                    },
-                ))
+                    }))
             })))
             .map(|d| match &self.ask {
                 Some(f) => d.child(f.clone()),

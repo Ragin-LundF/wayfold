@@ -838,10 +838,13 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Open a folder entry or a file with the default application (F05).
-    pub fn open_entry(&mut self, e: &Entry, cx: &mut Context<Self>) {
+    /// Open a folder entry or a file with the default application (F05). Archives open the
+    /// Extract dialog: Archive Utility would unpack them and reveal the result in Finder.
+    pub fn open_entry(&mut self, e: &Entry, window: &mut Window, cx: &mut Context<Self>) {
         if e.is_dir() {
             self.navigate(e.path.clone(), cx);
+        } else if wayfold_core::archive::ArchiveFormat::detect(&e.path).is_some() {
+            crate::ui::tools::open_extract_dialog(self, e.path.clone(), window, cx);
         } else {
             let path = e.path.clone();
             self.pool_for(&path).execute(move || {
@@ -1081,9 +1084,9 @@ impl Workspace {
         .on_action(cx.listener(|w, _: &ExtendPageUp, _, cx| w.move_page(false, true, cx)))
         .on_action(cx.listener(|w, _: &SelectLeft, _, cx| w.horizontal_move(-1, cx)))
         .on_action(cx.listener(|w, _: &SelectRight, _, cx| w.horizontal_move(1, cx)))
-        .on_action(cx.listener(|w, _: &OpenItems, _, cx| {
+        .on_action(cx.listener(|w, _: &OpenItems, window, cx| {
             for e in w.selected_entries() {
-                w.open_entry(&e, cx);
+                w.open_entry(&e, window, cx);
             }
         }))
         .on_action(cx.listener(|w, _: &OpenInNewTab, _, cx| w.open_in_new_tab(cx)))

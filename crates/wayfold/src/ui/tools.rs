@@ -86,9 +86,14 @@ pub fn open_extract_archive(w: &mut Workspace, window: &mut Window, cx: &mut Con
         w.notify_status("Select a ZIP, TAR, GZ, ZST, 7z or RAR archive to extract", cx);
         return;
     };
-    let dest_dir = target_dir(w, &archive.path);
+    open_extract_dialog(w, archive.path, window, cx);
+}
+
+/// The Extract dialog for `archive`; also what opening an archive does.
+pub fn open_extract_dialog(w: &mut Workspace, archive: PathBuf, window: &mut Window, cx: &mut Context<Workspace>) {
+    let dest_dir = target_dir(w, &archive);
     let workspace = cx.entity().downgrade();
-    let view = cx.new(|cx| ExtractArchiveView::new(archive.path, dest_dir, workspace, window, cx));
+    let view = cx.new(|cx| ExtractArchiveView::new(archive, dest_dir, workspace, window, cx));
     let child = view.clone();
     window.open_dialog(cx, move |dialog, _, _| dialog.title("Extract Archive").w(px(820.)).overlay_closable(false).child(child.clone()));
     let own = window.focused(cx);

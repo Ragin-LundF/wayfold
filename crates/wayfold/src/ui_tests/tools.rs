@@ -1,6 +1,6 @@
 //! Tools dialogs: shared segmented mode control (T-210) and aligned result tables (T-207).
 
-use super::harness::{Env, open, settle_until};
+use super::harness::{Env, dialog_open, open, settle_until};
 use crate::ui::tools_compare::CompareView;
 use crate::ui::tools_diskusage::DiskUsageView;
 use crate::ui::workspace::Workspace;
@@ -156,4 +156,16 @@ fn compare_mode_is_locked_while_a_scan_runs(cx: &mut TestAppContext) {
     cx.update(|window, cx| window.click("mode-cs", cx));
     assert_eq!(view.read_with(cx, |v, _| v.mode), CompareMode::SizeTime);
     assert_active_segment(cx, "mode-st", "mode-cs");
+}
+
+/// Opening (double-click, Cmd-O) an archive shows the Extract dialog instead of handing it to
+/// Archive Utility, which would unpack it and reveal the result in Finder.
+#[gpui_kit::test]
+fn opening_an_archive_shows_the_extract_dialog(cx: &mut TestAppContext) {
+    let env = Env::new(&["pack.zip"]);
+    let (ws, cx) = open(cx, &env);
+    let entry = wayfold_core::fs::stat_entry(&env.work().join("pack.zip"));
+    ws.update_in(cx, |w, window, cx| w.open_entry(&entry, window, cx));
+    cx.run_until_parked();
+    assert!(dialog_open(cx), "Extract dialog did not open");
 }

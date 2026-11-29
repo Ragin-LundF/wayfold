@@ -6,7 +6,7 @@ use crate::ui::browser::icon;
 use crate::ui::clipboard::ClipMode;
 use crate::ui::theme::palette;
 use crate::ui::workspace::Workspace;
-use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonGroup, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
@@ -73,7 +73,7 @@ pub fn field(label: &'static str, control: impl IntoElement) -> impl IntoElement
 pub type Segment<T> = (&'static str, &'static str, T);
 
 /// Segmented control (D-2): a bordered group of exclusive options on gpui-component's ButtonGroup.
-/// The active segment is accent-tinted with a bold label and a check icon, so the state never rests
+/// The active segment is a primary (filled) button with a bold label and a check icon, so the state never rests
 /// on color alone; ButtonGroup reports it to screen readers as the pressed (toggled) state, and each
 /// segment is a Tab stop with the house focus ring that Space activates (in a dialog, Return stays the
 /// dialog's confirm key).
@@ -82,14 +82,10 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
     options: &[Segment<T>],
     active: T,
     disabled: impl Fn(T) -> bool,
-    cx: &App,
     on_select: impl Fn(&T, &mut Window, &mut App) + 'static,
 ) -> ButtonGroup {
-    let p = palette(cx);
     let on_select = Rc::new(on_select);
     debug_assert_eq!(options.iter().filter(|o| o.2 == active).count(), 1, "segmented {id}: exactly one option must be active");
-    // A selected button never shows hover, so the tint needs no hover color; `active` is its fill.
-    let tint = ButtonCustomVariant::new(cx).color(p.accent).foreground(p.text).active(p.accent.opacity(0.22));
     ButtonGroup::new(id).children(options.iter().map(|&(seg_id, label, value)| {
         let on_select = on_select.clone();
         let on = value == active;
@@ -102,7 +98,7 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
             .disabled(disabled(value))
             .icon(check)
             // Button draws a border only for the default variant or `outline()`; the outline keeps the group's frame.
-            .when(on, |b| b.custom(tint).outline().font_weight(FontWeight::BOLD))
+            .when(on, |b| b.primary().font_weight(FontWeight::BOLD))
             .on_click(move |_, window, cx| on_select(&value, window, cx))
     }))
 }
