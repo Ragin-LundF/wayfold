@@ -1,6 +1,7 @@
 //! Headless UI tests (spec 07). Each test builds an isolated `harness::Env` first.
 
 mod a11y;
+mod about;
 mod all_actions;
 mod all_sizes;
 mod clipboard;

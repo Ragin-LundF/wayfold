@@ -57,6 +57,8 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>NSDownloadsFolderUsageDescription</key><string>WayFold shows and manages the files you browse to.</string>
   <key>NSRemovableVolumesUsageDescription</key><string>WayFold shows and manages files on removable drives.</string>
   <key>NSNetworkVolumesUsageDescription</key><string>WayFold shows and manages files on network volumes.</string>
+  <!-- macOS refuses Move to Trash for some iCloud Desktop items; WayFold then asks Finder (ops/trash.rs). -->
+  <key>NSAppleEventsUsageDescription</key><string>WayFold asks Finder to move items to the Trash when macOS does not let it do so itself, so "Put Back" keeps working.</string>
   <key>NSLocalNetworkUsageDescription</key><string>WayFold finds file servers on your network, such as a NAS, and shows them in the sidebar.</string>
   <key>NSBonjourServices</key>
   <array>
@@ -69,6 +71,8 @@ cat > "$app/Contents/Info.plist" <<EOF
 EOF
 
 plutil -lint "$app/Contents/Info.plist" >/dev/null
+# No hardened runtime: with `--options runtime` (notarization) the Finder trash fallback needs the
+# com.apple.security.automation.apple-events entitlement, or macOS never shows its Automation prompt.
 identity="${WAYFOLD_SIGN_IDENTITY:-WayFold Local Signing}"
 ids="$(security find-identity -v -p codesigning)"
 if grep -qF "\"$identity\"" <<<"$ids"; then

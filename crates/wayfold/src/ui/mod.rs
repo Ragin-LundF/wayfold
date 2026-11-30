@@ -1,5 +1,6 @@
 //! GPUI rendering of the workspace. Render functions read state and never perform I/O.
 
+pub mod about;
 pub mod all_sizes;
 pub mod batch_rename;
 pub mod browser;

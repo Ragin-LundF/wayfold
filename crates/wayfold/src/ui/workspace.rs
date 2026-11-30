@@ -1236,6 +1236,7 @@ impl Workspace {
         .on_action(cx.listener(|w, _: &ToggleKindColumn, _, cx| w.toggle_column("Kind", cx)))
         .on_action(cx.listener(|w, _: &ToggleModifiedColumn, _, cx| w.toggle_column("Modified", cx)))
         .on_action(cx.listener(|w, _: &OpenSettings, window, cx| crate::ui::settings::open_settings(w, window, cx)))
+        .on_action(cx.listener(|_, _: &About, window, cx| crate::ui::about::open_about(window, cx)))
         .on_action(cx.listener(|_, _: &ToggleShellIntegration, window, cx| {
             Settings::update(cx, |s| s.shell_integration = !s.shell_integration);
             let on = cx.global::<Settings>().shell_integration;

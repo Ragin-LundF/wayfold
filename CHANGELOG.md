@@ -2,6 +2,14 @@
 
 All notable changes to WayFold are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 0.6.0 - 2026-11-30
+
+### Added
+- **About WayFold** in the WayFold menu shows the version you have and links to the project on GitHub.
+
+### Fixed
+- **Move to Trash works on an iCloud-synced Desktop or Documents folder.** macOS refused it for files made by other apps (for example screenshots), even with Full Disk Access. WayFold then asks Finder to move them, so "Put Back" and Undo both work. The first time, macOS asks whether WayFold may control Finder.
+
 ## 0.5.0 - 2026-11-30
 
 ### Added

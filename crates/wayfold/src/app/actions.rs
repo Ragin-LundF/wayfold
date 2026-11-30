@@ -131,6 +131,7 @@ actions!(
         // App
         ToggleTheme,
         ToggleShellIntegration,
+        About,
         OpenSettings,
         ShowShortcuts,
         Quit,
@@ -286,7 +287,13 @@ pub fn set_menus(cx: &mut App) {
     cx.set_menus(vec![
         Menu {
             name: "WayFold".into(),
-            items: vec![MenuItem::action("Settings…", OpenSettings), MenuItem::separator(), MenuItem::action("Quit WayFold", Quit)],
+            items: vec![
+                MenuItem::action("About WayFold", About),
+                MenuItem::separator(),
+                MenuItem::action("Settings…", OpenSettings),
+                MenuItem::separator(),
+                MenuItem::action("Quit WayFold", Quit),
+            ],
             disabled: false,
         },
         Menu {
@@ -485,6 +492,7 @@ pub fn palette_commands() -> Vec<(&'static str, Box<dyn gpui_kit::Action>)> {
         ("Create Archive…", Box::new(CreateArchive)),
         ("Extract Archive…", Box::new(ExtractArchive)),
         ("Refresh", Box::new(Refresh)),
+        ("About WayFold", Box::new(About)),
         ("Settings…", Box::new(OpenSettings)),
         ("Keyboard Shortcuts", Box::new(ShowShortcuts)),
         ("Toggle Light/Dark Theme", Box::new(ToggleTheme)),

@@ -266,7 +266,7 @@ fn test_fda() -> std::sync::MutexGuard<'static, Option<TestFda>> {
 }
 
 /// Test seam: while on, FDA reads as not granted, there is no app bundle, and the openers below only
-/// record (see `test_fda_opened`): nothing opens System Settings, reveals in Finder or relaunches.
+/// record (see `test_fda_opened`): nothing opens System Settings or a web page, reveals in Finder or relaunches.
 pub fn use_test_fda(on: bool) {
     *test_fda() = on.then(TestFda::default);
 }
@@ -322,6 +322,11 @@ pub fn own_app_bundle() -> Option<PathBuf> {
 /// Opens System Settings at Full Disk Access.
 pub fn open_full_disk_access_settings() -> io::Result<()> {
     fda_open(&[FULL_DISK_ACCESS_URL.as_ref()], format!("open {FULL_DISK_ACCESS_URL}"))
+}
+
+/// Opens an https `url` in the default browser. Pass only fixed URLs: `open` takes a leading `-` as an option.
+pub fn open_web_page(url: &str) -> io::Result<()> {
+    fda_open(&[url.as_ref()], format!("open {url}"))
 }
 
 /// Selects `path` in a Finder window.
