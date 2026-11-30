@@ -623,6 +623,7 @@ fn render_status(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement
         .border_color(p.line)
         .child(div().text_color(p.muted).child(SharedString::from(info)))
         .when_some(w.status.clone(), |d, s| d.child(div().ml_3().text_color(p.text).truncate().child(s)))
+        .when(crate::ui::fda::status_offers(w, cx), |d| d.child(crate::ui::fda::grant_button("status-fda").ghost().small().h(px(STATUS_H))))
         .child(div().flex_1())
         .when_some(w.clipboard.as_ref(), |d, c| {
             d.child(

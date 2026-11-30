@@ -13,7 +13,7 @@ use crate::ui::workspace::Workspace;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
-use gpui_kit::{Entity, Focusable as _, Hsla, ScrollDelta, ScrollEvent, SharedString, TestAppContext, VisualTestContext, point, px, rgb};
+use gpui_kit::{Entity, Focusable as _, Hsla, SharedString, TestAppContext, VisualTestContext, px, rgb};
 use std::path::{Path, PathBuf};
 use wayfold_core::terminal::{CellStyle, FollowMode, PromptState, SnapshotCell};
 
@@ -381,12 +381,17 @@ fn t10_settings_toggle_palette_and_header_button_agree(cx: &mut TestAppContext) 
     assert!(header_offers(cx, "Turn on folder sync"));
 
     cx.dispatch_action(crate::app::actions::OpenSettings);
-    // The Terminal section sits below the fold of the General tab in the test window.
-    let over_general = cx.update(|window, cx| {
+    // The Terminal section sits below the fold of the General tab; tabbing to it scrolls it into view.
+    let mut presses = 0;
+    while cx.update(|window, cx| {
         window.render_frame(cx);
-        window.find("settings-network-devices").bounds().center()
-    });
-    cx.simulate_event(ScrollEvent { position: over_general, delta: ScrollDelta::Pixels(point(px(0.), px(-1000.))), ..Default::default() });
+        window.find("settings-shell-integration").focused()
+    }) != Some(true)
+    {
+        assert!(presses < 40, "Tab never reached the shell-integration checkbox");
+        keys(&ws, cx, "tab");
+        presses += 1;
+    }
     cx.update(|window, cx| {
         window.render_frame(cx);
         window.click("settings-shell-integration", cx);

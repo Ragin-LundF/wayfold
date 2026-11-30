@@ -268,6 +268,32 @@ pub(crate) fn terminal_section(shells: Option<&[PathBuf]>, cx: &App) -> impl Int
         .child(hint("Used by new terminal sessions.", cx))
 }
 
+/// General tab (FDA-4): whether WayFold has Full Disk Access, as of the last check (opening the
+/// dialog, showing General, window activation).
+pub(crate) fn full_disk_access_section(cx: &App) -> impl IntoElement {
+    let state = if crate::ui::fda::granted(cx) { "Granted" } else { "Not granted" };
+    section("Full Disk Access", false, cx)
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div().id("settings-fda-state").text_sm().aria_label(format!("Full Disk Access: {state}")).child(state).test_support(),
+                )
+                .child(
+                    Button::new("settings-fda-open")
+                        .label("Open System Settings")
+                        .accessibility_label("Open System Settings at Full Disk Access")
+                        .on_click(|_, window, cx| {
+                            if let Err(e) = wayfold_core::platform::open_full_disk_access_settings() {
+                                window.push_notification(e.to_string(), cx);
+                            }
+                        }),
+                ),
+        )
+        .child(hint("Needed for protected folders such as Desktop, Documents and Downloads. Reopen WayFold after granting.", cx))
+}
+
 /// FW-09: the apps behind `Open in <Editor>` and `Open in <Terminal>`; "None" hides the command.
 pub(crate) fn external_apps_section(cx: &App) -> impl IntoElement {
     let settings = cx.global::<Settings>();

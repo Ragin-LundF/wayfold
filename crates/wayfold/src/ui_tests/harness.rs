@@ -41,6 +41,9 @@ impl Env {
         wayfold_core::platform::clipboard::use_test_pasteboard(Some(&format!("wayfold-test {}", root.display())));
         wayfold_core::platform::use_test_connect(true);
         wayfold_core::platform::use_test_eject(true);
+        wayfold_core::platform::use_test_fda(true);
+        // Granted, so permission errors in other tests stay plain errors; the FDA tests script it off.
+        wayfold_core::platform::script_test_fda(true, None);
         Self { _tmp: tmp, root, _guard: guard }
     }
 
@@ -56,6 +59,7 @@ impl Drop for Env {
         wayfold_core::platform::clipboard::use_test_pasteboard(None);
         wayfold_core::platform::use_test_connect(false);
         wayfold_core::platform::use_test_eject(false);
+        wayfold_core::platform::use_test_fda(false);
         crate::ui::network::clear_test_discovery();
     }
 }

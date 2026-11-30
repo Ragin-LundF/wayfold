@@ -229,6 +229,8 @@ pub struct Workspace {
     pub(crate) terminal_badge: Option<StatusBadge>,
     type_buffer: (String, Instant),
     pub status: Option<SharedString>,
+    /// The status text that carries the "Grant Full Disk Access…" button (FDA-2); any other status hides it.
+    pub(crate) status_fda: Option<SharedString>,
     pub(crate) watched: HashSet<PathBuf>,
     pub(crate) folder_watch: crate::ui::folder_watch::FolderWatch,
     pub(crate) expand_all: crate::ui::expand_all::ExpandAll,
@@ -410,6 +412,7 @@ impl Workspace {
             terminal_badge: None,
             type_buffer: (String::new(), Instant::now()),
             status: None,
+            status_fda: None,
             watched: HashSet::new(),
             folder_watch: Default::default(),
             expand_all: Default::default(),
@@ -447,6 +450,7 @@ impl Workspace {
             // External clipboard, mounted volumes and folders may change while the app is inactive.
             if window.is_window_active() {
                 crate::ui::windows::remember_active(cx);
+                crate::ui::fda::recheck(cx);
                 w.check_modified(true, cx);
                 cx.notify();
             }
@@ -677,9 +681,13 @@ impl Workspace {
             let (error, modified) = done_rx.recv().await.unwrap_or_default();
             this.update(cx, |w, cx| {
                 w.cache.set_modified(&path, generation, modified);
+                let denied = error.as_deref().is_some_and(wayfold_core::platform::is_permission_error);
                 // Only the watches follow a pruned folder here; a full `refresh_visible` per finished listing costs too much.
-                if w.cache.finish(&path, generation, error) && w.reconcile_tabs(&path) {
-                    w.update_watches(&w.visible_dirs());
+                if w.cache.finish(&path, generation, error) {
+                    crate::ui::fda::offer(w, denied, cx);
+                    if w.reconcile_tabs(&path) {
+                        w.update_watches(&w.visible_dirs());
+                    }
                 }
                 w.continue_expand_all(cx);
                 w.sync_all_sizes(cx);

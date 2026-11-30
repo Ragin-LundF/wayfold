@@ -84,14 +84,7 @@ pub(crate) fn use_test_handler_io(io: Option<HandlerIo>) {
     TEST_IO.with(|t| *t.borrow_mut() = io);
 }
 
-/// The .app that contains `exe` (…/WayFold.app/Contents/MacOS/WayFold).
-pub(crate) fn bundle_of(exe: &Path) -> Option<PathBuf> {
-    let macos = exe.parent()?;
-    let contents = macos.parent()?;
-    let app = contents.parent()?;
-    let in_bundle = macos.file_name()? == "MacOS" && contents.file_name()? == "Contents" && app.extension()? == "app";
-    in_bundle.then(|| app.to_path_buf())
-}
+pub(crate) use wayfold_core::platform::bundle_of;
 
 /// Display name of the `NSFileViewer` app: unset is Finder; else the installed bundle's file stem,
 /// e.g. `Path Finder`, or the bundle id itself when that app is not installed.
@@ -257,6 +250,7 @@ pub fn open_settings(w: &mut Workspace, window: &mut Window, cx: &mut Context<Wo
     let start_text = cx.global::<Settings>().start_folder.clone();
     let start_input = cx.new(|cx| InputState::new(window, cx).default_value(start_text.clone()));
     let home = w.home.clone();
+    crate::ui::fda::recheck(cx);
     let view = cx.new(|cx| {
         // Observed, not subscribed: the folder picker sets the text without an input event.
         let start_observe = cx.observe(&start_input, |v: &mut SettingsView, _, cx| v.on_start_text(cx));
@@ -307,6 +301,9 @@ pub fn open_settings(w: &mut Workspace, window: &mut Window, cx: &mut Context<Wo
 impl SettingsView {
     fn select(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         self.tab = tab;
+        if tab == SettingsTab::General {
+            crate::ui::fda::recheck(cx);
+        }
         cx.set_global(LastTab(tab));
         cx.notify();
     }
@@ -497,6 +494,7 @@ impl Render for SettingsView {
                     settings_tabs::external_apps_section(cx).into_any_element(),
                     settings_tabs::terminal_section(self.shells.as_deref(), cx).into_any_element(),
                     settings_tabs::key_preset_section(cx).into_any_element(),
+                    settings_tabs::full_disk_access_section(cx).into_any_element(),
                 ];
                 sections.extend(settings_tabs::keymap_notice(cx));
                 sections

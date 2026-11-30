@@ -59,7 +59,7 @@ impl Workspace {
         self.with_main_window(cx, |window, cx| window.remove_notification::<UndoToast>(cx));
     }
 
-    fn with_main_window(&self, cx: &mut Context<Self>, f: impl FnOnce(&mut Window, &mut App) + 'static) {
+    pub(crate) fn with_main_window(&self, cx: &mut Context<Self>, f: impl FnOnce(&mut Window, &mut App) + 'static) {
         let handle = self.main_window;
         cx.defer(move |cx| {
             handle.update(cx, |_, window, cx| f(window, cx)).ok();
