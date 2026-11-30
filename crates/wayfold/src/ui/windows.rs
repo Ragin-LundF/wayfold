@@ -40,8 +40,9 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
-/// Writes the shared prefs and the primary window's session on this thread.
+/// Writes the shared prefs, the primary window's session and the folder history on this thread.
 pub(crate) fn save_now(cx: &App) {
+    crate::ui::folder_history::save_now(cx);
     let Some(prefs) = cx.try_global::<Prefs>() else { return };
     let session = main_workspaces(cx).iter().find_map(|w| w.read(cx).session());
     save_job(prefs, session)();

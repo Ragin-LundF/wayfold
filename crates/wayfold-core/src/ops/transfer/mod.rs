@@ -21,6 +21,26 @@ pub struct TransferRequest {
     pub mode: TransferMode,
     pub sources: Vec<PathBuf>,
     pub dest_dir: PathBuf,
+    pub verify: Verify,
+}
+
+/// Check of each copied target before the transfer reports it done (and before a move deletes its source).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verify {
+    #[default]
+    Off,
+    /// Every copied file has the size the source had.
+    Size,
+    /// Every copied file has the source's BLAKE3 hash. A pause takes effect after the file being hashed.
+    Checksum,
+}
+
+/// A copied target that failed verification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VerifyProblem {
+    Missing(PathBuf),
+    Mismatch(PathBuf),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,8 +69,15 @@ pub enum ConflictAction {
     KeepBoth,
     /// The existing target goes to the trash, never deleted permanently.
     Replace,
+    /// Folder on folder only: the source's items go into the existing folder. Clashing items
+    /// inside raise their own conflicts; clashing subfolders are merged without asking. A move
+    /// removes the source folders it emptied. Answered for any other conflict, it skips the item.
+    Merge,
 }
 
+/// `apply_to_remaining` with Merge answers every later folder-on-folder conflict with Merge and
+/// still asks about the others. With any other action it answers every later conflict, except
+/// folder-on-folder ones once a Merge applies to them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConflictResolution {
     pub action: ConflictAction,
@@ -82,6 +109,9 @@ pub enum TransferEvent {
     Moved(Vec<PathBuf>),
     /// Same-volume moves that can be undone, sent before the final state.
     Undo(UndoAction),
+    /// Only when at least one copy was verified, sent before the final state: empty means every
+    /// verified copy matched its source.
+    Verified(Vec<VerifyProblem>),
 }
 
 pub struct TransferHandle {
@@ -98,7 +128,11 @@ impl TransferHandle {
         self.ctl.set(|c| c.paused = false);
     }
     pub fn cancel(&self) {
-        self.ctl.set(|c| c.cancelled = true);
+        // The token is set under the lock, so a worker that sees it sees `cancelled` too.
+        self.ctl.set(|c| {
+            c.cancelled = true;
+            self.ctl.cancel.cancel();
+        });
     }
     /// Answer the pending `Conflict` event.
     pub fn resolve(&self, resolution: ConflictResolution) {
@@ -108,6 +142,7 @@ impl TransferHandle {
 
 thread_local! {
     static SLOW_TEST_TRANSFERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_BEFORE_VERIFY: std::cell::Cell<Option<fn(&std::path::Path)>> = const { std::cell::Cell::new(None) };
 }
 
 /// Test seam: transfers started on this thread from now on copy in 4 KiB steps with a pause after
@@ -117,6 +152,13 @@ pub fn slow_test_transfers(on: bool) {
     SLOW_TEST_TRANSFERS.set(on);
 }
 
+/// Test seam: transfers started on this thread from now on run `hook` on each published target
+/// right before it is verified (to force a verify problem); `None` switches back. Only test code calls this.
+#[doc(hidden)]
+pub fn test_before_verify(hook: Option<fn(&std::path::Path)>) {
+    TEST_BEFORE_VERIFY.set(hook);
+}
+
 /// Starts a transfer on the network pool if any path is on a network mount, else the local pool.
 pub fn start_transfer(req: TransferRequest) -> TransferHandle {
     let tuning = if SLOW_TEST_TRANSFERS.get() {
@@ -124,7 +166,7 @@ pub fn start_transfer(req: TransferRequest) -> TransferHandle {
     } else {
         Tuning::default()
     };
-    start_with(req, tuning)
+    start_with(req, Tuning { before_verify: TEST_BEFORE_VERIFY.get(), ..tuning })
 }
 
 /// Internal knobs; tests use them to slow copies down and inject failures.
@@ -140,6 +182,8 @@ pub(crate) struct Tuning {
     pub force_copy: bool,
     /// The next rename into place fails with `EXDEV` (a rename across a firmlink or mount).
     pub exdev_once: std::cell::Cell<bool>,
+    /// Runs on each published target right before it is verified (tests corrupt it here).
+    pub before_verify: Option<fn(&std::path::Path)>,
 }
 
 impl Default for Tuning {
@@ -151,6 +195,7 @@ impl Default for Tuning {
             fail_publish: false,
             force_copy: false,
             exdev_once: Default::default(),
+            before_verify: None,
         }
     }
 }
@@ -178,6 +223,8 @@ struct Ctl {
 struct Control {
     state: Mutex<Ctl>,
     cv: Condvar,
+    /// Set together with `Ctl::cancelled`; stops checksum hashing in the middle of a file.
+    cancel: crate::pool::CancelToken,
 }
 
 impl Control {

@@ -6,7 +6,7 @@ use crate::app::actions::{TogglePreview, ToggleQueue, ToggleSplit};
 use crate::terminal_view::TerminalPanel;
 use crate::ui::pane_resize::{BOTTOM_PANE_MIN_H, MIN_BROWSER_H, SIDEBAR_MAX_W, SIDEBAR_MIN_W};
 use crate::ui::theme::{MIN_LIST_W, PREVIEW_W, QUEUE_H, SIDEBAR_W, STATUS_BAR_H, TERMINAL_H, TOOLBAR_H};
-use crate::ui::workspace::{Prefs, Workspace};
+use crate::ui::workspace::{LIST_COLUMN_MAX_W, LIST_COLUMN_MIN_W, Prefs, Workspace};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     Bounds, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, TestAppContext, VisualTestContext, point, px, size,
@@ -86,6 +86,32 @@ fn max_bottom_h(cx: &mut VisualTestContext) -> f32 {
 fn prefs_without_pane_sizes_load_with_the_old_fixed_sizes() {
     let prefs: Prefs = serde_json::from_str("{}").unwrap();
     assert_eq!((prefs.sidebar_width, prefs.terminal_height, prefs.queue_height, prefs.split_ratio), (SIDEBAR_W, TERMINAL_H, QUEUE_H, 0.5));
+}
+
+#[test]
+fn missing_or_garbled_list_column_widths_load_as_defaults_and_odd_ones_are_clamped() {
+    let widths = |json: &str| serde_json::from_str::<Prefs>(json).unwrap().list_columns;
+    let defaults = Prefs::default().list_columns;
+    assert_eq!(widths("{}"), defaults);
+    assert_eq!(widths(r#"{"list_columns": "wide"}"#), defaults);
+    assert_eq!(widths(r#"{"list_columns": [100, 200]}"#), defaults);
+    assert_eq!(widths(r#"{"list_columns": null}"#), defaults);
+    assert_eq!(widths(r#"{"list_columns": [1, 2000, 120, 160]}"#), [LIST_COLUMN_MIN_W, LIST_COLUMN_MAX_W, 120., 160.]);
+}
+
+#[gpui_kit::test]
+fn a_dragged_list_column_width_survives_a_restart(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    settle(&ws, cx);
+    let default_name_w = Prefs::default().list_columns[0];
+    drag(cx, "th-resize-0-0", |from| point(from.x + px(80.), from.y));
+    let widths = prefs(&ws, cx).list_columns;
+    assert!((widths[0] - (default_name_w + 80.)).abs() < 3., "the Name column grows by the drag: {}", widths[0]);
+    saved(&ws, cx, "column widths saved", |p| p.list_columns == widths);
+
+    let (reopened, cx) = open(cx, &env);
+    assert_eq!(prefs(&reopened, cx).list_columns, widths);
 }
 
 #[gpui_kit::test]

@@ -22,6 +22,16 @@ pub struct FileClipboard {
     pub pasteboard_change: Option<i64>,
 }
 
+impl FileClipboard {
+    /// Status bar chip (FW-07), e.g. "3 items cut · Esc to clear".
+    pub fn chip_label(&self) -> String {
+        let n = self.sources.len();
+        let items = if n == 1 { "item" } else { "items" };
+        let verb = if self.mode == ClipMode::Cut { "cut" } else { "copied" };
+        format!("{n} {items} {verb} · Esc to clear")
+    }
+}
+
 impl Workspace {
     pub fn clip_mode_for(&self, path: &Path) -> Option<ClipMode> {
         self.clipboard.as_ref().filter(|c| c.sources.contains(path)).map(|c| c.mode)

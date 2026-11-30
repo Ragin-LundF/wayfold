@@ -26,6 +26,7 @@ use objc2_foundation::{
     NSNumber, NSString, NSURL, NSURLBookmarkResolutionOptions, NSURLResourceKey, NSURLVolumeIsEjectableKey, NSURLVolumeIsInternalKey,
     NSURLVolumeIsRemovableKey,
 };
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -40,17 +41,38 @@ pub fn utc_offset(unix_secs: i64) -> i64 {
 
 /// Open with the default application (F05) via LaunchServices.
 pub fn open_default(path: &Path) -> io::Result<()> {
-    run_open(&[], path)
+    run_open_args(&["--".as_ref(), path.as_os_str()])
 }
 
 /// Open with a chosen application bundle.
 pub fn open_with(path: &Path, app: &Path) -> io::Result<()> {
-    run_open(&["-a".as_ref(), app.as_os_str()], path)
+    open_in_app(app, &[path.to_path_buf()])
 }
 
-fn run_open(args: &[&std::ffi::OsStr], path: &Path) -> io::Result<()> {
-    let status = Command::new("/usr/bin/open").args(args).arg("--").arg(path).stdin(Stdio::null()).status()?;
-    if status.success() { Ok(()) } else { Err(io::Error::other(format!("open exited with {status}"))) }
+/// Open `paths` together in `app` (FW-09: external editor or terminal app).
+pub fn open_in_app(app: &Path, paths: &[PathBuf]) -> io::Result<()> {
+    run_open_args(&open_in_app_args(app, paths))
+}
+
+/// `open` arguments, one per path: no shell parses them, so spaces and quotes stay literal.
+fn open_in_app_args<'a>(app: &'a Path, paths: &'a [PathBuf]) -> Vec<&'a OsStr> {
+    let mut args = vec!["-a".as_ref(), app.as_os_str(), "--".as_ref()];
+    args.extend(paths.iter().map(|p| p.as_os_str()));
+    args
+}
+
+/// `open` stops option parsing at `--` (getopt), though `man open` does not say so.
+/// A failure carries the first line of `open`'s stderr, e.g. "Unable to find application named …".
+fn run_open_args(args: &[&OsStr]) -> io::Result<()> {
+    let out = Command::new("/usr/bin/open").args(args).stdin(Stdio::null()).output()?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    match stderr.lines().map(str::trim).find(|l| !l.is_empty()) {
+        Some(line) => Err(io::Error::other(line.to_owned())),
+        None => Err(io::Error::other(format!("open exited with {}", out.status))),
+    }
 }
 
 /// Applications registered to open `path`, default first (Open With list).
@@ -257,6 +279,20 @@ mod tests {
         std::os::unix::fs::symlink("orig", t.path().join("link")).unwrap();
         assert_eq!(resolve_original(&t.path().join("link")), Some(t.path().join("orig")));
         assert_eq!(resolve_original(&t.path().join("orig")), None);
+    }
+
+    #[test]
+    fn fw09_open_in_app_passes_each_path_as_one_literal_argument_after_the_options() {
+        let app = Path::new("/Applications/My Editor.app");
+        let paths = [PathBuf::from("/tmp/a b/it's \"quoted\" $HOME.txt"), PathBuf::from("-n looks like a flag")];
+        let args: Vec<&str> = open_in_app_args(app, &paths).iter().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(args, ["-a", "/Applications/My Editor.app", "--", "/tmp/a b/it's \"quoted\" $HOME.txt", "-n looks like a flag"]);
+    }
+
+    #[test]
+    fn fw09_a_missing_app_fails_with_the_reason_open_prints() {
+        let err = open_in_app(Path::new("Wayfold Test No Such App 7f3a"), &[std::env::temp_dir()]).unwrap_err();
+        assert!(err.to_string().contains("Unable to find application"), "{err}");
     }
 
     #[test]

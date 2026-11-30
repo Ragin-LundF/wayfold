@@ -81,6 +81,8 @@ pub fn start_with(cx: &mut TestAppContext, start: Start) -> (Entity<Workspace>, 
         // As `main` does at start; a second `open` in one test stands for the next start.
         let seed_saved = crate::app::settings_model::init(cx);
         cx.set_global(crate::ui::connect::ServerStore(wayfold_core::servers::Servers::load()));
+        crate::ui::folder_history::init(cx);
+        crate::ui::shelf::init(cx);
         crate::app::actions::bind_keys(cx);
         seed_saved
     });

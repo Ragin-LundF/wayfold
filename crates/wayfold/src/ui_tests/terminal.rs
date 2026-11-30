@@ -582,3 +582,20 @@ fn t254_exiting_the_last_shell_hides_the_pane_and_f4_opens_a_fresh_one(cx: &mut 
     assert!(cx.update(|window, cx| panel.focus_handle(cx).is_focused(window)), "the terminal has the keyboard");
     close_terminal(&panel, cx);
 }
+
+#[gpui_kit::test]
+fn t288_tab_and_shift_tab_reach_the_shell_and_focus_stays_in_the_terminal(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, panel, cx) = open_terminal(cx, &env, "Independent");
+    let terminal_focused = |cx: &mut VisualTestContext| cx.update(|window, cx| panel.focus_handle(cx).is_focused(window));
+    assert!(terminal_focused(cx), "the terminal has focus after opening");
+    crate::terminal_view::test_pty::WRITES.lock().unwrap().clear();
+
+    keys(&ws, cx, "tab shift-tab");
+
+    // Cloned first: a failing assert must not poison the lock for the other tests.
+    let writes = crate::terminal_view::test_pty::WRITES.lock().unwrap().clone();
+    assert_eq!(writes, vec![b"\t".to_vec(), b"\x1b[Z".to_vec()]);
+    assert!(terminal_focused(cx), "focus stays in the terminal");
+    close_terminal(&panel, cx);
+}

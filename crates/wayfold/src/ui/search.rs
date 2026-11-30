@@ -4,8 +4,10 @@
 use crate::app::state::TabId;
 use crate::ui::browser::{entry_context_menu, entry_icon, format_time, select_for_context, size_text, tag_dots};
 use crate::ui::fileops::{field, footer};
+use crate::ui::keyboard_menu::{anchor_path, is_anchor, record_row};
 use crate::ui::theme::{PANE_HEADER_H, ROW_H, palette};
 use crate::ui::workspace::{CancelGuard, Workspace};
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Selectable as _, Sizable as _};
@@ -58,6 +60,10 @@ pub struct SearchState {
     pub scope: Scope,
     pub regex: bool,
     pub extensions: String,
+    /// Folder whose files the flat view (FW-21) lists; `None` for any other search.
+    pub flat_root: Option<PathBuf>,
+    /// Bumped whenever `results` changes; keys the preview's selection summary.
+    pub(crate) version: u64,
     task: Option<Task<()>>,
     /// Pool the search stats its hits on; `refresh_results` stats them again there.
     pool: Option<&'static Pool>,
@@ -65,13 +71,38 @@ pub struct SearchState {
 
 impl SearchState {
     pub fn clear(&mut self) {
-        *self =
-            SearchState { scope: self.scope, regex: self.regex, extensions: std::mem::take(&mut self.extensions), ..Default::default() };
+        *self = SearchState {
+            scope: self.scope,
+            regex: self.regex,
+            extensions: std::mem::take(&mut self.extensions),
+            version: self.version + 1,
+            ..Default::default()
+        };
     }
 
     pub fn active_for(&self, tab: TabId) -> bool {
         self.tab == Some(tab)
     }
+
+    pub fn flat_view_for(&self, tab: TabId) -> bool {
+        self.active_for(tab) && self.flat_root.is_some()
+    }
+}
+
+/// Row cap of the flat view; the "result limit reached" note tells when it was hit.
+const FLAT_VIEW_CAP: usize = 100_000;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_FLAT_VIEW_CAP: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+fn flat_view_cap() -> usize {
+    #[cfg(test)]
+    if let Some(cap) = TEST_FLAT_VIEW_CAP.get() {
+        return cap;
+    }
+    FLAT_VIEW_CAP
 }
 
 enum Hit {
@@ -230,6 +261,31 @@ pub(crate) fn run_search(w: &mut Workspace, query: String, cx: &mut Context<Work
     });
 }
 
+/// FW-21: lists every file below the tab's folder as search results, or ends the flat view when it is shown.
+pub fn toggle_flat_view(w: &mut Workspace, cx: &mut Context<Workspace>) {
+    if w.search.flat_view_for(w.tab().id) {
+        w.search.clear();
+        cx.notify();
+        return;
+    }
+    w.tag_filter = None;
+    w.tab_mut().filter.clear();
+    let root = w.tab().location.clone();
+    let opts = ScanOptions { include_hidden: w.filters.show_hidden, max_results: flat_view_cap(), exclude_dirs: vec![], files_only: true };
+    let scan_root = root.clone();
+    start(w, "Flat view".into(), cx, move |cancel, tx| {
+        #[cfg(test)]
+        crate::ui::fileops::test_size_hold::wait(cancel);
+        let report = search::find_names(&scan_root, "", &opts, cancel, |b| {
+            let _ = tx.send_blocking(Hit::Paths(b));
+        });
+        #[cfg(test)]
+        crate::ui::fileops::test_size_hold::finished(cancel);
+        Some((String::new(), report))
+    });
+    w.search.flat_root = Some(root);
+}
+
 /// Tag sidebar filter: Spotlight metadata query in the home folder, scan fallback (v0.3).
 pub fn start_tag_search(w: &mut Workspace, tag: String, cx: &mut Context<Workspace>) {
     let root = w.home.clone();
@@ -285,6 +341,7 @@ fn moved_path(path: &Path, moved: &[(PathBuf, PathBuf)]) -> Option<PathBuf> {
 pub fn refresh_results(w: &mut Workspace, moved: &[(PathBuf, PathBuf)], cx: &mut Context<Workspace>) {
     let (Some(tab_id), Some(pool)) = (w.search.tab, w.search.pool) else { return };
     let s = &mut w.search;
+    s.version += 1;
     for e in &mut s.results {
         if let Some(to) = moved_path(&e.path, moved) {
             if let Some(snip) = s.snippets.remove(&e.path) {
@@ -295,7 +352,7 @@ pub fn refresh_results(w: &mut Workspace, moved: &[(PathBuf, PathBuf)], cx: &mut
         }
     }
     if let Some(tab) = w.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()).find(|t| t.id == tab_id) {
-        tab.selection = tab.selection.drain().map(|p| moved_path(&p, moved).unwrap_or(p)).collect();
+        tab.selection = tab.selection_mut().drain().map(|p| moved_path(&p, moved).unwrap_or(p)).collect();
         for p in [&mut tab.anchor, &mut tab.cursor].into_iter().flatten() {
             if let Some(to) = moved_path(p, moved) {
                 *p = to;
@@ -320,6 +377,7 @@ pub fn refresh_results(w: &mut Workspace, moved: &[(PathBuf, PathBuf)], cx: &mut
         let Some(fresh) = fresh.await else { return };
         this.update(cx, |w, cx| {
             // Hits that came in meanwhile are not in `fresh` and stay.
+            w.search.version += 1;
             w.search.results.retain_mut(|e| match fresh.get(&e.path) {
                 None => true,
                 Some(Some(new)) => {
@@ -375,6 +433,7 @@ fn start(
                 .unwrap_or_default();
             if this
                 .update(cx, |w, cx| {
+                    w.search.version += 1;
                     for (e, snip) in entries {
                         if let Some(s) = snip {
                             w.search.snippets.insert(e.path.clone(), s);
@@ -452,11 +511,19 @@ pub fn render_results(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> 
         cx.processor(move |w: &mut Workspace, range: std::ops::Range<usize>, _, cx| {
             let p = palette(cx);
             let sel = w.panes[ix].tab().selection.clone();
+            let anchor = anchor_path(w, ix);
             w.search.results[range.start.min(count)..range.end.min(w.search.results.len())]
                 .iter()
                 .map(|e| {
                     let path = e.path.clone();
-                    let parent = e.path.parent().map(|d| d.display().to_string()).unwrap_or_default();
+                    let parent = match &w.search.flat_root {
+                        // The folder relative to the flat-view root; top-level files get ".".
+                        Some(root) => match e.path.parent().and_then(|d| d.strip_prefix(root).ok()) {
+                            Some(d) if !d.as_os_str().is_empty() => d.display().to_string(),
+                            _ => ".".to_string(),
+                        },
+                        None => e.path.parent().map(|d| d.display().to_string()).unwrap_or_default(),
+                    };
                     let snippet = w.search.snippets.get(&e.path).map(|(l, t)| format!("{l}: {t}"));
                     let is_sel = sel.contains(&e.path);
                     let entry = e.clone();
@@ -484,8 +551,10 @@ pub fn render_results(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> 
                         )
                         .child(div().w(px(90.)).text_color(p.muted).child(size_text(w, e)))
                         .child(div().w(px(130.)).text_color(p.muted).child(format_time(e.modified)))
+                        .when(is_anchor(&anchor, &e.path), |d| d.on_prepaint(record_row(w, ix, &e.path)))
                         .on_click(cx.listener(move |w, ev: &ClickEvent, window, cx| {
                             w.active_pane = ix;
+                            w.sync_all_sizes(cx);
                             if ev.click_count() == 2 {
                                 // Open reveals the item in its folder, or opens the file.
                                 if entry.is_dir() {

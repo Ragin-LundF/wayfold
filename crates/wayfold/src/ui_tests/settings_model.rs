@@ -4,6 +4,7 @@ use super::harness::{Env, open, settle_until};
 use crate::app::settings_model::{Destination, Settings, StartMode, UiSize};
 use gpui_kit::TestAppContext;
 use wayfold_core::fs::SizeBase;
+use wayfold_core::ops::Verify;
 use wayfold_core::storage;
 
 fn write_data(env: &Env, name: &str, json: &str) {
@@ -31,6 +32,18 @@ fn sidebar_lists_that_are_null_or_not_lists_keep_the_rest_of_the_file() {
         assert_eq!(s.sidebar_order(), crate::app::settings_model::SidebarSection::ALL);
         assert!(s.sidebar_collapsed.is_empty());
     }
+}
+
+#[test]
+fn fw24_an_unknown_verify_mode_means_off_and_keeps_the_rest_of_the_file() {
+    for value in [r#""paranoid""#, "3", "null"] {
+        let json = format!(r#"{{"light_theme":true,"transfer_verify":{value}}}"#);
+        let s: Settings = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{json} loads: {e}"));
+        assert_eq!(s.transfer_verify, Verify::Off, "{json}");
+        assert!(s.light_theme, "{json}");
+    }
+    let s: Settings = serde_json::from_str(r#"{"transfer_verify":"checksum"}"#).unwrap();
+    assert_eq!(s.transfer_verify, Verify::Checksum);
 }
 
 #[test]
@@ -80,7 +93,8 @@ fn changed_settings_are_saved_and_restored_on_the_next_start(cx: &mut TestAppCon
     settle_until(&ws, cx, "settings saved", |_| storage::load::<Settings>("settings") == expected);
 
     let (_reopened, cx) = open(cx, &env);
-    assert_eq!(cx.read(|cx| cx.global::<Settings>().clone()), expected);
+    // A start with a settings file is not a first start, so the key preset prompt counts as asked (FW-26).
+    assert_eq!(cx.read(|cx| cx.global::<Settings>().clone()), Settings { key_preset_asked: true, ..expected.clone() });
     assert!(expected.light_theme, "the seeded value survives later saves");
 }
 
@@ -102,4 +116,17 @@ fn the_agent_folder_jump_is_on_by_default_also_for_files_without_the_field() {
 
     let off = Settings { open_agent_folder: false, ..Settings::default() };
     assert_eq!(serde_json::from_str::<Settings>(&serde_json::to_string(&off).unwrap()).unwrap(), off);
+}
+
+#[test]
+fn fw09_external_apps_are_unset_by_default_and_survive_a_round_trip() {
+    let old: Settings = serde_json::from_str(r#"{"light_theme":true}"#).unwrap();
+    assert_eq!((old.external_editor, old.external_terminal), (None, None), "a file from before FW-09 sets no app");
+
+    let set = Settings {
+        external_editor: Some("/Applications/My \"Editor\".app".into()),
+        external_terminal: Some("/Applications/Utilities/Terminal.app".into()),
+        ..Settings::default()
+    };
+    assert_eq!(serde_json::from_str::<Settings>(&serde_json::to_string(&set).unwrap()).unwrap(), set);
 }

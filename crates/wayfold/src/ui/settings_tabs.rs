@@ -1,8 +1,11 @@
 //! Settings tabs Browser, Compression and Appearance, and General's start, network and terminal sections
 //! (spec 10, T4-T7, T10). Every control writes the `Settings` global at once (R2); the dialog re-renders from it.
 
+use crate::app::actions::choose_key_preset;
+use crate::app::keymap::KeymapProblems;
 use crate::app::settings_model::{
-    DEFAULT_TERMINAL_FONT_SIZE, Destination, FolderClick, MAX_TERMINAL_FONT_SIZE, MIN_TERMINAL_FONT_SIZE, Settings, StartMode, UiSize,
+    DEFAULT_TERMINAL_FONT_SIZE, Destination, FolderClick, KeyPreset, MAX_TERMINAL_FONT_SIZE, MIN_TERMINAL_FONT_SIZE, Settings, StartMode,
+    UiSize, app_display_name,
 };
 use crate::terminal_view::app_terminal_font;
 use crate::ui::fileops::{Segment, segmented};
@@ -11,11 +14,13 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, h_flex, v_flex};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
 use wayfold_core::fs::{SizeBase, format_size_with};
+use wayfold_core::ops::Verify;
 
 const START_MODES: [Segment<StartMode>; 3] = [
     ("settings-start-session", "Last session", StartMode::LastSession),
@@ -28,6 +33,13 @@ const FOLDER_CLICKS: [Segment<FolderClick>; 2] = [
 ];
 const SIZE_BASES: [Segment<SizeBase>; 2] =
     [("settings-size-decimal", "1000: KB, MB, GB", SizeBase::Decimal), ("settings-size-binary", "1024: KiB, MiB, GiB", SizeBase::Binary)];
+const VERIFY_MODES: [Segment<Verify>; 3] = [
+    ("settings-verify-off", "Off", Verify::Off),
+    ("settings-verify-size", "Size", Verify::Size),
+    ("settings-verify-checksum", "Checksum", Verify::Checksum),
+];
+const KEY_PRESETS: [Segment<KeyPreset>; 2] =
+    [("settings-keys-finder", "Finder", KeyPreset::Finder), ("settings-keys-commander", "Commander", KeyPreset::Commander)];
 const THEMES: [Segment<bool>; 2] = [("settings-theme-dark", "Dark", false), ("settings-theme-light", "Light", true)];
 const UI_SIZES: [Segment<UiSize>; 3] = [
     ("settings-ui-small", "Small", UiSize::Small),
@@ -44,10 +56,16 @@ pub(crate) const LABEL_START: &str = "When WayFold starts";
 pub(crate) const START_FOLDER_MISSING: &str = "⚠ This folder does not exist. WayFold will open your home folder.";
 pub(crate) const LABEL_FOLDER_CLICK: &str = "Right-click on a folder, extra menu item";
 pub(crate) const LABEL_SIZE_BASE: &str = "File size units";
+pub(crate) const LABEL_VERIFY: &str = "Check copies";
 pub(crate) const LABEL_THEME: &str = "Theme";
 pub(crate) const LABEL_UI_SIZE: &str = "Interface text size";
 pub(crate) const LABEL_TERMINAL_FONT: &str = "Terminal font size";
 pub(crate) const AUTOMATIC_SHELL: &str = "Automatic ($SHELL)";
+pub(crate) const NO_APP: &str = "None";
+pub(crate) const NOT_AN_APP: &str = "Choose an application (.app)";
+pub(crate) const LABEL_KEYMAP: &str = "Keyboard shortcuts";
+pub(crate) const LABEL_KEY_PRESET: &str = "Shortcut preset";
+pub(crate) const COMMANDER_KEYS: &str = "F5 copies and F6 moves to the other pane, F7 makes a new folder, F8 moves to the Trash.";
 const LABEL_ARCHIVE_DESTINATION: &str = "Where new archives go";
 const LABEL_EXTRACT_DESTINATION: &str = "Where expanded archives go";
 
@@ -135,6 +153,13 @@ pub(crate) fn browser_tab(cx: &App) -> Vec<AnyElement> {
         |_| false,
         |base, _, cx| Settings::update(cx, |s| s.size_base = *base),
     );
+    let verify = segmented(
+        "settings-verify",
+        &VERIFY_MODES,
+        settings.transfer_verify,
+        |_| false,
+        |verify, _, cx| Settings::update(cx, |s| s.transfer_verify = *verify),
+    );
     vec![
         section("Right-click on a folder", true, cx)
             .child(h_flex().gap_2().child(div().text_sm().child("Extra menu item:")).child(group(LABEL_FOLDER_CLICK, folder_click)))
@@ -152,7 +177,43 @@ pub(crate) fn browser_tab(cx: &App) -> Vec<AnyElement> {
                     .on_click(|checked, _, cx| Settings::update(cx, |s| s.show_scrollbars = *checked)),
             )
             .into_any_element(),
+        section("Copy and move", false, cx)
+            .child(h_flex().gap_2().child(div().text_sm().child(format!("{LABEL_VERIFY}:"))).child(group(LABEL_VERIFY, verify)))
+            .child(hint(
+                match settings.transfer_verify {
+                    Verify::Off => "Copies are not checked after they are written.",
+                    Verify::Size => "Each copied file must have the size of the original. A move deletes the original only then.",
+                    Verify::Checksum => "Each copied file is read again and must match the original byte for byte. Slower; a move deletes the original only then.",
+                },
+                cx,
+            ))
+            .into_any_element(),
     ]
+}
+
+/// General tab: Finder or Commander keys (FW-26); a change applies at once.
+pub(crate) fn key_preset_section(cx: &App) -> impl IntoElement {
+    let preset = cx.global::<Settings>().key_preset;
+    let presets = segmented("settings-key-preset", &KEY_PRESETS, preset, |_| false, |p, _, cx| choose_key_preset(*p, cx));
+    let text = match preset {
+        KeyPreset::Finder => "The keys of the macOS Finder.",
+        KeyPreset::Commander => COMMANDER_KEYS,
+    };
+    let section = section(LABEL_KEY_PRESET, false, cx).child(group(LABEL_KEY_PRESET, presets)).child(hint(text, cx));
+    section.when(preset == KeyPreset::Commander, |s| s.child(hint(FN_KEYS_HINT, cx)))
+}
+
+const FN_KEYS_HINT: &str = "On a Mac keyboard F5–F8 may need the Fn key, or turn on \"Use F1, F2, etc. keys as standard function keys\" in System Settings > Keyboard.";
+
+/// General tab: what `keymap.json` held that could not be applied (FW-25); nothing when all of it applied.
+pub(crate) fn keymap_notice(cx: &App) -> Option<AnyElement> {
+    let problems = &cx.try_global::<KeymapProblems>()?.0;
+    if problems.is_empty() {
+        return None;
+    }
+    let warning = palette(cx).warning;
+    let lines = problems.iter().map(|p| div().text_sm().text_color(warning).child(format!("⚠ {p}")));
+    Some(section(LABEL_KEYMAP, false, cx).children(lines).into_any_element())
 }
 
 /// General tab: what the sidebar shows (spec 10 R7, T18).
@@ -172,6 +233,15 @@ pub(crate) fn sidebar_section(cx: &App) -> impl IntoElement {
                 .on_click(|checked, _, cx| Settings::update(cx, |s| s.show_network_devices = *checked)),
         )
         .child(hint("Finds Macs, NAS and other servers on your network.", cx))
+        .child(
+            h_flex().child(
+                Button::new("settings-folder-history-clear")
+                    .label("Clear Folder History")
+                    .accessibility_label("Clear the folder history of Go to folder")
+                    .on_click(|_, _, cx| crate::ui::folder_history::clear(cx)),
+            ),
+        )
+        .child(hint("Forgets the folders \"Go to folder\" in the command palette offers.", cx))
 }
 
 /// General tab, last section (spec 10 R8): the same opt-in as the palette command and the terminal
@@ -196,6 +266,61 @@ pub(crate) fn terminal_section(shells: Option<&[PathBuf]>, cx: &App) -> impl Int
         .child(hint("When Claude Code or Codex starts in a terminal. Turn off to keep the browser where it is.", cx))
         .child(shell_row(shells, cx))
         .child(hint("Used by new terminal sessions.", cx))
+}
+
+/// FW-09: the apps behind `Open in <Editor>` and `Open in <Terminal>`; "None" hides the command.
+pub(crate) fn external_apps_section(cx: &App) -> impl IntoElement {
+    let settings = cx.global::<Settings>();
+    section("External apps", false, cx)
+        .child(app_row("editor", "Editor", settings.external_editor.as_deref(), |s, app| s.external_editor = app))
+        .child(app_row("terminal", "Terminal app", settings.external_terminal.as_deref(), |s, app| s.external_terminal = app))
+        .child(hint("Adds \"Open in …\" to the context menu and the command palette.", cx))
+}
+
+pub(crate) fn app_label(app: Option<&Path>) -> SharedString {
+    app.map_or(NO_APP.into(), |app| app_display_name(app).into())
+}
+
+fn app_row(id: &'static str, title: &'static str, app: Option<&Path>, set: fn(&mut Settings, Option<PathBuf>)) -> impl IntoElement {
+    let label = app_label(app);
+    h_flex()
+        .gap_2()
+        .items_center()
+        .child(div().text_sm().w(px(96.)).child(title))
+        .child(div().text_sm().child(label.clone()))
+        .child(
+            Button::new(SharedString::from(format!("settings-{id}-choose")))
+                .label("Choose…")
+                .accessibility_label(format!("Choose the {title}, now {label}"))
+                .on_click(move |_, window, cx| choose_app(set, window, cx)),
+        )
+        .child(
+            Button::new(SharedString::from(format!("settings-{id}-clear")))
+                .label("Clear")
+                .accessibility_label(format!("Clear the {title}"))
+                .disabled(app.is_none())
+                .on_click(move |_, _, cx| Settings::update(cx, |s| set(s, None))),
+        )
+}
+
+/// Stores the app bundle picked in the system file picker (it lists `.app` bundles as files);
+/// anything else is refused with a notice.
+fn choose_app(set: fn(&mut Settings, Option<PathBuf>), window: &mut Window, cx: &mut App) {
+    let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Choose App".into()) };
+    let picked = cx.prompt_for_paths(options);
+    window
+        .spawn(cx, async move |cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let Some(app) = paths.into_iter().next() else { return };
+            let _ = cx.update(|window, cx| {
+                if app.extension().is_some_and(|ext| ext == "app") {
+                    Settings::update(cx, |s| set(s, Some(app)));
+                } else {
+                    window.push_notification(Notification::error(NOT_AN_APP), cx);
+                }
+            });
+        })
+        .detach();
 }
 
 pub(crate) fn shell_label(shell: Option<&Path>) -> SharedString {

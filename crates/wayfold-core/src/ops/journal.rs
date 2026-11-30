@@ -29,6 +29,7 @@ pub enum JournalOp {
     Symlink,
     Trash,
     Restore,
+    Verify,
 }
 
 #[derive(Serialize, Deserialize)]

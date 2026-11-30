@@ -4,13 +4,16 @@
 pub mod archive;
 pub mod compare;
 pub mod diskusage;
+pub mod frecency;
 pub mod fs;
 pub mod net;
 pub mod ops;
+pub mod path_text;
 pub mod platform;
 pub mod pool;
 pub mod preview;
 pub mod search;
 pub mod servers;
+pub mod shelf;
 pub mod storage;
 pub mod terminal;

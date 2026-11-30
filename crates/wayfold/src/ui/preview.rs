@@ -1,5 +1,6 @@
-//! Modeless preview panel (P01–P03). Name, kind, size, modified and path are always shown;
-//! content decodes on a worker with generation-based cancellation.
+//! Modeless preview panel (P01–P03). Its Info section (FW-22) shows name, kind, size, dates, path,
+//! permissions and tags, or a count and total for a multi-selection; content decodes on a worker
+//! with generation-based cancellation.
 
 use crate::ui::browser::{format_time, icon, size_text, tag_dots};
 use crate::ui::media_player::{MediaBody, MediaPlayer};
@@ -13,11 +14,13 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use image::Frame;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 use wayfold_core::fs::{Entry, format_size};
 use wayfold_core::platform;
@@ -81,6 +84,27 @@ struct PreviewLayout {
 
 pub(crate) type PreviewKey = (PathBuf, Option<SystemTime>);
 
+/// What the listing does not read but the Info section shows: the creation time and permission
+/// bits, read with one stat off the UI thread.
+#[derive(Clone, Copy)]
+struct FileStat {
+    created: Option<SystemTime>,
+    mode: u32,
+}
+
+/// What the selection summary depends on: the selection, and the rows it is counted over.
+#[derive(PartialEq)]
+struct SummaryKey {
+    tab: crate::app::state::TabId,
+    selection_version: u64,
+    /// `Some` with the results' version while the tab shows search results.
+    search_version: Option<u64>,
+    filter: String,
+    filters: crate::app::state::Filters,
+    /// The version of each listing the rows come from (0 when not loaded).
+    listings: Vec<u64>,
+}
+
 /// A decoded image among the recent ones.
 struct RecentImage {
     key: PreviewKey,
@@ -104,6 +128,16 @@ pub struct PreviewState {
     layout: Rc<Cell<PreviewLayout>>,
     /// Plays the media file under the cursor; dropped with the preview.
     pub(crate) media: MediaPlayer,
+    /// The entry `stat` belongs to (or is being read for), with its folder listing's version, so
+    /// a change seen in the folder (e.g. a chmod) reads it again.
+    stat_key: Option<(PreviewKey, u64)>,
+    /// `None` while reading; `Some(None)` when the stat failed.
+    stat: Option<Option<FileStat>>,
+    stat_task: Option<Task<()>>,
+    /// Bumped per stat request: a queued stat for an entry already left skips its work.
+    stat_generation: Arc<AtomicU64>,
+    /// The last selection summary, recomputed only when its key changes (render runs per frame).
+    summary: RefCell<Option<(SummaryKey, Option<SharedString>)>>,
 }
 
 impl PreviewState {
@@ -242,6 +276,38 @@ impl Workspace {
         }));
     }
 
+    /// Reads the Info section's creation time and permissions when the focused entry changed.
+    fn request_stat(&mut self, e: &Entry, cx: &mut Context<Self>) {
+        let listing = e.path.parent().and_then(|dir| self.cache.get(dir)).map_or(0, |l| l.version);
+        let key = ((e.path.clone(), e.modified), listing);
+        if self.preview.stat_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.preview.stat_key = Some(key.clone());
+        self.preview.stat = None;
+        let path = e.path.clone();
+        let generation = self.preview.stat_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let current = self.preview.stat_generation.clone();
+        // A working symlink shows its target's permissions; a broken one has no target, so the link's.
+        let fut = self.preview_pool_for(&path).run(move || {
+            if current.load(Ordering::Relaxed) != generation {
+                return None;
+            }
+            let md = std::fs::metadata(&path).or_else(|_| std::fs::symlink_metadata(&path)).ok();
+            Some(md.map(|md| FileStat { created: md.created().ok(), mode: md.mode() }))
+        });
+        self.preview.stat_task = Some(cx.spawn(async move |this, cx| {
+            let Some(Some(stat)) = fut.await else { return };
+            this.update(cx, |w, cx| {
+                if w.preview.stat_key.as_ref() == Some(&key) {
+                    w.preview.stat = Some(stat);
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
     /// The pool for preview work on `path`. Local decodes get their own pool: they cannot be stopped
     /// once started, and must not hold up listings.
     pub(crate) fn preview_pool_for(&self, path: &std::path::Path) -> &'static Pool {
@@ -267,8 +333,62 @@ pub(crate) fn preview_size(w: &Workspace, e: &Entry) -> SharedString {
     if e.is_dir() {
         size_text(w, e)
     } else {
-        e.size.map(|s| format!("{} · {} bytes", format_size(s), s)).unwrap_or_else(|| "—".into()).into()
+        let unit = |s: u64| if s == 1 { "byte" } else { "bytes" };
+        e.size.map(|s| format!("{} · {s} {}", format_size(s), unit(s))).unwrap_or_else(|| "—".into()).into()
     }
+}
+
+/// The Info section's lines under the name: kind and size, dates, permissions (once read) and tags.
+pub(crate) fn info_details(w: &Workspace, e: &Entry) -> Vec<SharedString> {
+    let mut lines = vec![format!("{} · {}", e.kind_label(), preview_size(w, e)), format!("Modified {}", format_time(e.modified))];
+    let for_entry = w.preview.stat_key.as_ref().is_some_and(|((path, modified), _)| *path == e.path && *modified == e.modified);
+    match w.preview.stat.filter(|_| for_entry) {
+        Some(Some(stat)) => lines.push(format!("Created {} · {}", format_time(stat.created), permissions_text(stat.mode))),
+        Some(None) => lines.push("Permissions unavailable".into()),
+        None => {}
+    }
+    if !e.tags.is_empty() {
+        lines.push(format!("Tags: {}", e.tags.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ")));
+    }
+    lines.into_iter().map(SharedString::from).collect()
+}
+
+/// "2 items, 3 KB" for a multi-selection: the count and the total size of its files.
+pub(crate) fn selection_summary(w: &Workspace) -> Option<SharedString> {
+    let t = w.tab();
+    if t.selection.len() < 2 {
+        return None;
+    }
+    let key = summary_key(w);
+    let mut cached = w.preview.summary.borrow_mut();
+    if let Some((cached_key, summary)) = cached.as_ref()
+        && *cached_key == key
+    {
+        return summary.clone();
+    }
+    let rows = w.rows();
+    let selected = t.selected(&rows);
+    let bytes: u64 = selected.iter().filter(|e| !e.is_dir()).filter_map(|e| e.size).sum();
+    let summary = Some(SharedString::from(format!("{} items, {}", selected.len(), format_size(bytes))));
+    *cached = Some((key, summary.clone()));
+    summary
+}
+
+fn summary_key(w: &Workspace) -> SummaryKey {
+    let t = w.tab();
+    SummaryKey {
+        tab: t.id,
+        selection_version: t.selection_version,
+        search_version: w.search.active_for(t.id).then_some(w.search.version),
+        filter: t.filter.clone(),
+        filters: w.filters,
+        listings: t.tree_dirs().map(|dir| w.cache.get(dir).map_or(0, |l| l.version)).collect(),
+    }
+}
+
+/// The permission bits as `ls` shows them, e.g. "rw-r--r--".
+fn permissions_text(mode: u32) -> String {
+    (0..9).map(|i| if mode & (0o400 >> i) == 0 { '-' } else { ['r', 'w', 'x'][i % 3] }).collect()
 }
 
 /// Image decode box: the image's room in device pixels, so it stays sharp on Retina.
@@ -330,6 +450,9 @@ pub fn render_preview(w: &mut Workspace, window: &mut Window, cx: &mut Context<W
     let room = w.preview.layout.get().room_in(window);
     // Before the first room, a fair guess: the cover is decoded once per open.
     let cover_box = room.map_or((COVER_GUESS_PX, COVER_GUESS_PX), |room| image_box(room.cover_room(), window));
+    if let Some(e) = &entry {
+        w.request_stat(e, cx);
+    }
     let media = w.sync_media(entry.as_ref(), cover_box, window, cx);
     // A media file that opens or plays needs no decode; one that cannot play gets the normal preview.
     if let (Some(e), Some(room), None) = (&entry, room, &media) {
@@ -346,17 +469,19 @@ pub fn render_preview(w: &mut Workspace, window: &mut Window, cx: &mut Context<W
             div().debug_selector(|| "preview-empty".into()).p_4().text_color(p.muted).child("Select a file to preview.").into_any_element()
         }
         Some(e) => {
-            let size = preview_size(w, &e);
             let meta = v_flex()
+                .debug_selector(|| "preview-info".into())
                 .gap_1()
+                .when_some(selection_summary(w), |d, summary| {
+                    d.child(div().debug_selector(|| "preview-selection".into()).text_sm().font_weight(FontWeight::SEMIBOLD).child(summary))
+                })
                 .child(
                     h_flex()
                         .gap_2()
                         .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).truncate().child(e.display_name()))
                         .child(tag_dots(&e)),
                 )
-                .child(div().text_sm().text_color(p.muted).child(SharedString::from(format!("{} · {}", e.kind_label(), size))))
-                .child(div().text_sm().text_color(p.muted).child(SharedString::from(format!("Modified {}", format_time(e.modified)))))
+                .children(info_details(w, &e).into_iter().map(|line| div().text_sm().text_color(p.muted).child(line)))
                 .child(div().text_xs().text_color(p.muted).child(SharedString::from(crate::demo::shown_path(&e.path))))
                 .when_some(e.error.clone(), |d, err| d.child(div().text_sm().text_color(p.danger).child(SharedString::from(err))))
                 .when(!in_panel && pdf_key(&e).is_some(), |d| d.child(h_flex().child(read_in_panel_button(cx))));

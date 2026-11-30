@@ -1,10 +1,13 @@
 //! U11/U12: trash and undo through the test trash seam (`ops::use_test_trash`) (never the real ~/.Trash).
 
-use super::harness::{Env, keys, names, open, settle_until};
+use super::harness::{Env, keys, menu_item, names, open, settle_until};
 use crate::ui::workspace::Workspace;
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Panics unless trashing `item` lands in the temp env's test trash.
 fn test_trash(env: &Env, item: &Path) -> PathBuf {
@@ -171,4 +174,55 @@ fn u12_partial_trash_failure_undoes_only_the_trashed_items(cx: &mut TestAppConte
     assert_eq!(std::fs::read(locked.join("in.txt")).unwrap(), b"y");
     assert_eq!(trashed(&trash), Vec::<PathBuf>::new());
     assert_eq!(undo_depth(&ws, cx), 0);
+}
+
+fn toast_count(cx: &mut VisualTestContext) -> usize {
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.notifications(cx).len()
+    })
+}
+
+/// FW-04: trashing shows a toast with the count; its Undo restores the items; a toast fades on its own.
+#[gpui_kit::test]
+fn fw04_undo_toast_counts_restores_and_fades(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt", "b.txt", "c.txt"]);
+    let (a, b) = (env.work().join("a.txt"), env.work().join("b.txt"));
+    test_trash(&env, &a);
+    let (ws, cx) = open(cx, &env);
+
+    select(&ws, cx, &a);
+    ws.update(cx, |w, _| w.tab_mut().toggle(&b));
+    keys(&ws, cx, "cmd-backspace");
+    settle_until(&ws, cx, "trash of a and b", |cx| names(&ws, cx) == ["c.txt"]);
+    assert_eq!(toast_count(cx), 1);
+    assert!(menu_item(cx, "Undo: 2 items moved to Trash").is_some(), "toast has no Undo for 2 items");
+
+    cx.executor().advance_clock(Duration::from_secs(1)); // let the toast slide in
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("undo-toast", cx);
+    });
+    settle_until(&ws, cx, "undo from the toast", |cx| names(&ws, cx) == ["a.txt", "b.txt", "c.txt"]);
+    assert_eq!(std::fs::read(&a).unwrap(), b"x");
+    assert_eq!(undo_depth(&ws, cx), 0);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    assert_eq!(toast_count(cx), 0, "Undo did not close the toast");
+
+    select(&ws, cx, &a);
+    keys(&ws, cx, "cmd-backspace");
+    settle_until(&ws, cx, "trash of a", |cx| names(&ws, cx) == ["b.txt", "c.txt"]);
+    assert!(menu_item(cx, "Undo: 1 item moved to Trash").is_some(), "no toast for the second trash");
+    cx.executor().advance_clock(Duration::from_secs(7));
+    assert_eq!(toast_count(cx), 0, "toast did not fade");
+    assert_eq!(undo_depth(&ws, cx), 1, "fading must keep the undo step");
+
+    select(&ws, cx, &b);
+    keys(&ws, cx, "cmd-backspace");
+    settle_until(&ws, cx, "trash of b", |cx| names(&ws, cx) == ["c.txt"]);
+    assert_eq!(toast_count(cx), 1);
+    keys(&ws, cx, "cmd-z");
+    settle_until(&ws, cx, "cmd-z undo of b", |cx| names(&ws, cx) == ["b.txt", "c.txt"]);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    assert_eq!(toast_count(cx), 0, "Cmd+Z did not hide the toast");
 }

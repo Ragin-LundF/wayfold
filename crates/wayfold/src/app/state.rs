@@ -77,7 +77,10 @@ pub struct Tab {
     pub sort: Sort,
     /// Current-folder name filter (S01 default scope).
     pub filter: String,
+    /// Change it through `selection_mut`, which bumps `selection_version`.
     pub selection: HashSet<PathBuf>,
+    /// Bumped by `selection_mut`; keys the preview's selection summary.
+    pub selection_version: u64,
     /// Shift-range anchor and keyboard cursor.
     pub anchor: Option<PathBuf>,
     pub cursor: Option<PathBuf>,
@@ -85,6 +88,10 @@ pub struct Tab {
     pub generation: u64,
     /// `location` with symlinks resolved, filled off the UI thread after each navigation (T20).
     pub resolved_location: Option<PathBuf>,
+    /// FW-13: folders below `location` whose children show as indented rows in list view. Per tab,
+    /// not persisted; every expanded folder's ancestors up to `location` are expanded too (`expand`
+    /// and `collapse` keep this rule).
+    pub expanded: HashSet<PathBuf>,
 }
 
 impl Tab {
@@ -98,11 +105,18 @@ impl Tab {
             sort: Sort::default(),
             filter: String::new(),
             selection: HashSet::new(),
+            selection_version: 0,
             anchor: None,
             cursor: None,
             generation: next_id(),
             resolved_location: None,
+            expanded: HashSet::new(),
         }
+    }
+
+    pub fn selection_mut(&mut self) -> &mut HashSet<PathBuf> {
+        self.selection_version += 1;
+        &mut self.selection
     }
 
     pub fn title(&self) -> String {
@@ -140,29 +154,62 @@ impl Tab {
     }
 
     fn reset_for_location(&mut self, select: Option<PathBuf>) {
-        self.selection.clear();
+        self.selection_mut().clear();
         self.filter.clear();
         self.anchor = select.clone();
         self.cursor = select.clone();
         if let Some(s) = select {
-            self.selection.insert(s);
+            self.selection_mut().insert(s);
         }
         self.generation = next_id();
         self.resolved_location = None;
+        self.expanded.clear();
+    }
+
+    /// FW-13: shows `dir`'s children below its row. Only a folder in the location or in an expanded
+    /// folder expands.
+    pub fn expand(&mut self, dir: &Path) -> bool {
+        let parent_shown = dir.parent().is_some_and(|p| p == self.location || self.expanded.contains(p));
+        parent_shown && self.expanded.insert(dir.to_path_buf())
+    }
+
+    /// FW-13: hides `dir`'s subtree and forgets the expansions inside it. Hidden rows leave the
+    /// selection, so no command acts on rows the user cannot see; a cursor inside moves to `dir`.
+    pub fn collapse(&mut self, dir: &Path) -> bool {
+        if !self.expanded.remove(dir) {
+            return false;
+        }
+        let inside = |p: &PathBuf| p != dir && p.starts_with(dir);
+        self.expanded.retain(|p| !inside(p));
+        self.selection_mut().retain(|p| !inside(p));
+        if self.anchor.as_ref().is_some_and(inside) {
+            self.anchor = Some(dir.to_path_buf());
+        }
+        if self.cursor.as_ref().is_some_and(inside) {
+            self.cursor = Some(dir.to_path_buf());
+            self.selection_mut().insert(dir.to_path_buf());
+        }
+        true
+    }
+
+    /// Folders whose listings make up the visible rows: the location, plus the expanded folders in list view.
+    pub fn tree_dirs(&self) -> impl Iterator<Item = &PathBuf> {
+        let tree = self.view == ViewMode::List;
+        std::iter::once(&self.location).chain(self.expanded.iter().filter(move |_| tree))
     }
 
     /// Plain click / keyboard move: select exactly one.
     pub fn select_only(&mut self, path: &Path) {
-        self.selection.clear();
-        self.selection.insert(path.to_path_buf());
+        self.selection_mut().clear();
+        self.selection_mut().insert(path.to_path_buf());
         self.anchor = Some(path.to_path_buf());
         self.cursor = Some(path.to_path_buf());
     }
 
     /// Cmd-click.
     pub fn toggle(&mut self, path: &Path) {
-        if !self.selection.remove(path) {
-            self.selection.insert(path.to_path_buf());
+        if !self.selection_mut().remove(path) {
+            self.selection_mut().insert(path.to_path_buf());
         }
         self.anchor = Some(path.to_path_buf());
         self.cursor = Some(path.to_path_buf());
@@ -176,13 +223,13 @@ impl Tab {
         let (Some(a), Some(b)) = (a, b) else {
             return self.select_only(to);
         };
-        self.selection = rows[a.min(b)..=a.max(b)].iter().map(|e| e.path.clone()).collect();
+        *self.selection_mut() = rows[a.min(b)..=a.max(b)].iter().map(|e| e.path.clone()).collect();
         self.anchor = Some(anchor);
         self.cursor = Some(to.to_path_buf());
     }
 
     pub fn select_all(&mut self, rows: &[&Entry]) {
-        self.selection = rows.iter().map(|e| e.path.clone()).collect();
+        *self.selection_mut() = rows.iter().map(|e| e.path.clone()).collect();
     }
 
     /// Arrow-key movement by `delta` rows; `extend` keeps the anchor (shift).
@@ -238,14 +285,20 @@ impl Tab {
         rows.iter().copied().filter(|e| self.selection.contains(&e.path)).collect()
     }
 
-    /// Drop selected paths that no longer exist in the listing.
-    pub fn reconcile(&mut self, entries: &[Entry]) {
-        let present: HashSet<&Path> = entries.iter().map(|e| e.path.as_path()).collect();
-        self.selection.retain(|p| present.contains(p.as_path()));
+    /// Drop selected paths that no longer exist in the shown listings.
+    pub fn reconcile(&mut self, present: &HashSet<&Path>) {
+        self.selection_mut().retain(|p| present.contains(p.as_path()));
         if self.cursor.as_ref().is_some_and(|c| !present.contains(c.as_path())) {
             self.cursor = None;
         }
     }
+}
+
+/// A visible row: the entry and its tree level (0 = in the tab's folder, FW-13).
+#[derive(Clone, Copy, Debug)]
+pub struct TreeRow<'a> {
+    pub entry: &'a Entry,
+    pub depth: usize,
 }
 
 /// Filter and sort `entries` for display. Sorting is stable and selection is by path, so a
@@ -399,7 +452,7 @@ pub fn resolve_input(input: &str, base: &Path, home: &Path) -> PathBuf {
 }
 
 /// Persisted workspace (N03 restore).
-#[derive(Serialize, Deserialize, Default, Debug)]
+#[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
 pub struct Session {
     pub panes: Vec<SessionPane>,
     pub active_pane: usize,
@@ -407,18 +460,55 @@ pub struct Session {
     pub filters: Filters,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub struct SessionPane {
     pub tabs: Vec<SessionTab>,
     pub active: usize,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub struct SessionTab {
     #[serde(with = "path_bytes")]
     pub location: PathBuf,
     pub view: ViewMode,
     pub sort: Sort,
+}
+
+/// Panes and tabs of a saved session (at most two panes); a missing folder falls back to home.
+pub fn restore_panes(session: &Session, home: &Path) -> (Vec<Pane>, usize) {
+    let mut panes: Vec<Pane> = session
+        .panes
+        .iter()
+        .map(|sp| {
+            let mut p = Pane::new(home.to_path_buf());
+            p.tabs = sp
+                .tabs
+                .iter()
+                .map(|st| {
+                    let mut t = Tab::new(existing_or_home(&st.location, home));
+                    t.view = st.view;
+                    t.sort = st.sort;
+                    t
+                })
+                .collect();
+            if p.tabs.is_empty() {
+                p.tabs.push(Tab::new(home.to_path_buf()));
+            }
+            p.active = sp.active.min(p.tabs.len() - 1);
+            p
+        })
+        .take(2)
+        .collect();
+    if panes.is_empty() {
+        panes.push(Pane::new(home.to_path_buf()));
+    }
+    let active = session.active_pane.min(panes.len() - 1);
+    (panes, active)
+}
+
+/// `path` when it is still a folder, else `home`.
+pub fn existing_or_home(path: &Path, home: &Path) -> PathBuf {
+    if path.is_dir() { path.to_path_buf() } else { home.to_path_buf() }
 }
 
 #[cfg(test)]
@@ -437,6 +527,28 @@ mod tests {
             error: None,
             tags: vec![],
         }
+    }
+
+    #[test]
+    fn collapse_hides_the_subtree_from_expansion_and_selection() {
+        let mut t = Tab::new("/t".into());
+        assert!(!t.expand(Path::new("/t")) && !t.expand(Path::new("/elsewhere/a")), "only folders below the location expand");
+        assert!(!t.expand(Path::new("/t/a/b")), "a folder in a collapsed folder does not expand");
+        assert!(t.expand(Path::new("/t/a")) && t.expand(Path::new("/t/a/b")) && t.expand(Path::new("/t/ab")));
+        t.select_only(Path::new("/t/x"));
+        t.toggle(Path::new("/t/a/b/f"));
+        assert!(t.collapse(Path::new("/t/a")));
+        assert_eq!(t.expanded, HashSet::from([PathBuf::from("/t/ab")]), "nested expansion is forgotten, a name prefix is not inside");
+        assert_eq!(
+            t.selection,
+            HashSet::from([PathBuf::from("/t/x"), PathBuf::from("/t/a")]),
+            "the hidden row's selection moves to the folder"
+        );
+        assert_eq!(t.cursor.as_deref(), Some(Path::new("/t/a")));
+        assert!(!t.collapse(Path::new("/t/a")), "already collapsed");
+        t.expand(Path::new("/t/ab/c"));
+        t.navigate("/t/ab".into());
+        assert!(t.expanded.is_empty(), "navigation resets the tree");
     }
 
     #[test]

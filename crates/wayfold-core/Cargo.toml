@@ -16,6 +16,8 @@ csv = "1.4"
 # Only for `RgbaImage`, the pixel buffer previews hand to GPUI; decoding is ImageIO's (T-241).
 image = { version = "0.25", default-features = false }
 regex = "1.13"
+# Select by pattern (FW-08); already built for other crates in the tree.
+globset = "0.4"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL", "NSArray", "NSDictionary", "NSValue", "NSObject", "NSEnumerator", "NSBundle", "NSData"] }
 objc2 = "0.6"
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFBase", "CFData", "CFDictionary", "CFNumber", "CFString", "CFURL", "CFCGTypes"] }

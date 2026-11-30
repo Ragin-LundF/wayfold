@@ -36,7 +36,7 @@ fn t6_folder_mode_opens_one_tab_at_the_folder_in_its_saved_view(cx: &mut TestApp
     let env = Env::new(&["a.txt"]);
     let work = env.work();
     save_session(&env.root.join("home"));
-    let pref = FolderPref { path: work.clone(), view: ViewMode::Icons, sort: Sort::default() };
+    let pref = FolderPref { path: work.clone(), view: ViewMode::Icons, sort: Sort::default(), all_sizes: false };
     storage::save("prefs", &Prefs { folder_views: vec![pref], ..Prefs::default() }).unwrap();
     save_start(StartMode::Folder, &work.display().to_string());
 

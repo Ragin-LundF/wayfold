@@ -47,9 +47,10 @@ pub fn rename(path: &Path, new_name: &OsStr) -> io::Result<UndoAction> {
 }
 
 /// Duplicates next to the original ("name copy", "name copy 2"); folders copy recursively.
+/// Never verified: a same-volume duplicate needs no transfer check.
 pub fn duplicate(path: &Path) -> TransferHandle {
     let dest_dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
-    start_transfer(TransferRequest { mode: TransferMode::Copy, sources: vec![path.to_path_buf()], dest_dir })
+    start_transfer(TransferRequest { mode: TransferMode::Copy, sources: vec![path.to_path_buf()], dest_dir, verify: Default::default() })
 }
 
 /// The undo action covers only the items that reached the Trash; `None` when none did.

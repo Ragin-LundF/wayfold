@@ -5,8 +5,10 @@ use crate::app::actions::*;
 use crate::app::settings_model::Settings;
 use crate::app::state::*;
 use crate::ui::entry_menu::{MenuItem, background_menu, entry_menu};
+use crate::ui::keyboard_menu::{anchor_path, forget_row, is_anchor, record_body, record_row};
 use crate::ui::theme::{self, HEADER_H, Palette, ROW_H, TABSTRIP_H, palette};
-use crate::ui::workspace::Workspace;
+use crate::ui::workspace::{LIST_COLUMN_MAX_W, LIST_COLUMN_MIN_W, Workspace};
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
@@ -131,6 +133,9 @@ pub fn render_pane(w: &Workspace, ix: usize, window: &mut Window, cx: &mut Conte
     let active = ix == w.active_pane;
     let focus = w.pane_focus[ix].clone();
     let listing = w.cache.get(&tab.location);
+    if active {
+        forget_row(w);
+    }
 
     let body: AnyElement = match (listing, tab.view) {
         _ if w.search.active_for(tab.id) => crate::ui::search::render_results(w, ix, cx),
@@ -160,7 +165,7 @@ pub fn render_pane(w: &Workspace, ix: usize, window: &mut Window, cx: &mut Conte
                 .flex_1()
                 .min_h_0()
                 .track_focus(&focus)
-                .key_context(BROWSER)
+                .key_context(if w.panes.len() > 1 { BROWSER_SPLIT } else { BROWSER })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |w, _, window, cx| {
@@ -186,6 +191,7 @@ pub fn render_pane(w: &Workspace, ix: usize, window: &mut Window, cx: &mut Conte
                     let dest = w.panes[ix].tab().location.clone();
                     w.drop_paths(d.paths().to_vec(), dest, window, cx);
                 }))
+                .when(active, |d| d.on_prepaint(record_body(w, ix)))
                 .child(body),
         )
 }
@@ -388,7 +394,7 @@ pub(crate) fn entry_context_menu<E: ContextMenuExt + 'static>(
         if selection.len() == 1 && w.search.active_for(w.tab().id) {
             groups[0].insert(1, ("Show in Enclosing Folder", Box::new(crate::app::actions::ShowInEnclosingFolder)));
         }
-        fill_menu(menu, groups)
+        fill_menu(menu, groups, cx)
     })
 }
 
@@ -422,6 +428,7 @@ fn background_context_menu<E: ContextMenuExt + 'static>(
             } else {
                 entry_menu(&selection, clipboard_has_items, folder_click)
             },
+            cx,
         )
     })
 }
@@ -430,12 +437,16 @@ fn select_background(w: &mut Workspace, ix: usize, window: &mut Window, cx: &mut
     if w.active_pane != ix {
         w.activate_pane(ix, window, cx);
     }
-    w.tab_mut().selection.clear();
+    w.tab_mut().selection_mut().clear();
     cx.notify();
 }
 
-fn fill_menu(menu: PopupMenu, groups: Vec<Vec<MenuItem>>) -> PopupMenu {
-    groups.into_iter().enumerate().fold(menu, |menu, (i, group)| {
+/// FW-09: the external app commands (when an app is set) form their own group after the first.
+fn fill_menu(menu: PopupMenu, groups: Vec<Vec<MenuItem>>, cx: &App) -> PopupMenu {
+    let external = external_app_commands(cx.global::<Settings>());
+    let mut groups = groups.into_iter().map(|g| g.into_iter().map(|(label, action)| (SharedString::from(label), action)).collect());
+    let first = groups.next();
+    first.into_iter().chain((!external.is_empty()).then_some(external)).chain(groups).enumerate().fold(menu, |menu, (i, group)| {
         let menu = if i > 0 { menu.separator() } else { menu };
         group.into_iter().fold(menu, |menu, (label, action)| menu.menu(label, action))
     })
@@ -482,10 +493,10 @@ const TAG_TINT: f32 = 0.18;
 fn render_list(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
     let p = palette(cx);
     let tab = w.panes[ix].tab();
-    let count = display_items(&w.rows_for(tab), tab.sort.group_kind).len();
+    let count = display_items(&w.tree_rows_for(tab), tab.sort.group_kind).len();
     let scroll = w.scroll.get(&tab.id).cloned().unwrap_or_default();
     let ws = cx.entity().downgrade();
-    let cols = w.columns;
+    let cols = w.prefs.list_columns;
     let sort = tab.sort;
     let header_cell = |label: &'static str, key: SortKey, width: f32, col: usize, cx: &mut Context<Workspace>| {
         let arrow = if sort.key == key { if sort.ascending { " ▲" } else { " ▼" } } else { "" };
@@ -505,6 +516,7 @@ fn render_list(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
                     .child(SharedString::from(format!("{label}{arrow}")))
                     .on_click(cx.listener(move |w, _, _, cx| {
                         w.active_pane = ix;
+                        w.sync_all_sizes(cx);
                         w.set_sort(key, cx);
                     })),
             )
@@ -512,17 +524,22 @@ fn render_list(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
                 // Column resize handle (N02 adjustable columns).
                 div()
                     .id(SharedString::from(format!("th-resize-{ix}-{col}")))
+                    .debug_selector(move || format!("th-resize-{ix}-{col}"))
                     .w(px(5.))
                     .h_full()
                     .cursor_col_resize()
                     .border_r_1()
                     .border_color(p.line)
-                    .on_drag(ColumnDrag(col), |_, _, _, cx| cx.new(|_| EmptyView))
+                    .on_drag(ColumnDrag(ix, col), |_, _, _, cx| cx.new(|_| EmptyView))
                     .on_drag_move(cx.listener(move |w, ev: &DragMoveEvent<ColumnDrag>, _, cx| {
-                        let col = ev.drag(cx).0;
-                        let left: f32 = w.columns[..col].iter().sum::<f32>() + ev.bounds.left().to_f64() as f32;
-                        let x = ev.event.position.x.to_f64() as f32;
-                        w.columns[col] = (x - left).clamp(60., 900.);
+                        // Every handle hears every column drag; only the dragged one may use its bounds.
+                        if *ev.drag(cx) != ColumnDrag(ix, col) {
+                            return;
+                        }
+                        // `ev.bounds` is this handle, which ends at the column's right edge.
+                        let left = ev.bounds.right().to_f64() as f32 - w.prefs.list_columns[col];
+                        let width = (ev.event.position.x.to_f64() as f32 - left).clamp(LIST_COLUMN_MIN_W, LIST_COLUMN_MAX_W);
+                        w.update_prefs_soon(cx, |p| p.list_columns[col] = width);
                         cx.notify();
                     })),
             )
@@ -547,14 +564,15 @@ fn render_list(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
         cx.processor(move |w: &mut Workspace, range: std::ops::Range<usize>, _window, cx| {
             let p = palette(cx);
             let tab = w.panes[ix].tab().clone();
-            let rows = w.rows_for(&tab);
-            let cols = w.columns;
+            let rows = w.tree_rows_for(&tab);
+            let cols = w.prefs.list_columns;
             let gutter = bar_gutter(cx);
             let items = display_items(&rows, tab.sort.group_kind);
+            let anchor = anchor_path(w, ix);
             items[range.start.min(items.len())..range.end.min(items.len())]
                 .iter()
                 .map(|item| {
-                    let e = match item {
+                    let tree_row = match item {
                         DisplayItem::Header(kind) => {
                             return h_flex()
                                 .id(SharedString::from(format!("group-{kind}")))
@@ -571,8 +589,10 @@ fn render_list(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
                                 .child(*kind)
                                 .into_any_element();
                         }
-                        DisplayItem::Row(i) => rows[*i],
+                        DisplayItem::Row(i) => &rows[*i],
                     };
+                    let (e, depth) = (tree_row.entry, tree_row.depth);
+                    let expanded = expandable(e).then(|| tab.expanded.contains(&e.path));
                     let sel = tab.selection.contains(&e.path);
                     let cut = w.clip_mode_for(&e.path) == Some(ClipMode::Cut);
                     let path = e.path.clone();
@@ -583,6 +603,7 @@ fn render_list(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
                         .role(Role::Row)
                         .aria_label(a11y_label(w, e))
                         .aria_selected(sel)
+                        .when_some(expanded, |d, open| d.aria_expanded(open))
                         .w_full()
                         .h(px(ROW_H))
                         .pr(gutter)
@@ -595,10 +616,12 @@ fn render_list(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
                         .child(
                             h_flex()
                                 .w(px(cols[0] + 5.))
+                                .h_full()
                                 .flex_none()
                                 .px_2()
                                 .gap_2()
                                 .overflow_hidden()
+                                .child(disclosure(ix, e, depth, expanded, &p, cx))
                                 .child(entry_icon(e).small().text_color(if e.is_dir() { p.accent } else { p.muted }))
                                 .child(div().truncate().child(shown_name(w, e)))
                                 .child(tag_dots(e))
@@ -616,6 +639,7 @@ fn render_list(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
                         .when(w.column_visible("Modified"), |d| {
                             d.child(div().w(px(cols[3] + 5.)).flex_none().px_2().text_color(p.muted).child(format_time(e.modified)))
                         })
+                        .when(is_anchor(&anchor, &e.path), |d| d.on_prepaint(record_row(w, ix, &e.path)))
                         .on_click(cx.listener(move |w, ev, window, cx| click_entry(w, ix, &path, ev, window, cx)))
                         .on_mouse_down(
                             MouseButton::Right,
@@ -640,21 +664,122 @@ fn render_list(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
     background_context_menu(view, ix, cx)
 }
 
-#[derive(Clone)]
-struct ColumnDrag(usize);
+/// Indent per tree level and width of the triangle slot in list rows (FW-14).
+const TREE_INDENT: f32 = 16.;
+const DISCLOSURE_W: f32 = 16.;
+
+/// Folders that get a disclosure triangle. Like Finder, app bundles are opened, not expanded.
+// shortcut: only `.app` counts as a package (as in entry_menu); .bundle/.framework still expand.
+// Ask LaunchServices (LSTypeIsPackage) if users trip over that.
+pub(crate) fn expandable(e: &Entry) -> bool {
+    e.is_dir() && e.extension() != "app"
+}
+
+/// The indented slot before a list row's icon: a triangle for folders (`expanded` is `Some`), empty
+/// for other rows so names at one level line up. A press toggles the folder and stops there, so the
+/// row neither changes its selection, opens nor starts a drag.
+fn disclosure(ix: usize, e: &Entry, depth: usize, expanded: Option<bool>, p: &Palette, cx: &mut Context<Workspace>) -> AnyElement {
+    let slot = h_flex().w(px(depth as f32 * TREE_INDENT + DISCLOSURE_W)).h_full().flex_none().justify_end();
+    let Some(open) = expanded else { return slot.into_any_element() };
+    let path = e.path.clone();
+    let name = e.display_name();
+    slot.child(
+        div()
+            .id(SharedString::from(format!("disclosure-{}", e.path.to_string_lossy())))
+            .debug_selector(move || format!("disclosure-{name}"))
+            .w(px(DISCLOSURE_W))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon(if open { "chevron-down" } else { "chevron-right" }).xsmall().text_color(p.muted))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |w, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    toggle_folder(w, ix, &path, ev.modifiers.alt, window, cx);
+                }),
+            ),
+    )
+    .into_any_element()
+}
+
+/// With ⌥ an expanding press expands every level below the folder (FW-15); collapsing forgets them anyway.
+fn toggle_folder(w: &mut Workspace, ix: usize, dir: &Path, all_levels: bool, window: &mut Window, cx: &mut Context<Workspace>) {
+    if w.active_pane != ix {
+        w.activate_pane(ix, window, cx);
+    }
+    if !w.collapse_folder(dir, cx) && w.expand_folder(dir, cx) && all_levels {
+        w.expand_all(dir, cx);
+    }
+    w.focus_browser(window, cx);
+}
+
+/// FW-14 ←/→ in list view: → expands a collapsed folder or steps onto its first child; ← collapses an
+/// expanded folder or steps up to the parent row. Files and app bundles ignore →. With several
+/// items selected, like Finder, it only expands or collapses every selected folder.
+pub(crate) fn tree_arrow(w: &mut Workspace, right: bool, cx: &mut Context<Workspace>) {
+    if w.search.active_for(w.tab().id) {
+        return;
+    }
+    if w.tab().selection.len() > 1 {
+        return toggle_selected_folders(w, right, cx);
+    }
+    let Some(cursor) = w.focused_entry() else { return };
+    let (depth, first_child) = {
+        let rows = w.tree_rows_for(w.tab());
+        let Some(at) = rows.iter().position(|r| r.entry.path == cursor.path) else { return };
+        let depth = rows[at].depth;
+        (depth, rows.get(at + 1).filter(|r| r.depth > depth).map(|r| r.entry.path.clone()))
+    };
+    let expanded = w.tab().expanded.contains(&cursor.path);
+    let target = match (right, expanded) {
+        (true, false) if expandable(&cursor) => {
+            w.expand_folder(&cursor.path, cx);
+            None
+        }
+        (true, true) => first_child,
+        (false, true) => {
+            w.collapse_folder(&cursor.path, cx);
+            None
+        }
+        (false, false) if depth > 0 => cursor.path.parent().map(Path::to_path_buf),
+        _ => None,
+    };
+    if let Some(target) = target {
+        w.move_cursor_with(cx, |t, _| t.select_only(&target));
+    }
+}
+
+fn toggle_selected_folders(w: &mut Workspace, expand: bool, cx: &mut Context<Workspace>) {
+    let folders: Vec<_> = w.selected_entries().into_iter().filter(expandable).map(|e| e.path).collect();
+    for dir in &folders {
+        if expand {
+            w.expand_folder(dir, cx);
+        } else {
+            w.collapse_folder(dir, cx);
+        }
+    }
+}
+
+/// Pane index and column of the dragged list column handle.
+#[derive(Clone, PartialEq)]
+struct ColumnDrag(usize, usize);
 
 pub enum DisplayItem {
     Header(&'static str),
     Row(usize),
 }
 
-/// Rows plus kind section headers when grouping (N02 group).
-pub fn display_items(rows: &[&Entry], group: bool) -> Vec<DisplayItem> {
+/// Rows plus kind section headers when grouping (N02 group). Only top-level rows open a
+/// section; an expanded folder's children stay right below it (FW-13).
+pub fn display_items(rows: &[TreeRow], group: bool) -> Vec<DisplayItem> {
     let mut out = Vec::with_capacity(rows.len() + 8);
     let mut last: Option<&'static str> = None;
-    for (i, e) in rows.iter().enumerate() {
+    for (i, row) in rows.iter().enumerate() {
+        let e = row.entry;
         let k = if e.is_dir() { "Folders" } else { e.kind_label() };
-        if group && last != Some(k) {
+        if group && row.depth == 0 && last != Some(k) {
             out.push(DisplayItem::Header(k));
             last = Some(k);
         }
@@ -664,7 +789,7 @@ pub fn display_items(rows: &[&Entry], group: bool) -> Vec<DisplayItem> {
 }
 
 /// Row index → index in the displayed list (headers shift it when grouping).
-pub fn display_index(rows: &[&Entry], group: bool, row: usize) -> usize {
+pub fn display_index(rows: &[TreeRow], group: bool, row: usize) -> usize {
     display_items(rows, group).iter().position(|d| matches!(d, DisplayItem::Row(i) if *i == row)).unwrap_or(row)
 }
 
@@ -762,6 +887,7 @@ fn icon_rows(
             let tab = w.panes[ix].tab().clone();
             let rows = w.rows_for(&tab);
             let gutter = bar_gutter(cx);
+            let anchor = anchor_path(w, ix);
             range
                 .map(|r| {
                     let items = &rows[(r * per_row).min(rows.len())..((r + 1) * per_row).min(rows.len())];
@@ -801,6 +927,7 @@ fn icon_rows(
                                     .child(tag_dots(e))
                                     .children(clip_mark(w, e, &p)),
                             )
+                            .when(is_anchor(&anchor, &e.path), |d| d.on_prepaint(record_row(w, ix, &e.path)))
                             .on_click(cx.listener(move |w, ev, window, cx| click_entry(w, ix, &path, ev, window, cx)))
                             .on_mouse_down(
                                 MouseButton::Right,
@@ -862,9 +989,10 @@ fn render_columns(w: &Workspace, ix: usize, window: &mut Window, cx: &mut Contex
                 uniform_list(
                     list_id,
                     count,
-                    cx.processor(move |_w: &mut Workspace, range: std::ops::Range<usize>, _window, cx| {
+                    cx.processor(move |w: &mut Workspace, range: std::ops::Range<usize>, _window, cx| {
                         let p = palette(cx);
                         let gutter = bar_gutter(cx);
+                        let anchor = if is_current { anchor_path(w, ix) } else { None };
                         entries[range.start.min(count)..range.end.min(count)]
                             .iter()
                             .map(|e| {
@@ -888,6 +1016,7 @@ fn render_columns(w: &Workspace, ix: usize, window: &mut Window, cx: &mut Contex
                                     .child(div().flex_1().truncate().child(e.display_name()))
                                     .child(tag_dots(e))
                                     .when(e.is_dir(), |d| d.child(icon("chevron-right").xsmall().text_color(p.muted)))
+                                    .when(is_anchor(&anchor, &e.path), |d| d.on_prepaint(record_row(w, ix, &e.path)))
                                     .on_mouse_down(MouseButton::Right, {
                                         let (path, dir) = (path.clone(), dir.clone());
                                         cx.listener(move |w, _, window, cx| {
@@ -932,5 +1061,6 @@ impl Workspace {
         let live: std::collections::HashSet<TabId> = self.panes.iter().flat_map(|p| p.tabs.iter().map(|t| t.id)).collect();
         self.scroll.retain(|id, _| live.contains(id));
         self.column_scroll.borrow_mut().retain(|id, _| live.contains(id));
+        self.prune_row_cache(&live);
     }
 }

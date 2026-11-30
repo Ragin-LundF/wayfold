@@ -2,10 +2,12 @@
 //!
 //! Per top-level source: validate → resolve conflict → either `rename` (same-volume move) or
 //! chunked copy into an owned temp sibling, publish with `RENAME_EXCL`, and for moves fsync
-//! the destination folder, then delete each source entry only if it is unchanged. On error or cancel the source stays and only
+//! the destination folder, verify the copy if asked, then delete each source entry only if it is unchanged. On error or cancel the source stays and only
 //! the temp path this task created is removed.
+//! A merge (folder on existing folder) sends each item of the source folder through the same
+//! path, recursing into clashing subfolders.
 
-use super::{ConflictAction, Control, TransferEvent, TransferMode, TransferRequest, TransferState, Tuning};
+use super::{ConflictAction, Control, TransferEvent, TransferMode, TransferRequest, TransferState, Tuning, Verify, VerifyProblem};
 use crate::ops::journal::{self, JournalOp, TEMP_PREFIX, journaled};
 use crate::ops::trash::move_to_trash;
 use crate::ops::{
@@ -36,7 +38,8 @@ impl From<io::Error> for Stop {
     }
 }
 
-/// A source entry copied during a move, with the state it had; deleted only if unchanged.
+/// A source entry copied during a move or a verified transfer, with the state it had; verify
+/// checks its target, and a move deletes it only if unchanged.
 struct Copied {
     path: PathBuf,
     id: FileIdentity,
@@ -49,6 +52,13 @@ struct Copied {
 /// Where to write after conflict resolution: the target and, for Replace, the identity of
 /// the existing item that may go to the trash.
 type WritePlan = (PathBuf, Option<FileIdentity>);
+
+/// The outcome of conflict resolution.
+enum Plan {
+    Write(WritePlan),
+    /// Put the source folder's items into this existing folder.
+    Merge(PathBuf),
+}
 
 pub(super) struct Worker {
     id: String,
@@ -63,11 +73,19 @@ pub(super) struct Worker {
     current: PathBuf,
     last_emit: Instant,
     sticky: Option<ConflictAction>,
+    /// Merge applies to the remaining folder-on-folder conflicts (it takes precedence over `sticky` there).
+    sticky_merge: bool,
+    /// > 0 while a merge runs: its items report only failures and skips, the merged folder reports done.
+    merge_depth: usize,
+    /// Skipped and failed items reported so far; a merge compares it to see whether all its items went.
+    problems: usize,
     // shortcut: one PathBuf per entry of the top-level item being moved (memory grows with tree size),
     // upgrade to re-walking the source after publish if moves of multi-million-entry trees matter.
     copied: Vec<Copied>,
     moved: Vec<PathBuf>,
     renamed: Vec<RenamedItem>,
+    verify_problems: Vec<VerifyProblem>,
+    verified_any: bool,
     failed: bool,
 }
 
@@ -92,9 +110,14 @@ impl Worker {
             current: PathBuf::new(),
             last_emit: Instant::now(),
             sticky: None,
+            sticky_merge: false,
+            merge_depth: 0,
+            problems: 0,
             copied: Vec::new(),
             moved: Vec::new(),
             renamed: Vec::new(),
+            verify_problems: Vec::new(),
+            verified_any: false,
             failed: false,
         }
     }
@@ -109,6 +132,10 @@ impl Worker {
         if !self.renamed.is_empty() {
             let renamed = std::mem::take(&mut self.renamed);
             self.send(TransferEvent::Undo(UndoAction::Renamed(renamed)));
+        }
+        if self.verified_any {
+            let problems = std::mem::take(&mut self.verify_problems);
+            self.send(TransferEvent::Verified(problems));
         }
         self.emit_progress();
         let state = match outcome {
@@ -202,9 +229,14 @@ impl Worker {
         self.req.mode == TransferMode::Copy || self.tuning.force_copy || fs::symlink_metadata(src).is_ok_and(|m| m.dev() != self.dest_dev)
     }
 
+    // A same-volume rename moves the item itself, no data is copied: it needs no verification.
     fn move_by_rename(&mut self, index: usize, src: &Path, src_id: FileIdentity, mut target: PathBuf) -> Result<(), Stop> {
         loop {
-            let Some((to, replace)) = self.decide(src, target)? else { return Ok(()) };
+            let (to, replace) = match self.decide(src, target)? {
+                None => return Ok(()),
+                Some(Plan::Merge(to)) => return self.merge(index, src, to),
+                Some(Plan::Write(plan)) => plan,
+            };
             let r = journaled(JournalOp::Move, src, &to, || self.publish(src, &to, replace));
             match r {
                 Ok(()) => {
@@ -226,12 +258,93 @@ impl Worker {
     }
 
     fn copy_and_publish(&mut self, index: usize, src: &Path, target: PathBuf) -> Result<(), Stop> {
-        let Some(plan) = self.decide(src, target)? else { return Ok(()) };
-        self.copy_planned(index, src, plan)
+        match self.decide(src, target)? {
+            None => Ok(()),
+            Some(Plan::Merge(to)) => self.merge(index, src, to),
+            Some(Plan::Write(plan)) => self.copy_planned(index, src, plan),
+        }
+    }
+
+    /// Puts the items of the folder `src` into the existing folder `to` and reports `src`.
+    fn merge(&mut self, index: usize, src: &Path, to: PathBuf) -> Result<(), Stop> {
+        let (undo_len, problems) = (self.renamed.len(), self.problems);
+        self.merge_depth += 1;
+        let merged = self.merge_entries(index, src, &to);
+        self.merge_depth -= 1;
+        // shortcut: a merge is not undoable (undo cannot recreate the removed source folders), the
+        // conflict dialog and the "partly merged" message say so; upgrade by recording the removed folders in the undo action.
+        self.renamed.truncate(undo_len);
+        merged?;
+        let removed = if self.req.mode == TransferMode::Move { fs::remove_dir(src) } else { Ok(()) };
+        if self.req.mode == TransferMode::Move && removed.is_ok() {
+            self.moved.push(src.to_path_buf());
+        }
+        match removed {
+            Ok(()) if self.problems == problems => self.item(ItemResult::new(src, ItemOutcome::Done(to))),
+            Err(e) if e.raw_os_error() != Some(libc::ENOTEMPTY) && self.problems == problems => {
+                let why = format!("merged into {}, but the folder could not be removed (not undoable): {e}", to.display());
+                self.item(ItemResult::failed(src, why));
+            }
+            // The items left behind were reported as skipped or failed.
+            _ => {
+                let why = format!("partly merged into {}; the remaining items stayed in place (not undoable)", to.display());
+                self.item(ItemResult::new(src, ItemOutcome::Skipped(why)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Each item of `src` goes to `to` like a top-level item (journaled, verified, asking on a
+    /// clash), except that clashing subfolders are merged and a clashing `.DS_Store` keeps the
+    /// target's. A move removes each emptied subfolder; `merge` removes `src` itself.
+    fn merge_entries(&mut self, index: usize, src: &Path, to: &Path) -> Result<(), Stop> {
+        // Names first: renaming items out of a folder while reading it may skip entries.
+        let entries = match fs::read_dir(src) {
+            Ok(entries) => entries.collect::<Vec<_>>(),
+            Err(e) => {
+                self.item(ItemResult::failed(src, e));
+                return Ok(());
+            }
+        };
+        let mut names = Vec::with_capacity(entries.len());
+        for entry in entries {
+            match entry {
+                Ok(e) => names.push(e.file_name()),
+                Err(e) => self.item(ItemResult::failed(src, e)),
+            }
+        }
+        for name in names {
+            self.checkpoint()?;
+            let (child, target) = (src.join(&name), to.join(&name));
+            let Ok(md) = fs::symlink_metadata(&child) else { continue };
+            if md.is_dir() && is_folder(&target) {
+                self.merge_entries(index, &child, &target)?;
+                if self.req.mode == TransferMode::Move
+                    && let Err(e) = fs::remove_dir(&child)
+                    && e.raw_os_error() != Some(libc::ENOTEMPTY)
+                {
+                    self.item(ItemResult::failed(&child, e));
+                }
+            } else if name == ".DS_Store" && md.is_file() && fs::symlink_metadata(&target).is_ok_and(|t| t.is_file()) {
+                // Finder view settings on both sides: not worth a question. A move drops the
+                // source's so its folder can be removed.
+                if self.req.mode == TransferMode::Move
+                    && let Err(e) = fs::remove_file(&child)
+                {
+                    self.item(ItemResult::failed(&child, e));
+                }
+            } else if self.needs_copy(&child) {
+                self.copy_and_publish(index, &child, target)?;
+            } else {
+                self.move_by_rename(index, &child, FileIdentity { dev: md.dev(), ino: md.ino() }, target)?;
+            }
+        }
+        Ok(())
     }
 
     fn copy_planned(&mut self, index: usize, src: &Path, (mut to, mut replace): WritePlan) -> Result<(), Stop> {
-        let temp = self.req.dest_dir.join(format!("{TEMP_PREFIX}{}-{index}", self.id));
+        // Beside the target, so publishing stays a same-folder rename even below a merged folder.
+        let temp = to.parent().unwrap_or(&self.req.dest_dir).join(format!("{TEMP_PREFIX}{}-{index}", self.id));
         let op = if self.req.mode == TransferMode::Move { JournalOp::Move } else { JournalOp::Copy };
         let jid = match journal::intent(op, src, &to, &temp) {
             Ok(id) => id,
@@ -248,7 +361,9 @@ impl Worker {
             match self.publish(&temp, &to, replace) {
                 Ok(()) => break,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match self.decide(src, to.clone()) {
-                    Ok(Some(plan)) => (to, replace) = plan,
+                    Ok(Some(Plan::Write(plan))) => (to, replace) = plan,
+                    // shortcut: a folder that appeared during the copy is not merged; the source stays.
+                    Ok(Some(Plan::Merge(_))) => result = Err(io::Error::other("a folder with this name appeared during the copy").into()),
                     Ok(None) => result = Err(Stop::Reported),
                     Err(stop) => result = Err(stop),
                 },
@@ -262,7 +377,20 @@ impl Worker {
         }
         match result {
             Ok(()) => {
-                if self.req.mode != TransferMode::Move {
+                let kept = if self.req.mode == TransferMode::Move { "; the original was kept" } else { "" };
+                let problems = match self.verify(src, &to) {
+                    Ok(n) => n,
+                    Err(stop) => {
+                        self.item(ItemResult::failed(src, format!("copied to {}, but not verified (cancelled){kept}", to.display())));
+                        journal::done(&jid);
+                        return Err(stop);
+                    }
+                };
+                if problems > 0 {
+                    let trashed = if replace.is_some() { "; the replaced item is in the Trash" } else { "" };
+                    let why = format!("copied to {}, but {problems} item(s) failed verification{kept}{trashed}", to.display());
+                    self.item(ItemResult::failed(src, why));
+                } else if self.req.mode != TransferMode::Move {
                     self.item(ItemResult::new(src, ItemOutcome::Done(to)));
                 } else if let Err(e) = sync_dir(to.parent().unwrap_or(&self.req.dest_dir)) {
                     // Deleting the source before the copy is durable could lose the only copy.
@@ -291,9 +419,11 @@ impl Worker {
 
     /// Resolves a conflict at `target`; `None` means the item is finished (skipped or failed
     /// and already reported).
-    fn decide(&mut self, src: &Path, target: PathBuf) -> Result<Option<WritePlan>, Stop> {
-        let Ok(existing) = identity(&target) else { return Ok(Some((target, None))) };
+    fn decide(&mut self, src: &Path, target: PathBuf) -> Result<Option<Plan>, Stop> {
+        let Ok(existing) = identity(&target) else { return Ok(Some(Plan::Write((target, None)))) };
+        let folders = is_folder(src) && is_folder(&target);
         let action = match self.sticky {
+            _ if folders && self.sticky_merge => ConflictAction::Merge,
             Some(a) => a,
             None => self.ask(src, &target)?,
         };
@@ -304,13 +434,22 @@ impl Worker {
             }
             ConflictAction::KeepBoth => {
                 let dir = target.parent().unwrap_or(Path::new("/"));
-                Some((unique_name(dir, target.file_name().unwrap_or_default()), None))
+                Some(Plan::Write((unique_name(dir, target.file_name().unwrap_or_default()), None)))
             }
             ConflictAction::Replace if is_inside(src, &target) => {
                 self.item(ItemResult::failed(src, "cannot replace a folder that contains the item"));
                 None
             }
-            ConflictAction::Replace => Some((target, Some(existing))),
+            ConflictAction::Replace => Some(Plan::Write((target, Some(existing)))),
+            ConflictAction::Merge if !folders => {
+                self.item(ItemResult::new(src, ItemOutcome::Skipped("only folders can be merged".into())));
+                None
+            }
+            ConflictAction::Merge if is_inside(src, &target) => {
+                self.item(ItemResult::failed(src, "cannot merge into a folder that contains the item"));
+                None
+            }
+            ConflictAction::Merge => Some(Plan::Merge(target)),
         })
     }
 
@@ -345,8 +484,10 @@ impl Worker {
                 return Err(Stop::Cancelled);
             }
             if let Some(a) = c.answer.take() {
-                if a.apply_to_remaining {
-                    self.sticky = Some(a.action);
+                match a.action {
+                    ConflictAction::Merge if a.apply_to_remaining => self.sticky_merge = true,
+                    action if a.apply_to_remaining => self.sticky = Some(action),
+                    _ => {}
                 }
                 self.send(TransferEvent::State(TransferState::Running));
                 return Ok(a.action);
@@ -404,7 +545,7 @@ impl Worker {
         } else {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "special files are not copied").into());
         }
-        if self.req.mode == TransferMode::Move {
+        if self.req.mode == TransferMode::Move || self.req.verify != Verify::Off {
             let file = ft.is_file().then(|| (md.len(), md.modified().ok()));
             let id = FileIdentity { dev: md.dev(), ino: md.ino() };
             self.copied.push(Copied { path: src.to_path_buf(), id, file, is_dir: ft.is_dir() });
@@ -459,6 +600,52 @@ impl Worker {
         Ok(())
     }
 
+    /// Checks each entry copied from `src` at its place below the published `to`, records the
+    /// problems and returns how many it found. Runs before a move deletes anything; honours
+    /// pause and cancel between entries and cancel inside a checksum: a pause waits until the file
+    /// being hashed is done.
+    fn verify(&mut self, src: &Path, to: &Path) -> Result<usize, Stop> {
+        if self.req.verify == Verify::Off {
+            return Ok(0);
+        }
+        if let Some(hook) = self.tuning.before_verify {
+            hook(to);
+        }
+        let jid = journal::intent(JournalOp::Verify, src, to, Path::new("")).ok();
+        let before = self.verify_problems.len();
+        let checked = self.verify_entries(src, to);
+        if let Some(id) = jid {
+            journal::done(&id);
+        }
+        checked?;
+        self.verified_any = true;
+        Ok(self.verify_problems.len() - before)
+    }
+
+    fn verify_entries(&mut self, src: &Path, to: &Path) -> Result<(), Stop> {
+        for i in 0..self.copied.len() {
+            self.checkpoint()?;
+            let c = &self.copied[i];
+            let target = match c.path.strip_prefix(src) {
+                Ok(rel) if !rel.as_os_str().is_empty() => to.join(rel),
+                _ => to.to_path_buf(),
+            };
+            let Ok(md) = fs::symlink_metadata(&target) else {
+                self.verify_problems.push(VerifyProblem::Missing(target));
+                continue;
+            };
+            let Some((len, _)) = c.file else { continue };
+            let same =
+                md.is_file() && md.len() == len && (self.req.verify == Verify::Size || same_content(&c.path, &target, &self.ctl.cancel));
+            if !same {
+                // A hash stopped by cancel is no mismatch.
+                self.checkpoint()?;
+                self.verify_problems.push(VerifyProblem::Mismatch(target));
+            }
+        }
+        Ok(())
+    }
+
     /// Deletes copied source entries (recorded children first) that are unchanged since they were copied.
     fn remove_sources(&mut self, src: &Path, to: &Path) {
         for c in std::mem::take(&mut self.copied) {
@@ -488,8 +675,14 @@ impl Worker {
     }
 
     fn item(&mut self, r: ItemResult) {
-        if matches!(r.outcome, ItemOutcome::Failed(_)) {
-            self.failed = true;
+        match r.outcome {
+            ItemOutcome::Done(_) if self.merge_depth > 0 => return,
+            ItemOutcome::Done(_) => {}
+            ItemOutcome::Failed(_) => {
+                self.failed = true;
+                self.problems += 1;
+            }
+            ItemOutcome::Skipped(_) => self.problems += 1,
         }
         self.send(TransferEvent::Item(r));
     }
@@ -520,6 +713,13 @@ fn trash_replaced(target: &Path, replace: Option<FileIdentity>) -> io::Result<Op
         Ok(_) => Err(io::Error::other("the existing item changed; it was not replaced")),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
+    }
+}
+
+fn same_content(a: &Path, b: &Path, cancel: &crate::pool::CancelToken) -> bool {
+    match (crate::compare::hash_file(a, cancel), crate::compare::hash_file(b, cancel)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
     }
 }
 
@@ -555,6 +755,11 @@ fn free_space(dir: &Path) -> Option<u64> {
     // SAFETY: statfs fills the zeroed struct for a valid NUL-terminated path.
     let mut s: libc::statfs = unsafe { std::mem::zeroed() };
     (unsafe { libc::statfs(c.as_ptr(), &mut s) } == 0).then(|| s.f_bavail.saturating_mul(u64::from(s.f_bsize)))
+}
+
+/// A folder itself, not a link to one.
+fn is_folder(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
 }
 
 /// `dest` is `src` or below it (resolving links in both).
