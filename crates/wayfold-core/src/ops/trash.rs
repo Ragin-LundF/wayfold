@@ -15,8 +15,8 @@ pub fn use_test_trash(dir: Option<PathBuf>) {
 pub(crate) fn move_to_trash(path: &Path) -> io::Result<PathBuf> {
     let seam = TEST_TRASH.lock().unwrap_or_else(|e| e.into_inner()).clone();
     match test_trash_dir(seam, cfg!(test)) {
-        Some(dir) => move_to_test_trash(path, &dir),
-        None => ns_trash(path),
+        Some(dir) => move_into(path, &dir),
+        None => ns_trash(path).or_else(|e| when_refused(e, |refused| finder_trash(path, refused))),
     }
 }
 
@@ -25,12 +25,94 @@ fn test_trash_dir(seam: Option<PathBuf>, core_test: bool) -> Option<PathBuf> {
     seam.or_else(|| core_test.then(|| crate::storage::data_dir().join("test-trash")))
 }
 
-fn move_to_test_trash(path: &Path, dir: &Path) -> io::Result<PathBuf> {
+fn move_into(path: &Path, dir: &Path) -> io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     let to = super::unique_name(dir, name);
     super::rename_excl(path, &to)?;
     Ok(to)
+}
+
+/// macOS refuses Move to Trash (Cocoa 513) for items in an iCloud-synced Desktop or Documents
+/// folder that another app created, even with Full Disk Access; Finder is allowed. Only a
+/// permission refusal goes to `fallback`, which returns the error to report (often the refusal itself,
+/// so the FDA help still shows).
+fn when_refused(refused: io::Error, fallback: impl FnOnce(io::Error) -> io::Result<PathBuf>) -> io::Result<PathBuf> {
+    if refused.kind() != io::ErrorKind::PermissionDenied {
+        return Err(refused);
+    }
+    fallback(refused)
+}
+
+/// Only plain items a rename could move: Finder would trash a symlink's target (`as alias`
+/// resolves it), ask about locked items, and ask for a password in a folder the user cannot write.
+fn finder_may_trash(path: &Path) -> bool {
+    use std::os::macos::fs::MetadataExt as _;
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
+    let locked = meta.st_flags() & (libc::UF_IMMUTABLE | libc::SF_IMMUTABLE | libc::UF_APPEND | libc::SF_APPEND) != 0;
+    let parent_writable = path.parent().and_then(|p| super::cstr(p).ok()).is_some_and(|p| {
+        // SAFETY: a valid NUL-terminated path.
+        unsafe { libc::access(p.as_ptr(), libc::W_OK) == 0 }
+    });
+    !meta.file_type().is_symlink() && !locked && parent_writable
+}
+
+/// Asks Finder to trash `path` (keeps "Put Back"); returns where it landed. The first call shows
+/// macOS's Automation prompt (NSAppleEventsUsageDescription). The path goes in as an argument,
+/// never into the script text.
+/// shortcut: one osascript per refused item (~0.2 s each); batch them in one script if users trash
+/// many such items at once.
+fn finder_trash(path: &Path, refused: io::Error) -> io::Result<PathBuf> {
+    if !finder_may_trash(path) {
+        return Err(refused);
+    }
+    const SCRIPT: &str = "on run argv\n\
+        with timeout of 600 seconds\n\
+        tell application \"Finder\" to set t to delete (POSIX file (item 1 of argv) as alias)\n\
+        end timeout\n\
+        return POSIX path of (t as alias)\nend run";
+    let out = match std::process::Command::new("/usr/bin/osascript").arg("-e").arg(SCRIPT).arg(path).output() {
+        Ok(out) => out,
+        Err(e) => {
+            tracing::warn!("osascript did not start: {e}");
+            return Err(refused);
+        }
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let exists = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+    finder_outcome(out.status.success(), &stdout, &stderr, path, refused, exists)
+}
+
+/// What a Finder trash run means for the user.
+fn finder_outcome(
+    ok: bool,
+    stdout: &str,
+    stderr: &str,
+    path: &Path,
+    refused: io::Error,
+    exists: impl Fn(&Path) -> bool,
+) -> io::Result<PathBuf> {
+    if ok {
+        // osascript ends its output with one newline; a folder's path ends with "/".
+        let landed = stdout.strip_suffix('\n').unwrap_or(stdout);
+        let landed = PathBuf::from(landed.strip_suffix('/').unwrap_or(landed));
+        if exists(&landed) {
+            return Ok(landed);
+        }
+    }
+    if !exists(path) {
+        // Finder moved it (or finished after a timeout) but WayFold does not know where: say so, never "refused".
+        return Err(io::Error::other("moved to the Trash by Finder, but WayFold cannot undo it"));
+    }
+    tracing::warn!("trash through Finder failed: {}", stderr.trim());
+    if stderr.contains("-1743") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{refused}. Allow WayFold to control Finder in System Settings › Privacy & Security › Automation"),
+        ));
+    }
+    Err(refused)
 }
 
 pub(crate) fn ns_trash(path: &Path) -> io::Result<PathBuf> {
@@ -95,6 +177,82 @@ mod tests {
         let other = trash_error("NSCocoaErrorDomain", 4, Some(("NSPOSIXErrorDomain".into(), libc::ENOENT as isize)), msg());
         assert_eq!(other.kind(), io::ErrorKind::Other);
         assert_eq!(other.to_string(), msg());
+    }
+
+    fn denied() -> io::Error {
+        io::Error::new(io::ErrorKind::PermissionDenied, "refused (Permission denied)")
+    }
+
+    #[test]
+    fn only_a_refused_trash_falls_back() {
+        let landed = PathBuf::from("/trash/a.txt");
+        assert_eq!(when_refused(denied(), |_| Ok(landed.clone())).unwrap(), landed);
+        let other = when_refused(io::Error::other("busy"), |_| panic!("only a refusal falls back")).unwrap_err();
+        assert_eq!(other.to_string(), "busy");
+    }
+
+    #[test]
+    fn finder_outcomes() {
+        let src = Path::new("/Desktop/a\n");
+        let only = |present: &'static [&'static str]| move |p: &Path| present.iter().any(|q| Path::new(q) == p);
+        // One trailing newline is osascript's; the name's own newline and a folder's "/" are handled.
+        let landed = finder_outcome(true, "/Trash/a\n\n", "", src, denied(), only(&["/Trash/a\n"])).unwrap();
+        assert_eq!(landed, Path::new("/Trash/a\n"));
+        let folder = finder_outcome(true, "/Trash/d/\n", "", src, denied(), only(&["/Trash/d"])).unwrap();
+        assert_eq!(folder, Path::new("/Trash/d"));
+
+        let lost = finder_outcome(true, "/Trash/?\n", "", src, denied(), only(&[])).unwrap_err();
+        assert!(lost.to_string().contains("cannot undo"), "gone from its place is never reported as refused: {lost}");
+        let late = finder_outcome(false, "", "AppleEvent timed out. (-1712)", src, denied(), only(&[])).unwrap_err();
+        assert!(late.to_string().contains("cannot undo"));
+
+        let no_automation =
+            finder_outcome(false, "", "Not authorized to send Apple events to Finder. (-1743)", src, denied(), only(&["/Desktop/a\n"]))
+                .unwrap_err();
+        assert_eq!(no_automation.kind(), io::ErrorKind::PermissionDenied);
+        assert!(no_automation.to_string().contains("Privacy & Security › Automation"));
+        let kept = finder_outcome(false, "", "other", src, denied(), only(&["/Desktop/a\n"])).unwrap_err();
+        assert_eq!(kept.to_string(), denied().to_string(), "the refusal stays, so the FDA help still shows");
+    }
+
+    #[test]
+    fn finder_never_gets_symlinks_or_locked_items() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("f.txt");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(finder_may_trash(&file));
+        let link = t.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(!finder_may_trash(&link), "Finder would trash the target");
+        let locked = t.path().join("locked.txt");
+        std::fs::write(&locked, b"x").unwrap();
+        let c = crate::ops::cstr(&locked).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::chflags(c.as_ptr(), libc::UF_IMMUTABLE as _) }, 0);
+        assert!(!finder_may_trash(&locked));
+        // SAFETY: as above; unlock so the temp dir can be removed.
+        unsafe { libc::chflags(c.as_ptr(), 0) };
+        assert!(!finder_may_trash(&t.path().join("missing")));
+        use std::os::unix::fs::PermissionsExt as _;
+        let ro = t.path().join("ro");
+        std::fs::create_dir(&ro).unwrap();
+        std::fs::write(ro.join("g.txt"), b"x").unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(!finder_may_trash(&ro.join("g.txt")), "Finder would ask for a password");
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Trashes a synthetic file through Finder (Automation prompt on first run); run manually with `--ignored`.
+    #[test]
+    #[ignore]
+    fn real_finder_trash_returns_location() {
+        let t = tempfile::tempdir_in(std::env::var("HOME").unwrap()).unwrap();
+        let f = t.path().join("wayfold finder-trash test.txt");
+        std::fs::write(&f, b"x").unwrap();
+        let trashed = finder_trash(&f, io::Error::other("refused")).unwrap();
+        assert!(!f.exists());
+        assert_eq!(std::fs::read(&trashed).unwrap(), b"x");
+        std::fs::remove_file(trashed).unwrap();
     }
 
     /// Moves a synthetic file into the real user Trash; run manually with `--ignored`.
