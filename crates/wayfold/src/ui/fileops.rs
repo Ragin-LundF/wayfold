@@ -346,6 +346,7 @@ impl Workspace {
             items_done: 0,
             current: None,
             errors: vec![],
+            permission_denied: false,
             sources: vec![],
             failed: vec![],
             verify: None,
@@ -408,6 +409,10 @@ impl Workspace {
                 } else {
                     format!("{} failed: {}", failures.len(), failures.join("; ")).into()
                 });
+                let denied = results.iter().any(|r| {
+                    matches!(&r.outcome, ItemOutcome::Failed(e) | ItemOutcome::Skipped(e) if wayfold_core::platform::is_permission_error(e))
+                });
+                crate::ui::fda::offer_on_status(w, denied, cx);
                 w.load(refresh, cx);
                 cx.notify();
             })

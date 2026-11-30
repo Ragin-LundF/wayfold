@@ -226,7 +226,7 @@ fn queue_open(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
 
 /// Starts a two-file copy whose first item conflicts, pauses it and dismisses the conflict dialog
 /// (skipping a.txt): the job stays active (Paused) with no dialog in the way of clicks.
-fn paused_transfer(cx: &mut TestAppContext) -> (Env, PathBuf, Entity<Workspace>, &mut VisualTestContext) {
+pub(super) fn paused_transfer(cx: &mut TestAppContext) -> (Env, PathBuf, Entity<Workspace>, &mut VisualTestContext) {
     let (env, out) = conflict_env(&["a.txt", "b.txt"]);
     let (ws, cx) = open(cx, &env);
     start(&ws, cx, TransferMode::Copy, vec![env.work().join("a.txt"), env.work().join("b.txt")], &out);

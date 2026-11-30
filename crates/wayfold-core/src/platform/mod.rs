@@ -250,6 +250,99 @@ pub fn eject_volume(path: &Path) -> Result<(), String> {
     })
 }
 
+/// Full Disk Access seam: the state `has_full_disk_access` reports, the bundle `own_app_bundle`
+/// reports, and what the FDA openers were asked to do.
+#[derive(Default)]
+struct TestFda {
+    granted: bool,
+    bundle: Option<PathBuf>,
+    opened: Vec<String>,
+}
+
+static TEST_FDA: std::sync::Mutex<Option<TestFda>> = std::sync::Mutex::new(None);
+
+fn test_fda() -> std::sync::MutexGuard<'static, Option<TestFda>> {
+    TEST_FDA.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Test seam: while on, FDA reads as not granted, there is no app bundle, and the openers below only
+/// record (see `test_fda_opened`): nothing opens System Settings, reveals in Finder or relaunches.
+pub fn use_test_fda(on: bool) {
+    *test_fda() = on.then(TestFda::default);
+}
+
+/// Test seam: the FDA state and app bundle reported while `use_test_fda` is on.
+pub fn script_test_fda(granted: bool, bundle: Option<PathBuf>) {
+    if let Some(fda) = test_fda().as_mut() {
+        fda.granted = granted;
+        fda.bundle = bundle;
+    }
+}
+
+/// What the FDA openers were asked to do while the seam was on: `open <url>`, `reveal <path>`, `relaunch <path>`.
+pub fn test_fda_opened() -> Vec<String> {
+    test_fda().as_ref().map(|fda| fda.opened.clone()).unwrap_or_default()
+}
+
+/// Privacy & Security > Full Disk Access in System Settings.
+pub const FULL_DISK_ACCESS_URL: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
+
+/// True when this process has Full Disk Access: only then may it open the user's TCC database. One
+/// `open` (closed at once, nothing read), no prompt; any failure reads as not granted.
+pub fn has_full_disk_access() -> bool {
+    if let Some(fda) = test_fda().as_ref() {
+        return fda.granted;
+    }
+    let Some(home) = std::env::var_os("HOME") else { return false };
+    std::fs::File::open(Path::new(&home).join("Library/Application Support/com.apple.TCC/TCC.db")).is_ok()
+}
+
+/// True for errors macOS gives when privacy protection or file permissions block access (EPERM, EACCES).
+pub fn is_permission_error(error: &str) -> bool {
+    error.contains("Operation not permitted") || error.contains("Permission denied")
+}
+
+/// The .app that contains `exe` (…/WayFold.app/Contents/MacOS/WayFold).
+pub fn bundle_of(exe: &Path) -> Option<PathBuf> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let app = contents.parent()?;
+    let in_bundle = macos.file_name()? == "MacOS" && contents.file_name()? == "Contents" && app.extension()? == "app";
+    in_bundle.then(|| app.to_path_buf())
+}
+
+/// The running .app; `None` for a binary outside a bundle (cargo run).
+pub fn own_app_bundle() -> Option<PathBuf> {
+    if let Some(fda) = test_fda().as_ref() {
+        return fda.bundle.clone();
+    }
+    std::env::current_exe().ok().as_deref().and_then(bundle_of)
+}
+
+/// Opens System Settings at Full Disk Access.
+pub fn open_full_disk_access_settings() -> io::Result<()> {
+    fda_open(&[FULL_DISK_ACCESS_URL.as_ref()], format!("open {FULL_DISK_ACCESS_URL}"))
+}
+
+/// Selects `path` in a Finder window.
+pub fn reveal_in_finder(path: &Path) -> io::Result<()> {
+    fda_open(&["-R".as_ref(), "--".as_ref(), path.as_os_str()], format!("reveal {}", path.display()))
+}
+
+/// Starts a new instance of the app `bundle`; the caller quits right after, so the new one starts
+/// with the rights granted since.
+pub fn relaunch(bundle: &Path) -> io::Result<()> {
+    fda_open(&["-n".as_ref(), "--".as_ref(), bundle.as_os_str()], format!("relaunch {}", bundle.display()))
+}
+
+fn fda_open(args: &[&OsStr], record: String) -> io::Result<()> {
+    if let Some(fda) = test_fda().as_mut() {
+        fda.opened.push(record);
+        return Ok(());
+    }
+    run_open_args(args)
+}
+
 /// True when macOS treats the local volume at `path` as ejectable: ejectable or removable media, or
 /// an external disk. False for internal volumes (a second APFS volume, Boot Camp) and when unknown.
 /// Never call it for a network share: the lookup may block on a stalled server.
@@ -293,6 +386,47 @@ mod tests {
     fn fw09_a_missing_app_fails_with_the_reason_open_prints() {
         let err = open_in_app(Path::new("Wayfold Test No Such App 7f3a"), &[std::env::temp_dir()]).unwrap_err();
         assert!(err.to_string().contains("Unable to find application"), "{err}");
+    }
+
+    #[test]
+    fn fda1_permission_errors_are_recognized_in_io_and_op_texts() {
+        let eperm = io::Error::from_raw_os_error(libc::EPERM).to_string();
+        let eacces = io::Error::from_raw_os_error(libc::EACCES).to_string();
+        assert!(is_permission_error(&eperm), "{eperm}");
+        assert!(is_permission_error(&eacces), "{eacces}");
+        assert!(is_permission_error("/Users/x/Desktop/a.txt: Operation not permitted (os error 1)"));
+        assert!(!is_permission_error(&io::Error::from_raw_os_error(libc::ENOENT).to_string()));
+        assert!(!is_permission_error("Disk full"));
+    }
+
+    #[test]
+    fn fda1_seam_reports_the_scripted_state_and_records_instead_of_opening() {
+        struct SeamOff;
+        impl Drop for SeamOff {
+            fn drop(&mut self) {
+                use_test_fda(false);
+            }
+        }
+        use_test_fda(true);
+        let _off = SeamOff;
+        assert!(!has_full_disk_access(), "the seam starts as not granted");
+        assert_eq!(own_app_bundle(), None, "and outside a bundle");
+        script_test_fda(true, Some(PathBuf::from("/Applications/WayFold.app")));
+        assert!(has_full_disk_access());
+        let bundle = own_app_bundle().unwrap();
+        open_full_disk_access_settings().unwrap();
+        reveal_in_finder(&bundle).unwrap();
+        relaunch(&bundle).unwrap();
+        assert_eq!(
+            test_fda_opened(),
+            [
+                format!("open {FULL_DISK_ACCESS_URL}"),
+                "reveal /Applications/WayFold.app".into(),
+                "relaunch /Applications/WayFold.app".into()
+            ]
+        );
+        drop(_off);
+        assert!(test_fda_opened().is_empty());
     }
 
     #[test]

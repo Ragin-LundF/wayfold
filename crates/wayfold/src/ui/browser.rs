@@ -139,7 +139,7 @@ pub fn render_pane(w: &Workspace, ix: usize, window: &mut Window, cx: &mut Conte
 
     let body: AnyElement = match (listing, tab.view) {
         _ if w.search.active_for(tab.id) => crate::ui::search::render_results(w, ix, cx),
-        (Some(l), _) if l.error.is_some() => status_message(&p, &format!("Cannot open folder: {}", l.error.as_deref().unwrap_or("")), true),
+        (Some(l), _) if l.error.is_some() => listing_error(&p, l.error.as_deref().unwrap_or(""), cx),
         (None, _) => status_message(&p, "Loading…", false),
         (_, ViewMode::List) => render_list(w, ix, cx).into_any_element(),
         (_, ViewMode::Icons) => render_icons(w, ix, window, cx).into_any_element(),
@@ -194,6 +194,23 @@ pub fn render_pane(w: &Workspace, ix: usize, window: &mut Window, cx: &mut Conte
                 .when(active, |d| d.on_prepaint(record_body(w, ix)))
                 .child(body),
         )
+}
+
+/// A folder that could not be listed; a permission error offers Full Disk Access while it is missing.
+fn listing_error(p: &Palette, error: &str, cx: &App) -> AnyElement {
+    let msg = format!("Cannot open folder: {error}");
+    if !crate::ui::fda::error_offers(error, cx) {
+        return status_message(p, &msg, true);
+    }
+    v_flex()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .text_color(p.danger)
+        .child(SharedString::from(msg))
+        .child(crate::ui::fda::grant_button("listing-fda"))
+        .into_any_element()
 }
 
 fn status_message(p: &Palette, msg: &str, error: bool) -> AnyElement {

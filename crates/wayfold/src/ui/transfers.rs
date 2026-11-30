@@ -41,6 +41,8 @@ pub struct TransferView {
     pub items_done: u64,
     pub current: Option<PathBuf>,
     pub errors: Vec<String>,
+    /// Whether an item failed for lack of permission (offers Full Disk Access).
+    pub permission_denied: bool,
     /// Submitted sources and the paths that failed (for Retry).
     pub sources: Vec<PathBuf>,
     pub failed: Vec<PathBuf>,
@@ -148,6 +150,7 @@ impl Workspace {
             items_done: 0,
             current: None,
             errors: vec![],
+            permission_denied: false,
             sources,
             failed: vec![],
             verify: None,
@@ -198,7 +201,9 @@ impl Workspace {
                         TransferState::Failed => format!("{} finished with {} error(s)", t.label, t.failed.len()),
                         _ => format!("{} cancelled; sources kept", t.label),
                     };
+                    let denied = t.permission_denied;
                     self.status = Some(msg.into());
+                    crate::ui::fda::offer_on_status(self, denied, cx);
                     if self.active_transfer_count() == 0 {
                         self.linger_transfer_icon(cx);
                     }
@@ -223,6 +228,7 @@ impl Workspace {
             }
             TransferEvent::Item(r) => match r.outcome {
                 ItemOutcome::Failed(e) => {
+                    t.permission_denied |= wayfold_core::platform::is_permission_error(&e);
                     t.errors.push(format!("{}: {e}", r.path.display()));
                     t.failed.push(r.path.clone());
                 }

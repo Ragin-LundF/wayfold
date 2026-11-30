@@ -1,6 +1,8 @@
 #!/bin/bash
-# Builds an unsigned WayFold.app (OQ-4): release binary, Info.plist, third-party notices.
-# Ad-hoc signed only, so Gatekeeper asks on first launch (right-click > Open).
+# Builds WayFold.app (OQ-4): release binary, Info.plist, third-party notices.
+# Not notarized, so Gatekeeper asks on first launch (right-click > Open). Signed with the stable
+# "WayFold Local Signing" certificate (scripts/make-signing-cert.sh) when it is in the keychain, so
+# macOS keeps privacy permissions across builds; otherwise ad-hoc, and every build loses them.
 # Output: target/release/WayFold.app; with --dmg also target/release/WayFold_<version>_aarch64.dmg
 # (the asset name the Homebrew tap's update workflow looks for).
 set -euo pipefail
@@ -67,7 +69,18 @@ cat > "$app/Contents/Info.plist" <<EOF
 EOF
 
 plutil -lint "$app/Contents/Info.plist" >/dev/null
-codesign --force --deep --sign - "$app"
+identity="${WAYFOLD_SIGN_IDENTITY:-WayFold Local Signing}"
+ids="$(security find-identity -v -p codesigning)"
+if grep -qF "\"$identity\"" <<<"$ids"; then
+  codesign --force --deep --sign "$identity" "$app"
+elif [ -n "${WAYFOLD_REQUIRE_SIGNING:-}" ]; then
+  echo "error: signing identity \"$identity\" not found or not trusted" >&2
+  exit 1
+else
+  echo "warning: no \"$identity\" signing identity (run scripts/make-signing-cert.sh);" \
+    "signing ad-hoc, so macOS asks for folder permissions again after every update" >&2
+  codesign --force --deep --sign - "$app"
+fi
 echo "Built $app ($version)"
 
 if [ "${1:-}" = "--dmg" ]; then

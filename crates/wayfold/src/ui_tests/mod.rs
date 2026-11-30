@@ -8,6 +8,7 @@ mod connect;
 mod context_menus;
 mod demo;
 mod drop;
+mod fda;
 mod file_commands;
 mod flat_view;
 mod folder_history;

@@ -8,6 +8,7 @@ pub mod clipboard;
 pub mod connect;
 pub mod entry_menu;
 pub mod expand_all;
+pub mod fda;
 pub mod fileops;
 pub mod folder_history;
 pub mod folder_watch;

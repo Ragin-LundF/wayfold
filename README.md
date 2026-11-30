@@ -71,7 +71,7 @@ Full details per version are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Comparison
 
-How WayFold compares with other Mac file managers. Facts come from the vendors' public pages, checked on 2026-11-28 (sources below). Pages change, so check the vendor before you buy. "?" means I could not confirm it from an official page. WayFold is an early version (0.4.0), and the table shows where others are ahead.
+How WayFold compares with other Mac file managers. Facts come from the vendors' public pages, checked on 2026-11-28 (sources below). Pages change, so check the vendor before you buy. "?" means I could not confirm it from an official page. WayFold is an early version (0.5.0), and the table shows where others are ahead.
 
 | | WayFold | Finder | Path Finder | ForkLift | Commander One |
 | --- | --- | --- | --- | --- | --- |

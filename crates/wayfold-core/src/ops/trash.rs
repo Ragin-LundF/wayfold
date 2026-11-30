@@ -37,10 +37,38 @@ pub(crate) fn ns_trash(path: &Path) -> io::Result<PathBuf> {
     use objc2_foundation::{NSFileManager, NSURL};
     let url = NSURL::from_file_path(path).ok_or(io::ErrorKind::InvalidInput)?;
     let mut out = None;
-    NSFileManager::defaultManager()
-        .trashItemAtURL_resultingItemURL_error(&url, Some(&mut out))
-        .map_err(|e| io::Error::other(e.localizedDescription().to_string()))?;
+    NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(&url, Some(&mut out)).map_err(|e| ns_error_to_io(&e))?;
     out.and_then(|u| u.to_file_path()).ok_or_else(|| io::Error::other("trash did not report the new location"))
+}
+
+fn ns_error_to_io(e: &objc2_foundation::NSError) -> io::Error {
+    use objc2_foundation::{NSError, NSUnderlyingErrorKey};
+    // SAFETY: a Foundation constant, valid for the whole process.
+    let key = unsafe { NSUnderlyingErrorKey };
+    let underlying = e.userInfo().objectForKey(key).and_then(|u| u.downcast::<NSError>().ok());
+    trash_error(
+        &e.domain().to_string(),
+        e.code(),
+        underlying.as_ref().map(|u| (u.domain().to_string(), u.code())),
+        e.localizedDescription().to_string(),
+    )
+}
+
+const NS_FILE_READ_NO_PERMISSION: isize = 257;
+const NS_FILE_WRITE_NO_PERMISSION: isize = 513;
+
+/// A refused trash becomes `PermissionDenied`, with text `platform::is_permission_error` matches even
+/// when macOS localizes the description.
+fn trash_error(domain: &str, code: isize, underlying: Option<(String, isize)>, description: String) -> io::Error {
+    let is_posix_denied = |d: &str, c: isize| d == "NSPOSIXErrorDomain" && (c == libc::EPERM as isize || c == libc::EACCES as isize);
+    let denied = (domain == "NSCocoaErrorDomain" && matches!(code, NS_FILE_READ_NO_PERMISSION | NS_FILE_WRITE_NO_PERMISSION))
+        || is_posix_denied(domain, code)
+        || underlying.is_some_and(|(d, c)| is_posix_denied(&d, c));
+    if denied {
+        io::Error::new(io::ErrorKind::PermissionDenied, format!("{description} (Permission denied)"))
+    } else {
+        io::Error::other(description)
+    }
 }
 
 #[cfg(test)]
@@ -55,6 +83,18 @@ mod tests {
         let dir = PathBuf::from("/tmp/seam");
         assert_eq!(test_trash_dir(Some(dir.clone()), false), Some(dir));
         assert!(test_trash_dir(None, true).is_some(), "core tests always redirect");
+    }
+
+    #[test]
+    fn fda1_refused_trash_reads_as_permission_denied() {
+        let denied = |e: io::Error| e.kind() == io::ErrorKind::PermissionDenied && crate::platform::is_permission_error(&e.to_string());
+        let msg = || "„a.txt“ konnte nicht verschoben werden.".to_owned();
+        assert!(denied(trash_error("NSCocoaErrorDomain", 257, None, msg())));
+        assert!(denied(trash_error("NSCocoaErrorDomain", 513, None, msg())));
+        assert!(denied(trash_error("NSCocoaErrorDomain", 3328, Some(("NSPOSIXErrorDomain".into(), libc::EPERM as isize)), msg())));
+        let other = trash_error("NSCocoaErrorDomain", 4, Some(("NSPOSIXErrorDomain".into(), libc::ENOENT as isize)), msg());
+        assert_eq!(other.kind(), io::ErrorKind::Other);
+        assert_eq!(other.to_string(), msg());
     }
 
     /// Moves a synthetic file into the real user Trash; run manually with `--ignored`.

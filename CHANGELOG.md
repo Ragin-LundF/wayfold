@@ -2,6 +2,14 @@
 
 All notable changes to WayFold are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 0.5.0 - 2026-11-30
+
+### Added
+- **Help with Full Disk Access.** When macOS refuses access to a file or folder (for example deleting a file on the Desktop), the message offers **Grant Full Disk Access…**. It shows the steps, opens the right page in System Settings, and offers **Quit & Reopen** once access is granted. Settings › General shows whether WayFold has Full Disk Access.
+
+### Fixed
+- **macOS keeps WayFold's folder permissions across updates.** WayFold is now signed with the same certificate in every release, so it no longer asks again for Desktop, Documents or Downloads after each update. You are asked one last time after updating to this version.
+
 ## 0.4.0 - 2026-11-30
 
 ### Added
