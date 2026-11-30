@@ -1,7 +1,10 @@
 //! Every user command is a GPUI action, so the keymap, menus, context menus and the
 //! command palette dispatch the same thing.
 
-use gpui_kit::{App, KeyBinding, Menu, MenuItem, OsAction, actions};
+use crate::app::keymap;
+use crate::app::settings_model::{KeyPreset, Settings, app_display_name};
+use gpui_kit::{App, Global, KeyBinding, Menu, MenuItem, NoAction, OsAction, SharedString, actions};
+use std::path::PathBuf;
 
 actions!(
     wayfold,
@@ -16,6 +19,7 @@ actions!(
         FocusPath,
         Refresh,
         OpenCommandPalette,
+        ClearFolderHistory,
         // Workspace (N03)
         NewTab,
         NewWindow,
@@ -24,6 +28,11 @@ actions!(
         PrevTab,
         ToggleSplit,
         FocusOtherPane,
+        // Saved workspaces (FW-30)
+        SaveWorkspace,
+        SwitchWorkspace,
+        RenameWorkspace,
+        DeleteWorkspace,
         // Views (N02/N04)
         ViewIcons,
         ViewList,
@@ -40,6 +49,8 @@ actions!(
         ToggleSizeColumn,
         ToggleKindColumn,
         ToggleModifiedColumn,
+        ToggleAllSizes,
+        ToggleFlatView,
         // Selection (N05)
         SelectAll,
         SelectNext,
@@ -56,19 +67,31 @@ actions!(
         ExtendPageUp,
         SelectLeft,
         SelectRight,
+        SelectByPattern,
         // Clipboard and files (F01/F02/F05)
         CopyItems,
         CutItems,
         PasteItems,
+        PasteAndVerify,
         PasteIntoFolder,
+        CopyToOtherPane,
+        MoveToOtherPane,
+        MoveOrCopyTo,
         ClearClipboard,
         CopyPath,
+        CopyQuotedPath,
+        CopyFileUrl,
+        CopyRelativePath,
+        CopyName,
         OpenItems,
         OpenInNewTab,
         OpenInNewWindow,
         OpenWith,
+        OpenInEditor,
+        OpenInTerminal,
         RevealOriginal,
         ShowInEnclosingFolder,
+        OpenContextMenu,
         RenameItem,
         NewFolder,
         NewFile,
@@ -91,6 +114,12 @@ actions!(
         EditTags,
         ConnectToServer,
         EjectVolume,
+        // Shelf (FW-17)
+        AddToShelf,
+        CopyShelfHere,
+        MoveShelfHere,
+        ClearShelf,
+        UndoShelf,
         // Sidebar section headings (T19)
         MoveSectionUp,
         MoveSectionDown,
@@ -103,19 +132,39 @@ actions!(
         ToggleTheme,
         ToggleShellIntegration,
         OpenSettings,
+        ShowShortcuts,
         Quit,
     ]
 );
 
 pub const WORKSPACE: &str = "Workspace";
 pub const BROWSER: &str = "FileBrowser";
+/// The file list's key context while split view is on (adds the `split` identifier).
+pub const BROWSER_SPLIT: &str = "FileBrowser split";
 pub const PATH_INPUT: &str = "PathInput";
 pub const SIDEBAR_HEADING: &str = "SidebarHeading";
+/// The sidebar shelf while it has focus (Cmd+Z undoes its last remove or Clear).
+pub const SHELF: &str = "Shelf";
+/// The move/copy-to dialog (FW-19): ⌥Return copies instead of moving.
+pub const MOVE_TO: &str = "MoveTo";
 
+/// The bindings gpui-kit's components made before [`bind_keys`] first ran; [`rebind_keys`] restores
+/// them after clearing the keymap, which has no way to remove single bindings. Every app binding
+/// must therefore go through [`bind_keys`]: a binding added any other way after the first call is
+/// neither captured here nor rebound, so the next [`rebind_keys`] drops it.
+struct ComponentBindings(Vec<KeyBinding>);
+
+impl Global for ComponentBindings {}
+
+/// The default bindings plus the chosen preset's (FW-26), overridden by the user's `keymap.json` (FW-25).
 pub fn bind_keys(cx: &mut App) {
+    if !cx.has_global::<ComponentBindings>() {
+        let components = cx.key_bindings().borrow().bindings().cloned().collect();
+        cx.set_global(ComponentBindings(components));
+    }
     let w = Some(WORKSPACE);
     let b = Some(BROWSER);
-    cx.bind_keys([
+    let mut defaults = vec![
         KeyBinding::new("cmd-[", GoBack, w),
         KeyBinding::new("cmd-]", GoForward, w),
         KeyBinding::new("cmd-up", GoUp, w),
@@ -146,10 +195,15 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-alt-c", CopyPath, w),
         KeyBinding::new("cmd-ctrl-t", EditTags, w),
         KeyBinding::new("cmd-shift-k", ConnectToServer, w),
+        KeyBinding::new("cmd-shift-m", MoveOrCopyTo, w),
         KeyBinding::new("cmd-e", EjectVolume, w),
         KeyBinding::new("cmd-,", OpenSettings, w),
         // Browser-focused only, so inputs and the terminal keep these keys.
         KeyBinding::new("cmd-a", SelectAll, b),
+        // A plain key on the German layout; type-select never sees it (bindings run first).
+        KeyBinding::new("+", SelectByPattern, b),
+        // Shift folds into the symbol (shift-/ on US, shift-ß on German): "?" matches both layouts.
+        KeyBinding::new("?", ShowShortcuts, b),
         KeyBinding::new("down", SelectNext, b),
         KeyBinding::new("up", SelectPrev, b),
         KeyBinding::new("shift-down", ExtendNext, b),
@@ -176,12 +230,56 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-ctrl-a", MakeAlias, b),
         KeyBinding::new("cmd-z", Undo, b),
         KeyBinding::new("space", TogglePreview, b),
+        // FW-12: the context menu from the keyboard.
+        KeyBinding::new("shift-f10", OpenContextMenu, b),
+        KeyBinding::new("ctrl-enter", OpenContextMenu, b),
         KeyBinding::new("escape", ClosePanels, b),
         KeyBinding::new("tab", CompletePath, Some(PATH_INPUT)),
+        // FW-03: in split view Tab in the list jumps to the other pane; Shift-Tab still cycles focus.
+        KeyBinding::new("tab", FocusOtherPane, Some("FileBrowser && split")),
+        // T-288: no focus cycling inside the terminal; its on_key_down sends Tab/Shift-Tab to the shell.
+        KeyBinding::new("tab", NoAction, Some("Terminal")),
+        KeyBinding::new("shift-tab", NoAction, Some("Terminal")),
         KeyBinding::new("alt-up", MoveSectionUp, Some(SIDEBAR_HEADING)),
         KeyBinding::new("alt-down", MoveSectionDown, Some(SIDEBAR_HEADING)),
+        KeyBinding::new("cmd-z", Undo, Some(SHELF)),
+        KeyBinding::new("alt-enter", gpui_kit::base::actions::Confirm { secondary: true }, Some(MOVE_TO)),
         KeyBinding::new("cmd-q", Quit, None),
-    ]);
+    ];
+    let preset = cx.try_global::<Settings>().map_or_else(KeyPreset::default, |s| s.key_preset);
+    defaults.extend(preset_bindings(preset));
+    let (user, problems) = keymap::load(cx);
+    cx.bind_keys(keymap::apply_over(defaults, user));
+    cx.set_global(keymap::KeymapProblems(problems));
+}
+
+/// The keys a preset adds to the defaults. Commander's Tab pane switch is a default for every preset.
+fn preset_bindings(preset: KeyPreset) -> Vec<KeyBinding> {
+    match preset {
+        KeyPreset::Finder => Vec::new(),
+        // FW-Q1: F5/F6 only in split view, where an other pane exists.
+        KeyPreset::Commander => vec![
+            KeyBinding::new("f5", CopyToOtherPane, Some("FileBrowser && split")),
+            KeyBinding::new("f6", MoveToOtherPane, Some("FileBrowser && split")),
+            KeyBinding::new("f7", NewFolder, Some(BROWSER)),
+            KeyBinding::new("f8", TrashItems, Some(BROWSER)),
+        ],
+    }
+}
+
+/// Binds every key again, e.g. after the preset changed, and refreshes the menus' key equivalents.
+pub fn rebind_keys(cx: &mut App) {
+    let components = cx.global::<ComponentBindings>().0.clone();
+    cx.clear_key_bindings();
+    cx.bind_keys(components);
+    bind_keys(cx);
+    set_menus(cx);
+}
+
+/// Stores `preset` and binds its keys at once.
+pub fn choose_key_preset(preset: KeyPreset, cx: &mut App) {
+    Settings::update(cx, |s| s.key_preset = preset);
+    rebind_keys(cx);
 }
 
 pub fn set_menus(cx: &mut App) {
@@ -199,6 +297,11 @@ pub fn set_menus(cx: &mut App) {
                 MenuItem::action("New Folder", NewFolder),
                 MenuItem::action("New File", NewFile),
                 MenuItem::separator(),
+                MenuItem::action("Save Workspace…", SaveWorkspace),
+                MenuItem::action("Switch Workspace…", SwitchWorkspace),
+                MenuItem::action("Rename Workspace…", RenameWorkspace),
+                MenuItem::action("Delete Workspace…", DeleteWorkspace),
+                MenuItem::separator(),
                 MenuItem::action("Open", OpenItems),
                 MenuItem::action("Open With…", OpenWith),
                 MenuItem::action("Show Original", RevealOriginal),
@@ -207,6 +310,7 @@ pub fn set_menus(cx: &mut App) {
                 MenuItem::action("Batch Rename…", BatchRename),
                 MenuItem::action("Duplicate", DuplicateItems),
                 MenuItem::action("Make Alias", MakeAlias),
+                MenuItem::action("Move or Copy to…", MoveOrCopyTo),
                 MenuItem::action("Move to Trash", TrashItems),
                 MenuItem::separator(),
                 MenuItem::action("Get Info", GetInfo),
@@ -229,8 +333,10 @@ pub fn set_menus(cx: &mut App) {
                 MenuItem::os_action("Cut", CutItems, OsAction::Cut),
                 MenuItem::os_action("Copy", CopyItems, OsAction::Copy),
                 MenuItem::os_action("Paste", PasteItems, OsAction::Paste),
+                MenuItem::action("Paste and Verify", PasteAndVerify),
                 MenuItem::action("Copy Path", CopyPath),
                 MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+                MenuItem::action("Select by Pattern…", SelectByPattern),
                 MenuItem::separator(),
                 MenuItem::action("Search…", Search),
             ],
@@ -254,6 +360,8 @@ pub fn set_menus(cx: &mut App) {
                 MenuItem::action("Show/Hide Size Column", ToggleSizeColumn),
                 MenuItem::action("Show/Hide Kind Column", ToggleKindColumn),
                 MenuItem::action("Show/Hide Modified Column", ToggleModifiedColumn),
+                MenuItem::action("Calculate All Sizes", ToggleAllSizes),
+                MenuItem::action("Flat View", ToggleFlatView),
                 MenuItem::separator(),
                 MenuItem::action("Show/Hide Hidden Files", ToggleHidden),
                 MenuItem::action("Show/Hide System Files", ToggleSystem),
@@ -285,18 +393,37 @@ pub fn set_menus(cx: &mut App) {
             items: vec![MenuItem::action("Compare Folders…", CompareFolders), MenuItem::action("Analyze Disk Usage…", AnalyzeDiskUsage)],
             disabled: false,
         },
+        Menu { name: "Help".into(), items: vec![MenuItem::action("Keyboard Shortcuts", ShowShortcuts)], disabled: false },
     ]);
+}
+
+/// FW-09: `Open in <Editor>` and `Open in <Terminal>` for the apps set in Settings; an unset app
+/// has no entry. Shared by the palette and the context menus.
+pub fn external_app_commands(settings: &Settings) -> Vec<(SharedString, Box<dyn gpui_kit::Action>)> {
+    let entry = |app: &Option<PathBuf>, action: Box<dyn gpui_kit::Action>| {
+        app.as_deref().map(|app| (SharedString::from(format!("Open in {}", app_display_name(app))), action))
+    };
+    [entry(&settings.external_editor, Box::new(OpenInEditor)), entry(&settings.external_terminal, Box::new(OpenInTerminal))]
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// Palette entries: label and action, in display order.
 pub fn palette_commands() -> Vec<(&'static str, Box<dyn gpui_kit::Action>)> {
     vec![
         ("Go to Folder…", Box::new(GoToPath)),
+        ("Clear Folder History", Box::new(ClearFolderHistory)),
         ("Search", Box::new(Search)),
+        ("Select by Pattern…", Box::new(SelectByPattern)),
         ("New Tab", Box::new(NewTab)),
         ("New Window", Box::new(NewWindow)),
         ("Close Tab", Box::new(CloseTab)),
         ("Toggle Split View", Box::new(ToggleSplit)),
+        ("Save Workspace…", Box::new(SaveWorkspace)),
+        ("Switch Workspace…", Box::new(SwitchWorkspace)),
+        ("Rename Workspace…", Box::new(RenameWorkspace)),
+        ("Delete Workspace…", Box::new(DeleteWorkspace)),
         ("View as Icons", Box::new(ViewIcons)),
         ("View as List", Box::new(ViewList)),
         ("View as Columns", Box::new(ViewColumns)),
@@ -312,11 +439,21 @@ pub fn palette_commands() -> Vec<(&'static str, Box<dyn gpui_kit::Action>)> {
         ("Show/Hide Size Column", Box::new(ToggleSizeColumn)),
         ("Show/Hide Kind Column", Box::new(ToggleKindColumn)),
         ("Show/Hide Modified Column", Box::new(ToggleModifiedColumn)),
+        ("Calculate All Sizes", Box::new(ToggleAllSizes)),
+        ("Toggle Flat View", Box::new(ToggleFlatView)),
         ("Copy", Box::new(CopyItems)),
         ("Cut", Box::new(CutItems)),
         ("Paste", Box::new(PasteItems)),
+        ("Paste and Verify", Box::new(PasteAndVerify)),
+        ("Copy to Other Pane…", Box::new(CopyToOtherPane)),
+        ("Move to Other Pane…", Box::new(MoveToOtherPane)),
+        ("Move or Copy to…", Box::new(MoveOrCopyTo)),
         ("Clear Clipboard", Box::new(ClearClipboard)),
         ("Copy Path", Box::new(CopyPath)),
+        ("Copy Quoted Path", Box::new(CopyQuotedPath)),
+        ("Copy File URL", Box::new(CopyFileUrl)),
+        ("Copy Relative Path", Box::new(CopyRelativePath)),
+        ("Copy Name", Box::new(CopyName)),
         ("Open", Box::new(OpenItems)),
         ("Open in New Window", Box::new(OpenInNewWindow)),
         ("Open With…", Box::new(OpenWith)),
@@ -332,6 +469,11 @@ pub fn palette_commands() -> Vec<(&'static str, Box<dyn gpui_kit::Action>)> {
         ("Get Info / Folder Size", Box::new(GetInfo)),
         ("Tags…", Box::new(EditTags)),
         ("Add to Favorites", Box::new(AddFavorite)),
+        ("Add to Shelf", Box::new(AddToShelf)),
+        ("Shelf: Copy Here", Box::new(CopyShelfHere)),
+        ("Shelf: Move Here", Box::new(MoveShelfHere)),
+        ("Clear Shelf", Box::new(ClearShelf)),
+        ("Shelf: Undo", Box::new(UndoShelf)),
         ("Toggle Preview", Box::new(TogglePreview)),
         ("Preview: Switch Window / Side Pane", Box::new(TogglePreviewMode)),
         ("Toggle Terminal", Box::new(ToggleTerminal)),
@@ -344,7 +486,29 @@ pub fn palette_commands() -> Vec<(&'static str, Box<dyn gpui_kit::Action>)> {
         ("Extract Archive…", Box::new(ExtractArchive)),
         ("Refresh", Box::new(Refresh)),
         ("Settings…", Box::new(OpenSettings)),
+        ("Keyboard Shortcuts", Box::new(ShowShortcuts)),
         ("Toggle Light/Dark Theme", Box::new(ToggleTheme)),
         ("Terminal: Enable/Disable Shell Integration (folder sync)", Box::new(ToggleShellIntegration)),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::Action as _;
+
+    fn labels(settings: &Settings) -> Vec<(String, &'static str)> {
+        external_app_commands(settings).into_iter().map(|(label, action)| (label.to_string(), action.name())).collect()
+    }
+
+    #[test]
+    fn fw09_external_app_commands_are_hidden_until_an_app_is_set() {
+        assert!(labels(&Settings::default()).is_empty());
+
+        let editor_only = Settings { external_editor: Some("/Applications/Visual Studio Code.app".into()), ..Settings::default() };
+        assert_eq!(labels(&editor_only), [("Open in Visual Studio Code".to_string(), OpenInEditor.name())]);
+
+        let both = Settings { external_terminal: Some("/Applications/Utilities/Terminal.app".into()), ..editor_only };
+        assert_eq!(labels(&both)[1], ("Open in Terminal".to_string(), OpenInTerminal.name()));
+    }
 }

@@ -19,7 +19,16 @@ use std::time::{Duration, Instant};
 use wayfold_core::fs::format_size;
 use wayfold_core::ops::{
     self, ConflictAction, ConflictResolution, ItemOutcome, TransferEvent, TransferHandle, TransferMode, TransferRequest, TransferState,
+    Verify, VerifyProblem,
 };
+
+/// The transfer verb shown in the UI.
+pub(crate) fn verb(mode: TransferMode) -> &'static str {
+    match mode {
+        TransferMode::Copy => "Copy",
+        TransferMode::Move => "Move",
+    }
+}
 
 pub struct TransferView {
     pub id: String,
@@ -35,6 +44,10 @@ pub struct TransferView {
     /// Submitted sources and the paths that failed (for Retry).
     pub sources: Vec<PathBuf>,
     pub failed: Vec<PathBuf>,
+    /// The verify result (FW-24); `None` while nothing was verified.
+    pub verify: Option<Vec<VerifyProblem>>,
+    /// A one-off "Check copies" mode (Paste and Verify), kept so Retry checks the same way.
+    pub verify_override: Option<Verify>,
     pub started: Instant,
     pub handle: Rc<TransferHandle>,
 }
@@ -62,8 +75,8 @@ impl Workspace {
     pub fn retry_transfer(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(t) = self.transfers.iter().find(|t| t.id == id) else { return };
         let retry: Vec<PathBuf> = t.sources.iter().filter(|s| t.failed.iter().any(|f| f.starts_with(s))).cloned().collect();
-        let (mode, dest) = (t.mode, t.dest.clone());
-        self.start_transfer(mode, retry, dest, window, cx);
+        let (mode, dest, verify) = (t.mode, t.dest.clone(), t.verify_override);
+        self.start_verified_transfer(mode, retry, dest, verify, window, cx);
     }
 
     /// Keeps the toolbar icon visible for a moment after the last transfer ended.
@@ -98,6 +111,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_verified_transfer(mode, sources, dest, None, window, cx);
+    }
+
+    /// Like `start_transfer`; `verify` overrides the Settings default "Check copies" (T-290).
+    pub fn start_verified_transfer(
+        &mut self,
+        mode: TransferMode,
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        verify: Option<Verify>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if sources.is_empty() {
             return;
         }
@@ -105,7 +131,12 @@ impl Workspace {
             [one] => one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             many => format!("{} items", many.len()),
         };
-        let handle = Rc::new(ops::start_transfer(TransferRequest { mode, sources: sources.clone(), dest_dir: dest.clone() }));
+        let handle = Rc::new(ops::start_transfer(TransferRequest {
+            mode,
+            sources: sources.clone(),
+            dest_dir: dest.clone(),
+            verify: verify.unwrap_or(cx.global::<crate::app::settings_model::Settings>().transfer_verify),
+        }));
         self.transfers.push(TransferView {
             id: handle.id.clone(),
             label,
@@ -119,6 +150,8 @@ impl Workspace {
             errors: vec![],
             sources,
             failed: vec![],
+            verify: None,
+            verify_override: verify,
             started: Instant::now(),
             handle: handle.clone(),
         });
@@ -174,6 +207,8 @@ impl Workspace {
                     }
                     // Moved sources leave the results; the renames of a same-volume move were applied at `Undo`.
                     crate::ui::search::refresh_results(self, &[], cx);
+                    // Moved or deleted shelf items show as missing.
+                    crate::ui::shelf::check_missing(cx);
                 }
             }
             TransferEvent::Totals { bytes, items } => t.totals = Some((bytes, items)),
@@ -204,15 +239,19 @@ impl Workspace {
             }
             TransferEvent::Undo(u) => {
                 crate::ui::search::refresh_results(self, &crate::ui::search::renamed_pairs(&u), cx);
-                self.undo_stack.push(u);
+                self.record_undo(u, cx);
             }
+            TransferEvent::Verified(problems) => t.verify = Some(problems),
         }
     }
 }
 
-/// Conflict: skip, keep both, replace; "apply to remaining". Nothing is preselected and
-/// Enter does not choose a destructive action.
+/// Conflict: skip, keep both, merge (folder on folder only), replace; "apply to remaining".
+/// Nothing is preselected and Enter does not choose a destructive action.
 fn open_conflict_dialog(handle: Rc<TransferHandle>, source: PathBuf, existing: PathBuf, window: &mut Window, cx: &mut App) {
+    // A link to a folder is not a folder here, as in the worker's merge check.
+    let is_folder = |p: &PathBuf| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    let folders = is_folder(&source) && is_folder(&existing);
     let apply_all = Rc::new(Cell::new(false));
     let unanswered = SkipIfUnanswered { handle, answered: Rc::new(Cell::new(false)) };
     window.open_dialog(cx, move |dialog, _, cx| {
@@ -241,6 +280,7 @@ fn open_conflict_dialog(handle: Rc<TransferHandle>, source: PathBuf, existing: P
                     .child(div().text_color(p.muted).child(SharedString::from(format!("Source: {}", source.display()))))
                     .child(div().text_color(p.muted).child(SharedString::from(format!("Existing: {}", existing.display()))))
                     .child(div().child("Replace moves the existing item to the Trash."))
+                    .when(folders, |col| col.child(div().child("Merge adds the items to the existing folder; it cannot be undone.")))
                     .child(Checkbox::new("apply-all").label("Apply to remaining conflicts").checked(checked).on_click(
                         move |v, window, _| {
                             a2.set(*v);
@@ -263,6 +303,16 @@ fn open_conflict_dialog(handle: Rc<TransferHandle>, source: PathBuf, existing: P
                         a.clone(),
                         d.clone(),
                     )))
+                    .when(folders, |row| {
+                        row.child(
+                            Button::new("merge").label("Merge").tooltip("Merge: add the contents to the existing folder").on_click(choose(
+                                ConflictAction::Merge,
+                                h.clone(),
+                                a.clone(),
+                                d.clone(),
+                            )),
+                        )
+                    })
                     .child(Button::new("replace").danger().label("Replace").on_click(choose(ConflictAction::Replace, h, a, d))),
             )
     });
@@ -327,7 +377,7 @@ pub fn render_queue(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElem
                         TransferState::Running | TransferState::Planning | TransferState::Queued | TransferState::WaitingConflict
                     );
                     let paused = t.state == TransferState::Paused;
-                    let verb = if t.mode == TransferMode::Move { "Move" } else { "Copy" };
+                    let verb = verb(t.mode);
                     let detail = match t.totals {
                         Some((b, n)) => format!(
                             "{:?} · {} / {} · {} / {} items{}",
@@ -379,6 +429,7 @@ pub fn render_queue(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElem
                                     .child(SharedString::from(format!("Current: {}", c.display()))),
                             )
                         })
+                        .when_some(t.verify.as_deref(), |d, problems| d.child(verify_report(&t.id, problems, p)))
                         .children(
                             t.errors
                                 .iter()
@@ -387,6 +438,48 @@ pub fn render_queue(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElem
                         )
                 })),
         )
+}
+
+/// Problem lines shown under a transfer; the rest are counted.
+const VERIFY_LINES: usize = 10;
+
+pub(crate) fn verify_summary(problems: &[VerifyProblem]) -> String {
+    match problems.len() {
+        0 => "Verified".into(),
+        1 => "1 problem".into(),
+        n => format!("{n} problems"),
+    }
+}
+
+/// "Verified", or "N problems" with the missing and mismatched targets.
+fn verify_report(id: &str, problems: &[VerifyProblem], p: crate::ui::theme::Palette) -> impl IntoElement {
+    let summary = SharedString::from(verify_summary(problems));
+    let color = if problems.is_empty() { p.muted } else { p.danger };
+    let lines = problems.iter().take(VERIFY_LINES).enumerate().map(|(i, problem)| {
+        let line = SharedString::from(match problem {
+            VerifyProblem::Missing(path) => format!("Missing: {}", path.display()),
+            VerifyProblem::Mismatch(path) => format!("Does not match: {}", path.display()),
+        });
+        // The line truncates on screen; its label keeps the full path.
+        div()
+            .id(SharedString::from(format!("verify-{id}-{i}")))
+            .test_support()
+            .role(Role::Label)
+            .aria_label(line.clone())
+            .text_xs()
+            .text_color(p.danger)
+            .truncate()
+            .child(line)
+    });
+    let more = problems.len().saturating_sub(VERIFY_LINES);
+    v_flex()
+        .id(SharedString::from(format!("verify-{id}")))
+        .test_support()
+        .role(Role::Status)
+        .aria_label(summary.clone())
+        .child(div().text_xs().text_color(color).child(summary))
+        .children(lines)
+        .when(more > 0, |d| d.child(div().text_xs().text_color(p.danger).child(SharedString::from(format!("… and {more} more")))))
 }
 
 /// The accessible names carry the transfer name, so a screen reader can tell rows apart.

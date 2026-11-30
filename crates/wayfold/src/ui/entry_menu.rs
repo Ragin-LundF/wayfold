@@ -37,7 +37,13 @@ pub fn entry_menu(selection: &[Entry], clipboard_has_items: bool, folder_click: 
             Some(item("Copy", CopyItems)),
             Some(item("Cut", CutItems)),
             (clipboard_has_items && single_dir).then(|| item("Paste", PasteIntoFolder)),
+        ],
+        vec![
             Some(item("Copy Path", CopyPath)),
+            Some(item("Copy Quoted Path", CopyQuotedPath)),
+            Some(item("Copy File URL", CopyFileUrl)),
+            Some(item("Copy Relative Path", CopyRelativePath)),
+            Some(item("Copy Name", CopyName)),
         ],
         vec![
             (count == 1).then(|| item("Rename", RenameItem)),
@@ -46,6 +52,7 @@ pub fn entry_menu(selection: &[Entry], clipboard_has_items: bool, folder_click: 
             Some(item("Make Alias", MakeAlias)),
             Some(item("Tags…", EditTags)),
             single_dir.then(|| item("Add to Favorites", AddFavorite)),
+            Some(item("Add to Shelf", AddToShelf)),
         ],
         vec![
             Some(item(if any_dir { "Get Info / Folder Size" } else { "Get Info" }, GetInfo)),
@@ -126,8 +133,9 @@ mod tests {
             labels(&menu),
             [
                 vec!["Open", "Open in New Tab"],
-                vec!["Copy", "Cut", "Paste", "Copy Path"],
-                vec!["Rename", "Duplicate", "Make Alias", "Tags…", "Add to Favorites"],
+                vec!["Copy", "Cut", "Paste"],
+                vec!["Copy Path", "Copy Quoted Path", "Copy File URL", "Copy Relative Path", "Copy Name"],
+                vec!["Rename", "Duplicate", "Make Alias", "Tags…", "Add to Favorites", "Add to Shelf"],
                 vec!["Get Info / Folder Size", "Compress…", "Analyze Disk Usage…"],
                 vec!["Move to Trash"],
             ]
@@ -141,8 +149,9 @@ mod tests {
             labels(&entry_menu(&[file("notes.txt")], true, FolderClick::NewTab)),
             [
                 vec!["Open", "Open With…"],
-                vec!["Copy", "Cut", "Copy Path"],
-                vec!["Rename", "Duplicate", "Make Alias", "Tags…"],
+                vec!["Copy", "Cut"],
+                vec!["Copy Path", "Copy Quoted Path", "Copy File URL", "Copy Relative Path", "Copy Name"],
+                vec!["Rename", "Duplicate", "Make Alias", "Tags…", "Add to Shelf"],
                 vec!["Get Info", "Compress…"],
                 vec!["Move to Trash"],
             ]

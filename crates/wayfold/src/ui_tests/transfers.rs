@@ -2,16 +2,17 @@
 //! name conflict holds the worker (WaitingConflict) until the test acts, so no copy needs slowing down.
 
 use super::harness::{Env, dialog_open, keys, open, settle, settle_until};
+use crate::app::settings_model::Settings;
 use crate::ui::clipboard::{ClipMode, FileClipboard};
 use crate::ui::tools_archive::{CreateArchiveView, JobView as _};
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
-use gpui_kit::{AppContext as _, Entity, ParentElement as _, TestAppContext, VisualTestContext};
+use gpui_kit::{AppContext as _, Entity, ParentElement as _, SharedString, TestAppContext, VisualTestContext};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use wayfold_core::ops::{ConflictAction, ConflictResolution, TransferMode, TransferState};
+use wayfold_core::ops::{ConflictAction, ConflictResolution, TransferMode, TransferState, Verify, VerifyProblem};
 
 fn states(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<TransferState> {
     ws.read_with(cx, |w, _| w.transfers.iter().map(|t| t.state).collect())
@@ -392,4 +393,161 @@ fn t230_a_later_transfer_extends_the_linger_of_an_earlier_one(cx: &mut TestAppCo
     cx.executor().advance_clock(Duration::from_secs(3));
     cx.run_until_parked();
     assert!(try_find(cx, "transfers-status").is_none(), "hidden 4 s after B");
+}
+
+/// The label of the verify report of transfer `ix`, or with `line` of its problem line.
+fn verify_label(ws: &Entity<Workspace>, cx: &mut VisualTestContext, ix: usize, line: Option<usize>) -> Option<String> {
+    let id = ws.read_with(cx, |w, _| w.transfers[ix].id.clone());
+    let element = SharedString::from(line.map_or_else(|| format!("verify-{id}"), |i| format!("verify-{id}-{i}")));
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.try_find(element)
+    })
+    .and_then(|e| e.label().map(|l| l.to_string()))
+}
+
+#[gpui_kit::test]
+fn fw24_settings_default_verifies_new_transfers_and_details_show_the_report(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    std::fs::write(env.work().join("a.txt"), b"the full content").unwrap();
+    let (out, out2) = (env.work().join("out"), env.work().join("out2"));
+    std::fs::create_dir(&out).unwrap();
+    std::fs::create_dir(&out2).unwrap();
+    let (ws, cx) = open(cx, &env);
+    keys(&ws, cx, "cmd-, cmd-2");
+    cx.update(|window, cx| window.click("settings-verify-size", cx));
+    settle(&ws, cx);
+    assert_eq!(cx.read(|cx| cx.global::<Settings>().transfer_verify), Verify::Size);
+    cx.update(|window, cx| window.close_dialog(cx));
+
+    wayfold_core::ops::test_before_verify(Some(|to| std::fs::write(to, b"cut").unwrap()));
+    start(&ws, cx, TransferMode::Copy, vec![env.work().join("a.txt")], &out);
+    wayfold_core::ops::test_before_verify(None);
+    wait_state(&ws, cx, 0, TransferState::Failed);
+    start(&ws, cx, TransferMode::Copy, vec![env.work().join("a.txt")], &out2);
+    wait_state(&ws, cx, 1, TransferState::Completed);
+    ws.update(cx, |w, cx| {
+        w.queue_open = true;
+        cx.notify();
+    });
+
+    let problems = ws.read_with(cx, |w, _| w.transfers[0].verify.clone());
+    assert_eq!(problems, Some(vec![VerifyProblem::Mismatch(out.join("a.txt"))]));
+    assert_eq!(verify_label(&ws, cx, 0, None).as_deref(), Some("1 problem"), "the details show the report");
+    let full = format!("Does not match: {}", out.join("a.txt").display());
+    assert_eq!(verify_label(&ws, cx, 0, Some(0)), Some(full), "the problem line names the full path");
+    assert_eq!(verify_label(&ws, cx, 1, None).as_deref(), Some("Verified"));
+}
+
+#[gpui_kit::test]
+fn t290_paste_and_verify_checks_one_transfer_while_paste_keeps_the_default_off(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    std::fs::write(env.work().join("a.txt"), b"the full content").unwrap();
+    let out = env.work().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let (ws, cx) = open(cx, &env);
+    assert_eq!(cx.read(|cx| cx.global::<Settings>().transfer_verify), Verify::Off);
+    put_on_clipboard(&ws, cx, ClipMode::Copy, env.work().join("a.txt"));
+    ws.update(cx, |w, cx| w.navigate(out.clone(), cx));
+
+    wayfold_core::ops::test_before_verify(Some(|to| std::fs::write(to, b"cut").unwrap()));
+    cx.dispatch_action(crate::app::actions::PasteAndVerify);
+    settle(&ws, cx);
+    wayfold_core::ops::test_before_verify(None);
+    wait_state(&ws, cx, 0, TransferState::Failed);
+    std::fs::remove_file(out.join("a.txt")).unwrap();
+
+    // Retry repeats the one-off check: the retried copy is verified although the default is Off.
+    let id = ws.read_with(cx, |w, _| w.transfers[0].id.clone());
+    ws.update_in(cx, |w, window, cx| w.retry_transfer(&id, window, cx));
+    wait_state(&ws, cx, 1, TransferState::Completed);
+    assert_eq!(ws.read_with(cx, |w, _| w.transfers[1].verify.clone()), Some(vec![]), "the retry was verified");
+    std::fs::remove_file(out.join("a.txt")).unwrap();
+
+    keys(&ws, cx, "cmd-v");
+    wait_state(&ws, cx, 2, TransferState::Completed);
+    ws.update(cx, |w, cx| {
+        w.queue_open = true;
+        cx.notify();
+    });
+
+    assert_eq!(verify_label(&ws, cx, 0, None).as_deref(), Some("1 problem"), "Paste and Verify checks by size");
+    assert_eq!(ws.read_with(cx, |w, _| w.transfers[2].verify.clone()), None, "plain Paste sends no verify report");
+}
+
+fn click(ws: &Entity<Workspace>, cx: &mut VisualTestContext, id: &'static str) {
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click(SharedString::from(id), cx);
+    });
+    settle(ws, cx);
+}
+
+/// `work/<name>/` holds `own.txt` and `same.txt`; `out/<name>/` holds `theirs.txt` and another `same.txt`.
+fn clashing_folder(env: &Env, out: &Path, name: &str) -> PathBuf {
+    let (src, dst) = (env.work().join(name), out.join(name));
+    for (dir, unique) in [(&src, "own.txt"), (&dst, "theirs.txt")] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(unique), b"u").unwrap();
+        std::fs::write(dir.join("same.txt"), dir.to_string_lossy().as_bytes()).unwrap();
+    }
+    src
+}
+
+#[gpui_kit::test]
+fn fw28_merge_adds_the_folder_contents_and_asks_about_clashing_files(cx: &mut TestAppContext) {
+    let (env, out) = conflict_env(&[]);
+    let src = clashing_folder(&env, &out, "f");
+    let (ws, cx) = open(cx, &env);
+    start(&ws, cx, TransferMode::Copy, vec![src], &out);
+    wait_state(&ws, cx, 0, TransferState::WaitingConflict);
+    assert!(try_find(cx, "merge").is_some(), "a folder-on-folder conflict offers Merge");
+
+    click(&ws, cx, "merge");
+    settle_until(&ws, cx, "the inner file conflict", |cx| try_find(cx, "keep").is_some());
+    assert!(try_find(cx, "merge").is_none(), "a file conflict offers no Merge");
+    click(&ws, cx, "keep");
+    wait_state(&ws, cx, 0, TransferState::Completed);
+
+    assert_eq!(dir_names(&out.join("f")), ["own.txt", "same 2.txt", "same.txt", "theirs.txt"]);
+    assert_eq!(std::fs::read(out.join("f/same.txt")).unwrap(), out.join("f").to_string_lossy().as_bytes(), "existing file kept");
+}
+
+#[gpui_kit::test]
+fn fw28_merge_applied_to_remaining_merges_the_next_folder_without_asking(cx: &mut TestAppContext) {
+    let (env, out) = conflict_env(&[]);
+    let (f, g) = (clashing_folder(&env, &out, "f"), clashing_folder(&env, &out, "g"));
+    std::fs::remove_file(f.join("same.txt")).unwrap();
+    std::fs::remove_file(g.join("same.txt")).unwrap();
+    let (ws, cx) = open(cx, &env);
+    start(&ws, cx, TransferMode::Copy, vec![f, g], &out);
+    wait_state(&ws, cx, 0, TransferState::WaitingConflict);
+
+    click(&ws, cx, "apply-all");
+    click(&ws, cx, "merge");
+    wait_state(&ws, cx, 0, TransferState::Completed);
+
+    assert!(!dialog_open(cx), "the second folder conflict was not asked");
+    for name in ["f", "g"] {
+        assert_eq!(dir_names(&out.join(name)), ["own.txt", "same.txt", "theirs.txt"]);
+    }
+}
+
+#[gpui_kit::test]
+fn fw28_a_link_to_a_folder_offers_no_merge(cx: &mut TestAppContext) {
+    let (env, out) = conflict_env(&[]);
+    let src = clashing_folder(&env, &out, "f");
+    let elsewhere = env.work().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::remove_dir_all(out.join("f")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, out.join("f")).unwrap();
+    let (ws, cx) = open(cx, &env);
+    start(&ws, cx, TransferMode::Copy, vec![src], &out);
+    wait_state(&ws, cx, 0, TransferState::WaitingConflict);
+    assert!(try_find(cx, "skip").is_some(), "the conflict dialog is open");
+    assert!(try_find(cx, "merge").is_none(), "a link to a folder is not merged into");
+
+    click(&ws, cx, "skip");
+    wait_state(&ws, cx, 0, TransferState::Completed);
+    assert!(dir_names(&elsewhere).is_empty(), "nothing was written through the link");
 }

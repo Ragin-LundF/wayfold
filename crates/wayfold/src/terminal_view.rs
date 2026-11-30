@@ -194,6 +194,11 @@ impl TerminalPanel {
         self.add_session(true, window, cx);
     }
 
+    /// The active session's folder when its shell reports it (shell integration), else the bound pane's.
+    pub fn cwd(&self) -> PathBuf {
+        self.tabs.get(self.active).and_then(|t| t.follow.cwd()).unwrap_or(&self.browser_path).to_path_buf()
+    }
+
     /// True when a session last reported a folder inside `dir` (known only with shell integration).
     pub fn has_session_in(&self, dir: &Path) -> bool {
         self.tabs.iter().any(|t| t.follow.cwd().is_some_and(|cwd| cwd.starts_with(dir)))
@@ -229,6 +234,13 @@ impl TerminalPanel {
             tab.write(bytes);
         }
         cx.notify();
+    }
+
+    /// Like `sync_now`, but only for an independent shell: a following one moves with its pane.
+    pub fn sync_if_independent(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.tabs.get(self.active).is_some_and(|tab| tab.follow.mode() == FollowMode::Independent) {
+            self.sync_now(path, cx);
+        }
     }
 
     /// Spawns on a worker: checking and entering the start directory may block on a stalled

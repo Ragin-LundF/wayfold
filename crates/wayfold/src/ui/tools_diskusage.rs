@@ -175,7 +175,9 @@ impl DiskUsageView {
             .ok();
             workspace
                 .update(cx, |w, cx| {
-                    w.undo_stack.extend(undo);
+                    if let Some(u) = undo {
+                        w.record_undo(u, cx);
+                    }
                     let here = w.tab().location.clone();
                     w.load(here, cx);
                 })

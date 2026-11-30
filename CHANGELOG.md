@@ -4,8 +4,35 @@ All notable changes to WayFold are listed here. The format follows [Keep a Chang
 
 ## Unreleased
 
+## 0.4.0 - 2026-11-30
+
 ### Added
+- **Folder tree in list view.** Folders have a triangle: click it, or press → and ←, to show their contents right in the list. ⌥-click opens every level below at once.
+- **Jump to any folder you visited.** Type part of a folder name in the command palette (⌘K) and pick it under "Go to folder". The folders you use most come first. Settings › General can clear this history.
+- **Move or Copy to… (⇧⌘M).** Pick a folder you visited from a short list: Return moves the selected items there, ⌥Return copies them.
+- **Shelf.** Collect files from several folders at the bottom of the sidebar (drag them in, or use "Add to Shelf"), then put them where you are with **Copy here** or **Move here**. ⌘Z brings back items you removed from the shelf.
+- **Flat view** (View menu): every file below the current folder in one list, with the folder it is in.
+- **More file info in the preview pane:** created date, permissions and tags. With several items selected it shows how many and their total size.
+- **Check copies.** WayFold can check that copied files arrived complete, by size or by full content (Settings › Browser › "Check copies"). **Edit › Paste and Verify** checks one paste without changing the setting. The transfer list shows "Verified" or which files have problems, and a move keeps the original until its copy has passed the check.
+- **Merge folders.** When you copy or move a folder onto a folder with the same name, **Merge** adds its contents to the existing folder. You are asked about each file that exists on both sides.
+- **Saved workspaces.** File › Save Workspace… keeps your tabs, split view, view modes and terminal folder under a name. Switch, rename or delete them from the File menu or the command palette.
+- **Your own keyboard shortcuts** in `keymap.json` in WayFold's data folder. Mistakes in the file are listed in Settings › General, and WayFold keeps its normal shortcuts for them.
+- **Commander keys.** Settings › General › Shortcut preset: F5 copies and F6 moves to the other pane in split view, F7 makes a new folder, F8 moves to the Trash. On a Mac keyboard you may need to hold Fn. WayFold asks once on first launch.
+- **Split view:** Tab switches between the two panes, and "Copy to Other Pane…" / "Move to Other Pane…" are in the command palette.
+- **Undo right after deleting.** A message with an Undo button appears when you move items to the Trash.
+- **Calculate all sizes** (View menu) shows the size of every folder in the list.
+- **More ways to copy a path:** quoted path, file URL, relative path and name, from the context menu and the command palette.
+- **Select by pattern:** press + and type for example `*.jpg` to select all matching files.
+- **Open in your editor or terminal app.** Choose them in Settings › General; the context menu then offers "Open in <app>".
+- **Shortcut overview:** press ? to see all keyboard shortcuts. Hold ⌘ to see the shortcuts on the toolbar buttons.
+- **Context menu from the keyboard:** ⇧F10 or Ctrl+Return.
+- The status bar shows how many items are cut or copied; Esc clears it.
+- List column widths are remembered.
 - **Clean up from Disk Usage.** Right-click a folder or file in the Disk Usage list or map to free space straight away. **Move to Trash** removes it, and the dialog stays open with updated totals, so you can go on with the next big item. You can undo it with ⌘Z in the browser. **Show in Browser** closes the dialog and opens the folder, or the file's folder with the file selected.
+
+### Fixed
+- New, changed and deleted files now show up in the open folder right away, also in temporary and other system folders.
+- Tab in the terminal goes to the shell (for completion) instead of moving to the next button.
 
 ## 0.3.0 - 2026-11-29
 

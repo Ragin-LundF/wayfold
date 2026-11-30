@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use wayfold_core::fs::Entry;
 
 #[derive(Default, Debug)]
@@ -18,6 +19,8 @@ pub struct Listing {
     /// Changes whenever `entries` changes, unique across listings (taken from the cache clock);
     /// keys the sorted-row cache, which must not mix up a reloaded listing with an evicted one.
     pub version: u64,
+    /// The folder's own modification time, read just before it was listed (polling fallback, T-289).
+    pub modified: Option<SystemTime>,
 }
 
 pub struct ListingCache {
@@ -97,6 +100,27 @@ impl ListingCache {
             }
             _ => false,
         }
+    }
+
+    /// Records the folder's modification time read by the load of `generation`.
+    pub fn set_modified(&mut self, path: &Path, generation: u64, modified: Option<SystemTime>) {
+        if let Some(l) = self.map.get_mut(path).filter(|l| l.generation == generation) {
+            l.modified = modified;
+        }
+    }
+
+    /// Applies fresh stats of changed children (`None` = gone) to the finished listing of `generation`.
+    /// Returns false when that listing is gone, reloading or replaced; the caller then reloads.
+    pub fn patch(&mut self, dir: &Path, generation: u64, changes: Vec<(PathBuf, Option<Entry>)>) -> bool {
+        let clock = self.tick();
+        let Some(l) = self.map.get_mut(dir).filter(|l| l.generation == generation && !l.loading) else {
+            return false;
+        };
+        let changed: HashSet<&Path> = changes.iter().map(|(p, _)| p.as_path()).collect();
+        l.entries.retain(|e| !changed.contains(e.path.as_path()));
+        l.entries.extend(changes.into_iter().filter_map(|(_, e)| e));
+        l.version = clock;
+        true
     }
 
     #[cfg(test)]
@@ -197,6 +221,43 @@ mod tests {
         c.evict(&[PathBuf::from("/visible")].into());
         assert!(c.get(Path::new("/visible")).is_some_and(|l| l.loading));
         assert!(c.get(Path::new("/left")).is_none(), "a loading listing outside `keep` was kept");
+    }
+
+    #[test]
+    fn patch_adds_updates_and_removes_children() {
+        let t = tempfile::tempdir().unwrap();
+        let (dir, a, b, c) = (t.path(), t.path().join("a"), t.path().join("b"), t.path().join("c"));
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::write(&b, b"x").unwrap();
+        let mut cache = ListingCache::new(1000);
+        let g = cache.begin(dir);
+        cache.push_batch(dir, g, vec![stat_entry(&a), stat_entry(&b)]);
+        cache.finish(dir, g, None);
+        let before = cache.get(dir).unwrap().version;
+
+        std::fs::write(&a, b"longer").unwrap();
+        std::fs::write(&c, b"x").unwrap();
+        assert!(cache.patch(dir, g, vec![(a.clone(), Some(stat_entry(&a))), (b.clone(), None), (c.clone(), Some(stat_entry(&c)))]));
+
+        let l = cache.get(dir).unwrap();
+        let mut sizes: Vec<_> = l.entries.iter().map(|e| (e.display_name(), e.size)).collect();
+        sizes.sort();
+        assert_eq!(sizes, [("a".to_owned(), Some(6)), ("c".to_owned(), Some(1))]);
+        assert_ne!(l.version, before, "the row cache must see the change");
+    }
+
+    #[test]
+    fn patch_is_refused_while_reloading_or_for_an_older_load() {
+        let mut cache = ListingCache::new(1000);
+        let dir = Path::new("/a");
+        let old = cache.begin(dir);
+        cache.finish(dir, old, None);
+        let new = cache.begin(dir);
+        assert!(!cache.patch(dir, new, vec![]), "a reload is running");
+        cache.finish(dir, new, None);
+        assert!(!cache.patch(dir, old, vec![]), "stats taken for an older load");
+        assert!(!cache.patch(Path::new("/b"), new, vec![]), "not cached");
+        assert!(cache.patch(dir, new, vec![]));
     }
 
     #[test]

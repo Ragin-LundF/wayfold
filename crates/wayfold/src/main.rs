@@ -37,6 +37,8 @@ fn main() {
         wayfold_core::platform::app_icon::set_dock_icon_unless_bundled(include_bytes!("../assets/icon/AppIcon.icns"));
         let seed_saved = app::settings_model::init(cx);
         cx.set_global(ui::connect::ServerStore(wayfold_core::servers::Servers::load()));
+        ui::folder_history::init(cx);
+        ui::shelf::init(cx);
         app::actions::bind_keys(cx);
         app::actions::set_menus(cx);
         cx.on_action(|_: &app::actions::Quit, cx| cx.quit());
@@ -48,6 +50,9 @@ fn main() {
             window.on_next_frame(move |_, _| tracing::info!(startup_ms = launched.elapsed().as_millis() as u64, "first frame"));
         });
         demo::run_startup_actions(window, cx);
+        if !demo::is_active() {
+            let _ = window.update(cx, |_, window, cx| ui::shortcuts::offer_key_preset(window, cx));
+        }
         if seed_saved.is_err() {
             app::settings_model::report_save_failure(cx);
         }

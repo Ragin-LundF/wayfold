@@ -15,8 +15,8 @@ mod undo;
 pub use batch_rename::{CaseRule, RenameProblem, RenameRow, RenameRules, Sequence, apply_batch_rename, plan_batch_rename};
 pub use fileops::{create_file, create_folder, create_symlink, duplicate, rename, restore, trash};
 pub use transfer::{
-    ConflictAction, ConflictResolution, TransferEvent, TransferHandle, TransferMode, TransferRequest, TransferState, slow_test_transfers,
-    start_transfer,
+    ConflictAction, ConflictResolution, TransferEvent, TransferHandle, TransferMode, TransferRequest, TransferState, Verify, VerifyProblem,
+    slow_test_transfers, start_transfer, test_before_verify,
 };
 pub use undo::{CreatedItem, RenamedItem, TrashedItem, UndoAction, undo};
 

@@ -4,10 +4,11 @@ use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::{App, Global};
 use serde::{Deserialize, Serialize};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use wayfold_core::fs::{SizeBase, set_size_base};
+use wayfold_core::ops::Verify;
 use wayfold_core::{pool, storage};
 
 const FILE: &str = "settings";
@@ -37,15 +38,26 @@ pub struct Settings {
     pub terminal_shell: Option<PathBuf>,
     /// Spec 08 R4: the bound browser pane opens the folder of a coding agent that starts in a terminal.
     pub open_agent_folder: bool,
+    /// FW-09: app bundle for `Open in <Editor>`; `None` hides the command.
+    pub external_editor: Option<PathBuf>,
+    /// FW-09: app bundle for `Open in <Terminal>`; `None` hides the command.
+    pub external_terminal: Option<PathBuf>,
     pub show_network_devices: bool,
     pub show_recent_folders: bool,
     /// T-240: an always-visible vertical bar in browser views and the sidebar, the hint that more follows.
     pub show_scrollbars: bool,
+    /// FW-24: how new copies and moves check their targets; opt-in (FW-Q4).
+    #[serde(deserialize_with = "known_verify")]
+    pub transfer_verify: Verify,
     /// Stored order of the sidebar sections; read it through [`Settings::sidebar_order`].
     #[serde(deserialize_with = "known_sections")]
     pub sidebar_order: Vec<SidebarSection>,
     #[serde(deserialize_with = "known_sections")]
     pub sidebar_collapsed: Vec<SidebarSection>,
+    /// FW-26: extra keys over the defaults; a user `keymap.json` still wins.
+    pub key_preset: KeyPreset,
+    /// FW-26: the preset question was shown (on the first start); it never shows again.
+    pub key_preset_asked: bool,
 }
 
 impl Default for Settings {
@@ -64,11 +76,16 @@ impl Default for Settings {
             terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE,
             terminal_shell: None,
             open_agent_folder: true,
+            external_editor: None,
+            external_terminal: None,
             show_network_devices: true,
             show_recent_folders: true,
             show_scrollbars: true,
+            transfer_verify: Verify::Off,
             sidebar_order: SidebarSection::ALL.to_vec(),
             sidebar_collapsed: Vec::new(),
+            key_preset: KeyPreset::default(),
+            key_preset_asked: false,
         }
     }
 }
@@ -111,6 +128,16 @@ pub enum UiSize {
     Large,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyPreset {
+    /// Today's keys.
+    #[default]
+    Finder,
+    /// F5 copy and F6 move to the other pane, F7 new folder, F8 move to trash.
+    Commander,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SidebarSection {
@@ -138,6 +165,11 @@ impl SidebarSection {
     }
 }
 
+/// The name an app bundle shows in menus: "/Applications/Visual Studio Code.app" gives "Visual Studio Code".
+pub fn app_display_name(app: &Path) -> String {
+    app.file_stem().map_or_else(|| app.display().to_string(), |s| s.to_string_lossy().into_owned())
+}
+
 /// Drops section names this version does not know (a newer version may add some), and a value
 /// that is not a list at all, instead of failing the whole file.
 fn known_sections<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<SidebarSection>, D::Error> {
@@ -145,6 +177,11 @@ fn known_sections<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<SidebarS
         return Ok(Vec::new());
     };
     Ok(names.into_iter().filter_map(|n| serde_json::from_value(n).ok()).collect())
+}
+
+/// An unknown mode (a newer version may add one) means no verify, instead of failing the whole file.
+fn known_verify<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Verify, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
 }
 
 /// The two settings that lived in `prefs.json` before `settings.json` existed.
@@ -163,8 +200,7 @@ impl Settings {
     /// of that seed write (`Ok` when nothing had to be written): a failure is shown once a window exists.
     pub fn load() -> (Self, io::Result<()>) {
         // A backup of a broken file counts too: reseeding from prefs would bring back stale values.
-        let dir = storage::data_dir();
-        if dir.join(format!("{FILE}.json")).exists() || dir.join(format!("{FILE}.broken.json")).exists() {
+        if stored() {
             return (storage::load(FILE), Ok(()));
         }
         let legacy: LegacyPrefs = storage::load("prefs");
@@ -249,11 +285,20 @@ impl Settings {
     }
 }
 
+/// Whether `settings.json` (or the backup of a broken one) exists, i.e. this is not the first start.
+fn stored() -> bool {
+    let dir = storage::data_dir();
+    dir.join(format!("{FILE}.json")).exists() || dir.join(format!("{FILE}.broken.json")).exists()
+}
+
 /// Loads the settings at start, makes them the app global and applies theme, text size and size
 /// units. The result is the seed write's (see [`Settings::load`]); report a failure with
 /// [`report_save_failure`] once a window exists.
 pub fn init(cx: &mut App) -> io::Result<()> {
-    let (settings, seed_saved) = Settings::load();
+    let existing_user = stored();
+    let (mut settings, seed_saved) = Settings::load();
+    // FW-26: the key preset is offered on the first start only, not to users who started before it existed.
+    settings.key_preset_asked |= existing_user;
     set_size_base(settings.size_base);
     cx.set_global(settings);
     crate::ui::theme::apply(cx);

@@ -3,9 +3,10 @@ use crate::ops::{ItemOutcome, duplicate, test_env, undo};
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 fn req(mode: TransferMode, sources: &[&Path], dest: &Path) -> TransferRequest {
-    TransferRequest { mode, sources: sources.iter().map(|p| p.to_path_buf()).collect(), dest_dir: dest.to_path_buf() }
+    TransferRequest { mode, sources: sources.iter().map(|p| p.to_path_buf()).collect(), dest_dir: dest.to_path_buf(), verify: Verify::Off }
 }
 
 fn slow() -> Tuning {
@@ -497,4 +498,523 @@ fn f03_locked_item_is_published_and_stays_locked() {
     }
     assert_eq!(final_state(&ev), TransferState::Completed, "{ev:?}");
     assert_ne!(target_flags.unwrap() & libc::UF_IMMUTABLE, 0);
+}
+
+fn verified(events: &[TransferEvent]) -> Vec<VerifyProblem> {
+    let mut v: Vec<_> = events.iter().filter_map(|e| if let TransferEvent::Verified(p) = e { Some(p.clone()) } else { None }).collect();
+    assert_eq!(v.len(), 1, "exactly one Verified event: {events:?}");
+    v.remove(0)
+}
+
+fn truncate_a_remove_b(to: &Path) {
+    fs::write(to.join("a"), b"short").unwrap();
+    fs::remove_file(to.join("b")).unwrap();
+}
+
+#[test]
+fn fw23_size_mismatch_and_missing_target_are_reported() {
+    test_env();
+    let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let dir = s.path().join("dir");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("a"), b"the full content").unwrap();
+    fs::write(dir.join("b"), b"b").unwrap();
+    fs::write(dir.join("c"), b"c").unwrap();
+    let r = TransferRequest { verify: Verify::Size, ..req(TransferMode::Copy, &[&dir], d.path()) };
+    let tuning = Tuning { before_verify: Some(truncate_a_remove_b), ..Tuning::default() };
+    let ev = drain(&start_with(r, tuning), |_, _| {});
+    assert_eq!(final_state(&ev), TransferState::Failed, "{ev:?}");
+    let to = d.path().join("dir");
+    let mut problems = verified(&ev);
+    problems.sort_by_key(|p| format!("{p:?}"));
+    assert_eq!(problems, vec![VerifyProblem::Mismatch(to.join("a")), VerifyProblem::Missing(to.join("b"))]);
+    assert!(matches!(&items(&ev)[0].outcome, ItemOutcome::Failed(why) if why.contains("2 item(s) failed verification")), "{ev:?}");
+}
+
+#[test]
+fn fw23_move_keeps_source_when_verify_fails() {
+    test_env();
+    let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let src = s.path().join("a");
+    big_file(&src, 100_000);
+    let r = TransferRequest { verify: Verify::Size, ..req(TransferMode::Move, &[&src], d.path()) };
+    let tuning = Tuning { force_copy: true, before_verify: Some(|to| fs::write(to, b"cut").unwrap()), ..Tuning::default() };
+    let ev = drain(&start_with(r, tuning), |_, _| {});
+    assert_eq!(final_state(&ev), TransferState::Failed, "{ev:?}");
+    assert_eq!(verified(&ev), vec![VerifyProblem::Mismatch(d.path().join("a"))]);
+    assert_eq!(fs::read(&src).unwrap().len(), 100_000, "the source is kept");
+    assert!(ev.contains(&TransferEvent::Moved(vec![])), "cut mark stays");
+}
+
+/// Same size, other bytes: only a checksum notices.
+fn flip_first_byte(to: &Path) {
+    let mut data = fs::read(to).unwrap();
+    data[0] ^= 0xff;
+    fs::write(to, data).unwrap();
+}
+
+#[test]
+fn fw23_checksum_finds_same_size_corruption_that_size_misses() {
+    test_env();
+    for (verify, expected) in [(Verify::Size, TransferState::Completed), (Verify::Checksum, TransferState::Failed)] {
+        let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let src = s.path().join("a");
+        big_file(&src, 10_000);
+        let r = TransferRequest { verify, ..req(TransferMode::Copy, &[&src], d.path()) };
+        let ev = drain(&start_with(r, Tuning { before_verify: Some(flip_first_byte), ..Tuning::default() }), |_, _| {});
+        assert_eq!(final_state(&ev), expected, "{verify:?} {ev:?}");
+        assert_eq!(verified(&ev).is_empty(), verify == Verify::Size, "{verify:?}");
+    }
+}
+
+#[test]
+fn fw23_verified_move_removes_source_and_writes_journal_entry() {
+    test_env();
+    let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let dir = s.path().join("dir");
+    fs::create_dir(&dir).unwrap();
+    big_file(&dir.join("f"), 50_000);
+    let r = TransferRequest { verify: Verify::Checksum, ..req(TransferMode::Move, &[&dir], d.path()) };
+    let ev = drain(&start_with(r, Tuning { force_copy: true, ..Tuning::default() }), |_, _| {});
+    assert_eq!(final_state(&ev), TransferState::Completed, "{ev:?}");
+    assert!(verified(&ev).is_empty());
+    assert!(!dir.exists());
+    assert_eq!(fs::read(d.path().join("dir/f")).unwrap().len(), 50_000);
+
+    let journal = fs::read_to_string(crate::storage::data_dir().join("journal.jsonl")).unwrap();
+    let records: Vec<serde_json::Value> = journal.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let intent = records
+        .iter()
+        .find(|r| r["t"] == "intent" && r["op"] == "verify" && r["from"] == dir.to_str().unwrap())
+        .expect("verify intent in the journal");
+    assert!(records.iter().any(|r| r["t"] == "done" && r["id"] == intent["id"]), "verify done record");
+}
+
+#[test]
+fn fw23_verify_off_sends_no_verified_event() {
+    test_env();
+    let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let src = s.path().join("a");
+    fs::write(&src, b"a").unwrap();
+    let ev = drain(&start_transfer(req(TransferMode::Copy, &[&src], d.path())), |_, _| {});
+    assert_eq!(final_state(&ev), TransferState::Completed);
+    assert!(!ev.iter().any(|e| matches!(e, TransferEvent::Verified(_))));
+}
+
+fn cut_a(to: &Path) {
+    fs::write(to.join("a"), b"cut").unwrap();
+}
+
+#[test]
+fn fw23_folder_move_with_one_bad_child_keeps_the_whole_source() {
+    test_env();
+    let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let dir = s.path().join("dir");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("a"), b"the full content").unwrap();
+    fs::write(dir.join("b"), b"b").unwrap();
+    let r = TransferRequest { verify: Verify::Size, ..req(TransferMode::Move, &[&dir], d.path()) };
+    let ev = drain(&start_with(r, Tuning { force_copy: true, before_verify: Some(cut_a), ..Tuning::default() }), |_, _| {});
+    assert_eq!(final_state(&ev), TransferState::Failed, "{ev:?}");
+    assert_eq!(verified(&ev), vec![VerifyProblem::Mismatch(d.path().join("dir/a"))]);
+    assert_eq!(names(&dir), vec!["a", "b"], "the good child stays too");
+    assert_eq!(fs::read(dir.join("a")).unwrap(), b"the full content");
+}
+
+#[test]
+fn fw23_move_falling_back_to_copy_after_exdev_is_verified() {
+    test_env();
+    let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let src = s.path().join("a");
+    big_file(&src, 10_000);
+    let r = TransferRequest { verify: Verify::Size, ..req(TransferMode::Move, &[&src], d.path()) };
+    let tuning = Tuning { exdev_once: true.into(), before_verify: Some(|to| fs::write(to, b"cut").unwrap()), ..Tuning::default() };
+    let ev = drain(&start_with(r, tuning), |_, _| {});
+    assert_eq!(final_state(&ev), TransferState::Failed, "{ev:?}");
+    assert_eq!(verified(&ev), vec![VerifyProblem::Mismatch(d.path().join("a"))]);
+    assert_eq!(fs::read(&src).unwrap().len(), 10_000, "the source is kept");
+}
+
+#[test]
+fn fw23_keep_both_verifies_the_final_name() {
+    test_env();
+    let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let src = s.path().join("a");
+    big_file(&src, 10_000);
+    fs::write(d.path().join("a"), b"old").unwrap();
+    let r = TransferRequest { verify: Verify::Size, ..req(TransferMode::Copy, &[&src], d.path()) };
+    let tuning = Tuning { before_verify: Some(|to| fs::write(to, b"cut").unwrap()), ..Tuning::default() };
+    let ev = drain(&start_with(r, tuning), |e, h| {
+        if matches!(e, TransferEvent::Conflict { .. }) {
+            h.resolve(ConflictResolution { action: ConflictAction::KeepBoth, apply_to_remaining: false });
+        }
+    });
+    assert_eq!(final_state(&ev), TransferState::Failed, "{ev:?}");
+    let problems = verified(&ev);
+    let [VerifyProblem::Mismatch(target)] = problems.as_slice() else { panic!("{problems:?}") };
+    assert_ne!(target, &d.path().join("a"));
+    assert_eq!(target.parent(), Some(d.path()));
+    assert_eq!(fs::read(target).unwrap(), b"cut", "the new copy was checked");
+    assert_eq!(fs::read(d.path().join("a")).unwrap(), b"old");
+}
+
+#[test]
+fn fw23_no_verified_event_when_nothing_was_copied() {
+    test_env();
+    let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let src = s.path().join("a");
+    fs::write(&src, b"a").unwrap();
+    let missing_dest = d.path().join("missing");
+    for (r, expected) in [
+        (req(TransferMode::Copy, &[&src], &missing_dest), TransferState::Failed),
+        (req(TransferMode::Move, &[&src], d.path()), TransferState::Completed),
+    ] {
+        let ev = drain(&start_transfer(TransferRequest { verify: Verify::Checksum, ..r }), |_, _| {});
+        assert_eq!(final_state(&ev), expected, "{ev:?}");
+        assert!(!ev.iter().any(|e| matches!(e, TransferEvent::Verified(_))), "{ev:?}");
+    }
+}
+
+#[test]
+fn fw23_cancel_during_verify_stops_it_and_keeps_the_move_source() {
+    test_env();
+    let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let src = s.path().join("a");
+    fs::write(&src, b"a").unwrap();
+    let r = TransferRequest { verify: Verify::Checksum, ..req(TransferMode::Move, &[&src], d.path()) };
+    // Only this test uses these: the hook parks the worker in verify until the test has cancelled.
+    static REACHED: AtomicBool = AtomicBool::new(false);
+    static GO: AtomicBool = AtomicBool::new(false);
+    fn park(_: &Path) {
+        REACHED.store(true, Ordering::SeqCst);
+        while !GO.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+    }
+    let tuning = Tuning { force_copy: true, before_verify: Some(park), ..Tuning::default() };
+    let h = start_with(r, tuning);
+    while !REACHED.load(Ordering::SeqCst) {
+        std::thread::yield_now();
+    }
+    h.cancel();
+    GO.store(true, Ordering::SeqCst);
+    let ev = drain(&h, |_, _| {});
+    assert_eq!(final_state(&ev), TransferState::Cancelled, "{ev:?}");
+    assert!(!ev.iter().any(|e| matches!(e, TransferEvent::Verified(_))), "{ev:?}");
+    let why = format!("copied to {}, but not verified (cancelled); the original was kept", d.path().join("a").display());
+    let reported = items(&ev).iter().any(|r| r.path == src && r.outcome == ItemOutcome::Failed(why.clone()));
+    assert!(reported, "the published copy is reported: {ev:?}");
+    assert_eq!(fs::read(&src).unwrap(), b"a", "the source is kept");
+}
+
+fn answer(action: ConflictAction, apply_to_remaining: bool) -> ConflictResolution {
+    ConflictResolution { action, apply_to_remaining }
+}
+
+/// Files below `dir`, relative, sorted (folders only as the path of their files).
+fn tree(dir: &Path) -> Vec<String> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
+        for e in fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(base, &p, out);
+            } else {
+                out.push(p.strip_prefix(base).unwrap().to_string_lossy().into_owned());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+fn write_all(dir: &Path, files: &[(&str, &str)]) {
+    for (rel, data) in files {
+        let p = dir.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, data).unwrap();
+    }
+}
+
+#[test]
+fn fw27_copy_merge_keeps_both_sides_and_clashing_files_follow_the_answer() {
+    test_env();
+    let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (src, dst) = (s.path().join("dir"), d.path().join("dir"));
+    let replaced = format!("old replaced {}", d.path().display());
+    write_all(&src, &[("src_only", "s"), ("skip", "new"), ("replace", "new"), ("sub/src_sub", "s"), ("sub/clash", "new")]);
+    write_all(&dst, &[("dst_only", "d"), ("skip", "old"), ("replace", &replaced), ("sub/dst_sub", "d"), ("sub/clash", "old")]);
+    let mut asked = Vec::new();
+    let r = TransferRequest { verify: Verify::Checksum, ..req(TransferMode::Copy, &[&src], d.path()) };
+    let ev = drain(&start_transfer(r), |e, h| {
+        let TransferEvent::Conflict { source, .. } = e else { return };
+        let name = source.strip_prefix(&src).unwrap().to_string_lossy().into_owned();
+        h.resolve(match name.as_str() {
+            "" => answer(ConflictAction::Merge, false),
+            "skip" => answer(ConflictAction::Skip, false),
+            "replace" => answer(ConflictAction::Replace, false),
+            _ => answer(ConflictAction::KeepBoth, false),
+        });
+        asked.push(name);
+    });
+    assert_eq!(final_state(&ev), TransferState::Completed, "{ev:?}");
+    asked.sort();
+    assert_eq!(asked, ["", "replace", "skip", "sub/clash"], "the clashing subfolder merges without asking");
+    assert_eq!(tree(&dst), ["dst_only", "replace", "skip", "src_only", "sub/clash", "sub/clash 2", "sub/dst_sub", "sub/src_sub"]);
+    assert_eq!(fs::read(dst.join("skip")).unwrap(), b"old");
+    assert_eq!(fs::read(dst.join("replace")).unwrap(), b"new");
+    assert_eq!(fs::read(dst.join("sub/clash 2")).unwrap(), b"new");
+    let trash = crate::storage::data_dir().join("test-trash");
+    assert!(
+        fs::read_dir(trash).unwrap().any(|e| fs::read(e.unwrap().path()).is_ok_and(|b| b == replaced.as_bytes())),
+        "replaced file is in the trash"
+    );
+    assert_eq!(tree(&src).len(), 5, "a copy keeps the source");
+    assert!(ev.contains(&TransferEvent::Verified(vec![])), "merged files are verified");
+    assert!(!items(&ev).iter().any(|r| matches!(r.outcome, ItemOutcome::Done(_))), "merged items report no done: {ev:?}");
+    let top = items(&ev).into_iter().find(|r| r.path == src).unwrap();
+    assert!(matches!(&top.outcome, ItemOutcome::Skipped(why) if why.contains("partly merged")), "one item was skipped: {top:?}");
+    assert_eq!(names(d.path()), ["dir"], "no temp left");
+}
+
+#[test]
+fn fw27_move_merge_leaves_no_empty_source_folders() {
+    test_env();
+    for force_copy in [false, true] {
+        let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (src, dst) = (s.path().join("dir"), d.path().join("dir"));
+        write_all(&src, &[("a", "a"), ("sub/b", "b"), ("sub/deeper/c", "c"), ("new_sub/d", "d")]);
+        write_all(&dst, &[("x", "x"), ("sub/y", "y")]);
+        let h = start_with(req(TransferMode::Move, &[&src], d.path()), Tuning { force_copy, ..Tuning::default() });
+        let mut asked = 0;
+        let ev = drain(&h, |e, h| {
+            if matches!(e, TransferEvent::Conflict { .. }) {
+                asked += 1;
+                h.resolve(answer(ConflictAction::Merge, false));
+            }
+        });
+        assert_eq!(final_state(&ev), TransferState::Completed, "force_copy {force_copy}: {ev:?}");
+        assert_eq!(asked, 1);
+        assert_eq!(tree(&dst), ["a", "new_sub/d", "sub/b", "sub/deeper/c", "sub/y", "x"]);
+        assert!(!src.exists(), "force_copy {force_copy}: emptied source folders are removed");
+        assert!(ev.iter().any(|e| matches!(e, TransferEvent::Moved(m) if m.contains(&src))));
+        assert!(!ev.iter().any(|e| matches!(e, TransferEvent::Undo(_))), "a merge is not undoable");
+        assert_eq!(names(d.path()), ["dir"], "no temp left");
+    }
+}
+
+#[test]
+fn fw27_move_merge_keeps_only_skipped_items_at_the_source() {
+    test_env();
+    let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (src, dst) = (s.path().join("dir"), d.path().join("dir"));
+    write_all(&src, &[("sub/keep", "new"), ("sub/moved", "m"), ("other/e", "e")]);
+    write_all(&dst, &[("sub/keep", "old")]);
+    let ev = drain(&start_transfer(req(TransferMode::Move, &[&src], d.path())), |e, h| {
+        let TransferEvent::Conflict { source, .. } = e else { return };
+        h.resolve(answer(if source == &src { ConflictAction::Merge } else { ConflictAction::Skip }, false));
+    });
+    assert_eq!(final_state(&ev), TransferState::Completed, "skips are no failure: {ev:?}");
+    assert_eq!(tree(&src), ["sub/keep"]);
+    assert_eq!(names(&src), ["sub"], "the emptied folder is gone");
+    assert_eq!(tree(&dst), ["other/e", "sub/keep", "sub/moved"]);
+    assert_eq!(fs::read(dst.join("sub/keep")).unwrap(), b"old");
+    let top = items(&ev).into_iter().find(|r| r.path == src).unwrap();
+    assert!(matches!(&top.outcome, ItemOutcome::Skipped(why) if why.contains("partly merged")), "{top:?}");
+}
+
+#[test]
+fn fw27_merge_for_remaining_applies_only_to_folders() {
+    test_env();
+    let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    write_all(s.path(), &[("a/one", "1"), ("b/two", "2"), ("b/clash", "new"), ("file", "new")]);
+    write_all(d.path(), &[("a/x", "x"), ("b/y", "y"), ("b/clash", "old"), ("file", "old")]);
+    let sources = [s.path().join("a"), s.path().join("b"), s.path().join("file")];
+    let refs: Vec<&Path> = sources.iter().map(|p| p.as_path()).collect();
+    let mut asked = Vec::new();
+    let ev = drain(&start_transfer(req(TransferMode::Copy, &refs, d.path())), |e, h| {
+        let TransferEvent::Conflict { source, .. } = e else { return };
+        asked.push(source.clone());
+        // Merge answered for a file conflict skips it.
+        h.resolve(answer(ConflictAction::Merge, true));
+    });
+    assert_eq!(final_state(&ev), TransferState::Completed, "{ev:?}");
+    assert_eq!(asked, [sources[0].clone(), s.path().join("b/clash"), sources[2].clone()], "folder b merges without asking");
+    assert_eq!(tree(d.path()), ["a/one", "a/x", "b/clash", "b/two", "b/y", "file"]);
+    assert_eq!(fs::read(d.path().join("file")).unwrap(), b"old");
+    let skipped = items(&ev).into_iter().filter(|r| matches!(&r.outcome, ItemOutcome::Skipped(w) if w.contains("only folders"))).count();
+    assert_eq!(skipped, 2);
+}
+
+#[test]
+fn fw27_merge_never_writes_through_a_linked_subfolder_on_the_target() {
+    test_env();
+    for (mode, force_copy) in [(TransferMode::Copy, false), (TransferMode::Move, false), (TransferMode::Move, true)] {
+        let (s, d, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (src, dst) = (s.path().join("dir"), d.path().join("dir"));
+        write_all(&src, &[("sub/a", "a")]);
+        fs::create_dir(&dst).unwrap();
+        symlink(other.path(), dst.join("sub")).unwrap();
+        let mut asked = Vec::new();
+        let h = start_with(req(mode, &[&src], d.path()), Tuning { force_copy, ..Tuning::default() });
+        let ev = drain(&h, |e, h| {
+            let TransferEvent::Conflict { source, .. } = e else { return };
+            asked.push(source.clone());
+            // Merge for all: the linked subfolder must still not be merged into.
+            h.resolve(answer(ConflictAction::Merge, true));
+        });
+        assert_eq!(asked, [src.clone(), src.join("sub")], "{mode:?}/{force_copy}: the link raises a normal conflict");
+        assert!(names(other.path()).is_empty(), "{mode:?}/{force_copy}: nothing written through the link");
+        assert_eq!(fs::read_link(dst.join("sub")).unwrap(), other.path(), "the link stays");
+        assert_eq!(fs::read(src.join("sub/a")).unwrap(), b"a", "the source item stays");
+        assert_eq!(final_state(&ev), TransferState::Completed, "{ev:?}");
+    }
+}
+
+/// Every path below `dir`, relative, folders included, sorted.
+fn all_paths(dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = walkdir(dir).into_iter().map(|p| p.strip_prefix(dir).unwrap().to_string_lossy().into_owned()).collect();
+    out.sort();
+    out
+}
+
+fn walkdir(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if fs::symlink_metadata(&p).unwrap().is_dir() {
+            out.extend(walkdir(&p));
+        }
+        out.push(p);
+    }
+    out
+}
+
+#[test]
+fn fw27_cancel_mid_merge_move_keeps_every_unmoved_item_at_the_source() {
+    test_env();
+    let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (src, dst) = (s.path().join("dir"), d.path().join("dir"));
+    const LEN: usize = 2 << 20;
+    let files = ["a", "b", "sub/c", "sub/d", "sub/deeper/e"];
+    let mut data = Vec::new();
+    for f in files {
+        fs::create_dir_all(src.join(f).parent().unwrap()).unwrap();
+        data.push(big_file(&src.join(f), LEN));
+    }
+    write_all(&dst, &[("x", "x"), ("sub/y", "y"), ("sub/deeper/z", "z")]);
+    let h = start_with(req(TransferMode::Move, &[&src], d.path()), Tuning { force_copy: true, ..slow() });
+    let ev = drain(&h, |e, h| match e {
+        TransferEvent::Conflict { .. } => h.resolve(answer(ConflictAction::Merge, false)),
+        // Cancel after the first file moved, inside a later one.
+        TransferEvent::Progress { bytes_done, .. } if *bytes_done > LEN as u64 + (LEN as u64 / 2) => h.cancel(),
+        _ => {}
+    });
+    assert_eq!(final_state(&ev), TransferState::Cancelled, "{ev:?}");
+    let (mut at_src, mut at_dst) = (0, 0);
+    for f in files {
+        let (s_has, d_has) = (src.join(f).exists(), dst.join(f).exists());
+        assert!(s_has != d_has, "{f} is in exactly one place (src {s_has}, dst {d_has})");
+        let path = if s_has { src.join(f) } else { dst.join(f) };
+        assert_eq!(fs::read(&path).unwrap().len(), LEN, "{f} complete");
+        (at_src, at_dst) = (at_src + usize::from(s_has), at_dst + usize::from(d_has));
+    }
+    assert!(at_dst >= 1 && at_src >= 1, "cancelled mid-merge: {at_dst} moved, {at_src} kept");
+    assert!(!all_paths(d.path()).iter().any(|p| p.contains(crate::ops::journal::TEMP_PREFIX)), "{:?}", all_paths(d.path()));
+    assert!(!ev.iter().any(|e| matches!(e, TransferEvent::Moved(m) if m.contains(&src))), "the source folder is not marked moved");
+}
+
+#[test]
+fn fw27_a_mixed_transfer_keeps_undo_for_its_plain_items() {
+    test_env();
+    let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    write_all(s.path(), &[("first", "1"), ("dir/a", "a"), ("last", "2")]);
+    write_all(d.path(), &[("dir/x", "x")]);
+    let sources = [s.path().join("first"), s.path().join("dir"), s.path().join("last")];
+    let refs: Vec<&Path> = sources.iter().map(|p| p.as_path()).collect();
+    let ev = drain(&start_transfer(req(TransferMode::Move, &refs, d.path())), |e, h| {
+        if matches!(e, TransferEvent::Conflict { .. }) {
+            h.resolve(answer(ConflictAction::Merge, false));
+        }
+    });
+    assert_eq!(final_state(&ev), TransferState::Completed, "{ev:?}");
+    let undone: Vec<_> = ev
+        .iter()
+        .filter_map(|e| if let TransferEvent::Undo(UndoAction::Renamed(r)) = e { Some(r) } else { None })
+        .flatten()
+        .map(|r| r.from.clone())
+        .collect();
+    assert_eq!(undone, [sources[0].clone(), sources[2].clone()], "plain items stay undoable, merged ones are not");
+}
+
+#[test]
+fn fw27_copy_merge_with_a_skipped_item_reports_partly_merged() {
+    test_env();
+    let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (src, dst) = (s.path().join("dir"), d.path().join("dir"));
+    write_all(&src, &[("clash", "new"), ("new", "n")]);
+    write_all(&dst, &[("clash", "old")]);
+    let ev = drain(&start_transfer(req(TransferMode::Copy, &[&src], d.path())), |e, h| {
+        let TransferEvent::Conflict { source, .. } = e else { return };
+        h.resolve(answer(if source == &src { ConflictAction::Merge } else { ConflictAction::Skip }, false));
+    });
+    assert_eq!(final_state(&ev), TransferState::Completed, "{ev:?}");
+    assert_eq!(tree(&dst), ["clash", "new"]);
+    let top: Vec<_> = items(&ev).into_iter().filter(|r| r.path == src).collect();
+    assert_eq!(top.len(), 1, "{top:?}");
+    assert!(
+        matches!(&top[0].outcome, ItemOutcome::Skipped(why) if why.contains("partly merged") && why.contains("not undoable")),
+        "{top:?}"
+    );
+}
+
+#[test]
+fn fw27_move_merge_reports_an_unremovable_source_folder_once() {
+    test_env();
+    if is_root() {
+        return;
+    }
+    let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let parent = s.path().join("locked");
+    let src = parent.join("dir");
+    write_all(&src, &[("a", "a")]);
+    write_all(d.path(), &[("dir/x", "x")]);
+    // Items can leave `dir`, but `dir` itself cannot leave its read-only parent.
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+    let ev = drain(&start_transfer(req(TransferMode::Move, &[&src], d.path())), |e, h| {
+        if matches!(e, TransferEvent::Conflict { .. }) {
+            h.resolve(answer(ConflictAction::Merge, false));
+        }
+    });
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(tree(d.path()), ["dir/a", "dir/x"]);
+    let top: Vec<_> = items(&ev).into_iter().filter(|r| r.path == src).collect();
+    assert_eq!(top.len(), 1, "reported once: {top:?}");
+    assert!(matches!(&top[0].outcome, ItemOutcome::Failed(why) if why.contains("could not be removed")), "{top:?}");
+}
+
+#[test]
+fn fw27_merge_keeps_the_targets_ds_store_without_asking() {
+    test_env();
+    for mode in [TransferMode::Copy, TransferMode::Move] {
+        let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (src, dst) = (s.path().join("dir"), d.path().join("dir"));
+        write_all(&src, &[(".DS_Store", "src"), ("a", "a"), ("sub/.DS_Store", "src"), ("sub/b", "b")]);
+        write_all(&dst, &[(".DS_Store", "dst"), ("sub/.DS_Store", "dst")]);
+        let mut asked = 0;
+        let ev = drain(&start_transfer(req(mode, &[&src], d.path())), |e, h| {
+            if matches!(e, TransferEvent::Conflict { .. }) {
+                asked += 1;
+                h.resolve(answer(ConflictAction::Merge, false));
+            }
+        });
+        assert_eq!(final_state(&ev), TransferState::Completed, "{mode:?}: {ev:?}");
+        assert_eq!(asked, 1, "{mode:?}: only the folder itself is asked about");
+        assert_eq!(tree(&dst), [".DS_Store", "a", "sub/.DS_Store", "sub/b"]);
+        assert_eq!(fs::read(dst.join(".DS_Store")).unwrap(), b"dst");
+        assert_eq!(fs::read(dst.join("sub/.DS_Store")).unwrap(), b"dst");
+        assert_eq!(src.exists(), mode == TransferMode::Copy, "{mode:?}: a move removes the source folder");
+        assert!(items(&ev).iter().all(|r| matches!(r.outcome, ItemOutcome::Done(_))), "{mode:?}: {ev:?}");
+    }
 }

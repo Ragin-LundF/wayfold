@@ -1,0 +1,44 @@
+//! FW-11 Hold-⌘ key badges: ⌘ held past the delay shows them, release hides them, ⌘C shows nothing.
+
+use super::harness::{Env, open};
+use gpui_kit::{Modifiers, TestAppContext, VisualTestContext};
+use std::time::Duration;
+
+fn badges_shown(cx: &mut VisualTestContext) -> bool {
+    cx.run_until_parked();
+    let shown = ["key-badge-back", "key-badge-search", "key-badge-term"].map(|selector| cx.debug_bounds(selector).is_some());
+    assert!(shown.iter().all(|s| *s == shown[0]), "badges only partly shown: {shown:?}");
+    shown[0]
+}
+
+fn wait(cx: &mut VisualTestContext, ms: u64) {
+    cx.executor().advance_clock(Duration::from_millis(ms));
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn fw11_holding_cmd_past_the_delay_shows_badges_and_release_hides_them(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (_ws, cx) = open(cx, &env);
+
+    cx.simulate_modifiers_change(Modifiers::command());
+    wait(cx, 300);
+    assert!(!badges_shown(cx), "badges showed before the delay");
+    wait(cx, 500);
+    assert!(badges_shown(cx), "holding ⌘ did not show the key badges");
+
+    cx.simulate_modifiers_change(Modifiers::none());
+    assert!(!badges_shown(cx), "releasing ⌘ did not hide the key badges");
+}
+
+#[gpui_kit::test]
+fn fw11_cmd_plus_a_key_before_the_delay_shows_no_badges(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (_ws, cx) = open(cx, &env);
+
+    cx.simulate_modifiers_change(Modifiers::command());
+    wait(cx, 200);
+    cx.simulate_keystrokes("cmd-c");
+    wait(cx, 1000);
+    assert!(!badges_shown(cx), "⌘C flashed the key badges");
+}

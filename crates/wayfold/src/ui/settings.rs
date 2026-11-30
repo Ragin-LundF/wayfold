@@ -489,12 +489,18 @@ impl Render for SettingsView {
             .children(SettingsTab::ALL.map(|t| Tab::new().label(t.title()).aria_label(label_tab(t))))
             .on_click(cx.listener(|v, ix: &usize, _, cx| v.select(SettingsTab::ALL[*ix], cx)));
         let sections = match self.tab {
-            SettingsTab::General => vec![
-                settings_tabs::start_section(&self.start_input, self.start_missing, cx).into_any_element(),
-                self.render_default_manager(cx).into_any_element(),
-                settings_tabs::sidebar_section(cx).into_any_element(),
-                settings_tabs::terminal_section(self.shells.as_deref(), cx).into_any_element(),
-            ],
+            SettingsTab::General => {
+                let mut sections = vec![
+                    settings_tabs::start_section(&self.start_input, self.start_missing, cx).into_any_element(),
+                    self.render_default_manager(cx).into_any_element(),
+                    settings_tabs::sidebar_section(cx).into_any_element(),
+                    settings_tabs::external_apps_section(cx).into_any_element(),
+                    settings_tabs::terminal_section(self.shells.as_deref(), cx).into_any_element(),
+                    settings_tabs::key_preset_section(cx).into_any_element(),
+                ];
+                sections.extend(settings_tabs::keymap_notice(cx));
+                sections
+            }
             SettingsTab::Browser => settings_tabs::browser_tab(cx),
             SettingsTab::Appearance => settings_tabs::appearance_tab(cx),
             SettingsTab::Compression => settings_tabs::compression_tab(cx),

@@ -2,6 +2,7 @@
 //! the UI only plans, confirms and shows outcomes.
 
 use crate::app::actions::*;
+use crate::app::settings_model::Settings;
 use crate::ui::browser::icon;
 use crate::ui::clipboard::ClipMode;
 use crate::ui::theme::palette;
@@ -18,9 +19,51 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use wayfold_core::fs::size::{SizeTotals, folder_size};
 use wayfold_core::fs::{Entry, format_size, tags};
-use wayfold_core::ops::{self, ItemOutcome, TransferMode, UndoAction};
+use wayfold_core::ops::{self, ItemOutcome, TransferMode, UndoAction, Verify};
 use wayfold_core::platform;
 use wayfold_core::pool::{self, CancelToken};
+
+/// Test hook: holds size (and flat view) workers until released or cancelled, and counts workers that ended cancelled.
+#[cfg(test)]
+pub(crate) mod test_size_hold {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use wayfold_core::pool::CancelToken;
+
+    static HOLD: AtomicBool = AtomicBool::new(false);
+    static CANCELLED: AtomicUsize = AtomicUsize::new(0);
+
+    /// Holds workers while the guard lives (UI tests run one at a time under the Env lock).
+    pub struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            HOLD.store(false, Ordering::SeqCst);
+        }
+    }
+
+    pub fn hold() -> Guard {
+        CANCELLED.store(0, Ordering::SeqCst);
+        HOLD.store(true, Ordering::SeqCst);
+        Guard
+    }
+
+    /// Workers that stopped because their job was cancelled.
+    pub fn cancelled() -> usize {
+        CANCELLED.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn wait(cancel: &CancelToken) {
+        while HOLD.load(Ordering::SeqCst) && !cancel.is_cancelled() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    // Runs before the result is sent, so a job's own end (its CancelGuard) cannot count here.
+    pub(crate) fn finished(cancel: &CancelToken) {
+        if cancel.is_cancelled() {
+            CANCELLED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum SizeState {
@@ -53,6 +96,22 @@ pub(crate) fn set_standard_tag(path: &Path, standard: &tags::Tag, english: &str,
         t.push(standard.clone())
     }
     tags::write(path, &t)
+}
+
+/// Test whether a source is `dest` itself or a folder `dest` lies inside (resolves `dest` once).
+pub(crate) fn contains_dest(dest: &Path) -> impl Fn(&PathBuf) -> bool {
+    let dest = std::fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf());
+    let resolve_parent = |p: &PathBuf| match (p.parent().and_then(|d| std::fs::canonicalize(d).ok()), p.file_name()) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => p.clone(),
+    };
+    // Full canonicalize fixes case and Unicode form; a dropped symlink resolves only its parent,
+    // so it is compared as the link, not its target.
+    let resolve = move |p: &PathBuf| {
+        if p.is_symlink() { resolve_parent(p) } else { std::fs::canonicalize(p).unwrap_or_else(|_| resolve_parent(p)) }
+    };
+    // Path::starts_with compares whole components, so /a/foobar is not inside /a/foo.
+    move |source| dest.starts_with(resolve(source))
 }
 
 /// Accessible name of a Tags dialog chip: what a click does, since the chip's colour and selection are visual only.
@@ -103,13 +162,36 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
     }))
 }
 
+/// The other-pane confirm title, e.g. `Copy 3 items to “Backup”?`.
+pub(crate) fn other_pane_question(mode: TransferMode, sources: &[PathBuf], dest: &Path) -> String {
+    let verb = crate::ui::transfers::verb(mode);
+    format!("{verb} {} to “{}”?", transfer_subject(sources), folder_label(dest))
+}
+
+/// “a.txt” for one source, "3 items" for more.
+pub(crate) fn transfer_subject(sources: &[PathBuf]) -> String {
+    match sources {
+        [one] => format!("“{}”", one.file_name().unwrap_or(one.as_os_str()).to_string_lossy()),
+        many => format!("{} items", many.len()),
+    }
+}
+
+/// The folder's name, or its shown path for a root without one.
+pub(crate) fn folder_label(dest: &Path) -> String {
+    dest.file_name().map_or_else(|| crate::demo::shown_path(dest), |n| n.to_string_lossy().into_owned())
+}
+
 impl Workspace {
     pub fn register_file_actions<E: InteractiveElement>(&self, el: E, cx: &mut Context<Self>) -> E {
         el.on_action(cx.listener(|w, _: &CopyItems, _, cx| w.set_clipboard(ClipMode::Copy, cx)))
             .on_action(cx.listener(|w, _: &CutItems, _, cx| w.set_clipboard(ClipMode::Cut, cx)))
             .on_action(cx.listener(|w, _: &ClearClipboard, _, cx| w.clear_clipboard(cx)))
             .on_action(cx.listener(|w, _: &PasteItems, window, cx| w.paste(window, cx)))
+            .on_action(cx.listener(|w, _: &PasteAndVerify, window, cx| w.paste_and_verify(window, cx)))
             .on_action(cx.listener(|w, _: &PasteIntoFolder, window, cx| w.paste_into_folder(window, cx)))
+            .on_action(cx.listener(|w, _: &CopyToOtherPane, window, cx| w.transfer_to_other_pane(TransferMode::Copy, window, cx)))
+            .on_action(cx.listener(|w, _: &MoveToOtherPane, window, cx| w.transfer_to_other_pane(TransferMode::Move, window, cx)))
+            .on_action(cx.listener(|w, _: &MoveOrCopyTo, window, cx| w.move_to_dialog(window, cx)))
             .on_action(cx.listener(|w, _: &TrashItems, _, cx| w.trash_selected(cx)))
             .on_action(cx.listener(|w, _: &RenameItem, window, cx| w.rename_dialog(window, cx)))
             .on_action(cx.listener(|w, _: &NewFolder, window, cx| w.create(true, window, cx)))
@@ -129,7 +211,15 @@ impl Workspace {
             .on_action(cx.listener(|w, _: &MakeAlias, _, cx| w.make_alias(cx)))
             .on_action(cx.listener(|w, _: &Undo, _, cx| w.undo(cx)))
             .on_action(cx.listener(|w, _: &BatchRename, window, cx| w.batch_rename_dialog(window, cx)))
+            .on_action(cx.listener(|w, _: &SelectByPattern, window, cx| w.select_pattern_dialog(window, cx)))
             .on_action(cx.listener(|w, _: &OpenWith, window, cx| w.open_with_dialog(window, cx)))
+            .on_action(cx.listener(|w, _: &OpenInEditor, _, cx| {
+                let targets = w.selected_entries().into_iter().map(|e| e.path).collect();
+                w.open_in_external_app(cx.global::<Settings>().external_editor.clone(), targets, cx);
+            }))
+            .on_action(cx.listener(|w, _: &OpenInTerminal, _, cx| {
+                w.open_in_external_app(cx.global::<Settings>().external_terminal.clone(), Vec::new(), cx);
+            }))
             .on_action(cx.listener(|w, _: &RevealOriginal, _, cx| w.reveal_original(cx)))
             .on_action(cx.listener(|w, _: &ShowInEnclosingFolder, _, cx| w.show_in_enclosing_folder(cx)))
             .on_action(cx.listener(|w, _: &GetInfo, _, cx| w.compute_sizes(cx)))
@@ -145,16 +235,26 @@ impl Workspace {
     /// Paste targets the active pane's current folder, never the selected child (02-design).
     fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dest = self.tab().location.clone();
-        self.paste_into(dest, window, cx);
+        self.paste_into(dest, None, window, cx);
+    }
+
+    /// T-290: Paste that checks this one transfer by size, or by checksum when that is the Settings default.
+    fn paste_and_verify(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let verify = match cx.global::<Settings>().transfer_verify {
+            Verify::Checksum => Verify::Checksum,
+            Verify::Off | Verify::Size => Verify::Size,
+        };
+        let dest = self.tab().location.clone();
+        self.paste_into(dest, Some(verify), window, cx);
     }
 
     /// The folder context menu's Paste (spec 10 T16): into the selected folder, else like `paste`.
     fn paste_into_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dest = self.focused_entry().filter(Entry::is_dir).map_or_else(|| self.tab().location.clone(), |e| e.path);
-        self.paste_into(dest, window, cx);
+        self.paste_into(dest, None, window, cx);
     }
 
-    fn paste_into(&mut self, dest: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    fn paste_into(&mut self, dest: PathBuf, verify: Option<Verify>, window: &mut Window, cx: &mut Context<Self>) {
         let Some((mode, sources)) = self.paste_sources() else {
             self.notify_status("Clipboard is empty", cx);
             return;
@@ -163,7 +263,34 @@ impl Workspace {
             return;
         }
         let mode = if mode == ClipMode::Cut { TransferMode::Move } else { TransferMode::Copy };
-        self.start_transfer(mode, sources, dest, window, cx);
+        self.start_verified_transfer(mode, sources, dest, verify, window, cx);
+    }
+
+    /// FW-02: copies or moves the selection into the other pane's folder after a confirm that names
+    /// it. Without a second pane or a selection nothing happens.
+    fn transfer_to_other_pane(&mut self, mode: TransferMode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panes.len() < 2 {
+            return;
+        }
+        let sources: Vec<PathBuf> = self.selected_entries().into_iter().map(|e| e.path).collect();
+        let dest = self.panes[1 - self.active_pane].tab().location.clone();
+        if sources.is_empty() || self.refuse_same_folder(&dest, cx) || self.refuse_into_itself(&sources, &dest, cx) {
+            return;
+        }
+        let title = other_pane_question(mode, &sources, &dest);
+        let workspace = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (workspace, sources, dest) = (workspace.clone(), sources.clone(), dest.clone());
+            alert
+                .confirm()
+                .title(title.clone())
+                .description(crate::demo::shown_path(&dest))
+                .ok_text(crate::ui::transfers::verb(mode))
+                .on_ok(move |_, window, cx| {
+                    workspace.update(cx, |w, cx| w.start_transfer(mode, sources.clone(), dest.clone(), window, cx)).ok();
+                    true
+                })
+        });
     }
 
     /// Drag & drop: same volume moves, other volumes copy (Finder convention).
@@ -180,21 +307,20 @@ impl Workspace {
         self.start_transfer(mode, paths, dest, window, cx);
     }
 
+    /// Both panes on one folder: a move would do nothing and a copy would only duplicate.
+    fn refuse_same_folder(&mut self, dest: &Path, cx: &mut Context<Self>) -> bool {
+        let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if canonical(dest) != canonical(&self.tab().location) {
+            return false;
+        }
+        self.notify_status("Both panes show this folder", cx);
+        true
+    }
+
     /// Refuses up front, with a status message, when `dest` is one of the folders in `sources` or
     /// lies inside one; the transfer core still refuses it per item as a safety net.
-    fn refuse_into_itself(&mut self, sources: &[PathBuf], dest: &Path, cx: &mut Context<Self>) -> bool {
-        let dest = std::fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf());
-        let resolve_parent = |p: &PathBuf| match (p.parent().and_then(|d| std::fs::canonicalize(d).ok()), p.file_name()) {
-            (Some(dir), Some(name)) => dir.join(name),
-            _ => p.clone(),
-        };
-        // Full canonicalize fixes case and Unicode form; a dropped symlink resolves only its parent,
-        // so it is compared as the link, not its target.
-        let resolve = |p: &PathBuf| {
-            if p.is_symlink() { resolve_parent(p) } else { std::fs::canonicalize(p).unwrap_or_else(|_| resolve_parent(p)) }
-        };
-        // Path::starts_with compares whole components, so /a/foobar is not inside /a/foo.
-        if !sources.iter().any(|s| dest.starts_with(resolve(s))) {
+    pub(crate) fn refuse_into_itself(&mut self, sources: &[PathBuf], dest: &Path, cx: &mut Context<Self>) -> bool {
+        if !sources.iter().any(contains_dest(dest)) {
             return false;
         }
         self.notify_status("A folder can't be put inside itself", cx);
@@ -222,6 +348,8 @@ impl Workspace {
             errors: vec![],
             sources: vec![],
             failed: vec![],
+            verify: None,
+            verify_override: None,
             started: std::time::Instant::now(),
             handle: handle.clone(),
         });
@@ -273,7 +401,7 @@ impl Workspace {
                 }
                 crate::ui::search::refresh_results(w, &moved, cx);
                 if let Some(u) = undo {
-                    w.undo_stack.push(u);
+                    w.record_undo(u, cx);
                 }
                 w.status = Some(if failures.is_empty() {
                     "Done".into()
@@ -288,11 +416,12 @@ impl Workspace {
         .detach();
     }
 
-    fn undo(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn undo(&mut self, cx: &mut Context<Self>) {
         let Some(action) = self.undo_stack.pop() else {
             self.notify_status("Nothing to undo", cx);
             return;
         };
+        self.hide_undo_toast(cx);
         let dir = self.tab().location.clone();
         let renames = matches!(action, UndoAction::Renamed(_));
         self.run_op(dir, renames, cx, move || (ops::undo(&action), None));
@@ -312,7 +441,7 @@ impl Workspace {
             let Some(r) = fut.await else { return };
             this.update_in(cx, |w, window, cx| match r {
                 Ok((entry, undo)) => {
-                    w.undo_stack.push(undo);
+                    w.record_undo(undo, cx);
                     let loc = w.tab().location.clone();
                     let path = entry.path.clone();
                     w.cache.upsert(&loc, entry);
@@ -452,18 +581,33 @@ impl Workspace {
     }
 
     pub fn compute_size(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        // Get Info runs its own job, so stopping "Calculate all sizes" never leaves this folder without a size.
+        if self.hand_over_all_sizes_job(&dir) {
+            self.folder_sizes.remove(&dir);
+        }
+        if let Some(task) = self.size_job(dir, cx) {
+            self.size_tasks.push(task);
+        }
+    }
+
+    /// Starts sizing `dir` on its pool; dropping the task cancels the worker. `None` while one runs already.
+    pub(crate) fn size_job(&mut self, dir: PathBuf, cx: &mut Context<Self>) -> Option<Task<()>> {
         if matches!(self.folder_sizes.get(&dir), Some(SizeState::Calculating(_))) {
-            return;
+            return None;
         }
         self.folder_sizes.insert(dir.clone(), SizeState::Calculating(SizeTotals::default()));
         let (tx, rx) = async_channel::unbounded::<(bool, SizeTotals)>();
         let cancel = CancelToken::new();
         let (d2, c2) = (dir.clone(), cancel.clone());
         self.pool_for(&dir).execute(move || {
+            #[cfg(test)]
+            test_size_hold::wait(&c2);
             let tx2 = tx.clone();
             let t = folder_size(&d2, &c2, |t| {
                 let _ = tx2.try_send((false, t));
             });
+            #[cfg(test)]
+            test_size_hold::finished(&c2);
             let _ = tx.send_blocking((true, t));
         });
         let task = cx.spawn(async move |this, cx| {
@@ -482,7 +626,23 @@ impl Workspace {
                 }
             }
         });
-        self.size_tasks.push(task);
+        Some(task)
+    }
+
+    /// FW-09: opens `targets` (the current folder when empty) in the app set in Settings. `open -a`
+    /// runs off the UI thread; a failure, e.g. an app that was removed, shows in the status line.
+    fn open_in_external_app(&mut self, app: Option<PathBuf>, mut targets: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let Some(app) = app else { return };
+        if targets.is_empty() {
+            targets.push(self.tab().location.clone());
+        }
+        let opened = self.pool_for(&targets[0]).run(move || platform::open_in_app(&app, &targets));
+        cx.spawn(async move |w, cx| {
+            if let Some(Err(e)) = opened.await {
+                let _ = w.update(cx, |w, cx| w.notify_status(format!("Could not open: {e}"), cx));
+            }
+        })
+        .detach();
     }
 
     // ----- dialogs ---------------------------------------------------------------------

@@ -5,6 +5,7 @@ use crate::app::settings_model::{Settings, SidebarSection};
 use crate::app::state::*;
 use crate::ui::browser::{DragPreview, icon, render_pane, scrollbar};
 use crate::ui::pane_resize::{HANDLE_HALF, PaneDrag, resize_handle};
+use crate::ui::shortcuts::with_key_badge;
 use crate::ui::theme::{NARROW_W, Palette, STATUS_BAR_H, STATUS_H, TOOLBAR_H, palette};
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -15,7 +16,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
-use wayfold_core::fs::format_size;
+use wayfold_core::fs::{Entry, format_size};
 
 pub fn render_workspace(w: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
     w.ensure_scroll_handles();
@@ -62,6 +63,7 @@ pub fn render_workspace(w: &mut Workspace, window: &mut Window, cx: &mut Context
         .text_color(p.text)
         .text_size(rems(1.))
         .key_context(WORKSPACE)
+        .on_modifiers_changed(cx.listener(|w, e: &ModifiersChangedEvent, _, cx| w.key_badge_modifiers(e.modifiers, cx)))
         .child(render_toolbar(w, cx))
         .child(
             h_flex()
@@ -99,7 +101,8 @@ pub fn render_workspace(w: &mut Workspace, window: &mut Window, cx: &mut Context
         )
         .child(render_status(w, cx));
     let root = w.register_actions(root, cx);
-    w.register_file_actions(root, cx)
+    let root = w.register_file_actions(root, cx);
+    w.register_saved_workspace_actions(root, cx)
 }
 
 /// Browser panes side by side; in Split view the first takes `split_ratio` of the area.
@@ -172,23 +175,35 @@ fn render_toolbar(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElemen
         .bg(p.panel)
         .border_b_1()
         .border_color(p.line)
-        .child(
+        .child(with_key_badge(
             tool_button("back", "chevron-left", "Back (⌘[)")
                 .disabled(!can_back)
                 .on_click(|_, w, cx| w.dispatch_action(Box::new(GoBack), cx)),
-        )
-        .child(
+            "back",
+            &GoBack,
+            w,
+            cx,
+        ))
+        .child(with_key_badge(
             tool_button("fwd", "chevron-right", "Forward (⌘])")
                 .disabled(!can_fwd)
                 .on_click(|_, w, cx| w.dispatch_action(Box::new(GoForward), cx)),
-        )
-        .child(
+            "fwd",
+            &GoForward,
+            w,
+            cx,
+        ))
+        .child(with_key_badge(
             tool_button("up", "arrow-up", "Enclosing folder (⌘↑)")
                 .disabled(!can_up)
                 .on_click(|_, w, cx| w.dispatch_action(Box::new(GoUp), cx)),
-        )
+            "up",
+            &GoUp,
+            w,
+            cx,
+        ))
         .child(div().flex_1().min_w(px(90.)).mx_2().child(path_field))
-        .child(
+        .child(with_key_badge(
             Button::new("search")
                 .ghost()
                 .small()
@@ -196,7 +211,11 @@ fn render_toolbar(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElemen
                 .label("Search")
                 .tooltip("Search (⌘F)")
                 .on_click(|_, w, cx| w.dispatch_action(Box::new(Search), cx)),
-        )
+            "search",
+            &Search,
+            w,
+            cx,
+        ))
         .child(
             Button::new("view")
                 .ghost()
@@ -214,6 +233,8 @@ fn render_toolbar(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElemen
                     let folders_first = w.prefs.folders_first;
                     let ext = w.prefs.show_extensions;
                     let (cs, ck, cm) = (w.column_visible("Size"), w.column_visible("Kind"), w.column_visible("Modified"));
+                    let all_sizes = w.all_sizes_on(&tab.location);
+                    let flat_on = w.search.flat_view_for(tab.id);
                     move |menu, _, _| {
                         menu.menu_with_check("as Icons  ⌘1", view == ViewMode::Icons, Box::new(ViewIcons))
                             .menu_with_check("as List  ⌘2", view == ViewMode::List, Box::new(ViewList))
@@ -233,10 +254,13 @@ fn render_toolbar(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElemen
                             .menu_with_check("Size column", cs, Box::new(ToggleSizeColumn))
                             .menu_with_check("Kind column", ck, Box::new(ToggleKindColumn))
                             .menu_with_check("Modified column", cm, Box::new(ToggleModifiedColumn))
+                            .separator()
+                            .menu_with_check("Calculate all sizes", all_sizes, Box::new(ToggleAllSizes))
+                            .menu_with_check("Flat view", flat_on, Box::new(ToggleFlatView))
                     }
                 }),
         )
-        .child(
+        .child(with_key_badge(
             Button::new("split")
                 .ghost()
                 .small()
@@ -245,29 +269,37 @@ fn render_toolbar(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElemen
                 .selected(split)
                 .tooltip("Split view (⌘⇧D)")
                 .on_click(|_, w, cx| w.dispatch_action(Box::new(ToggleSplit), cx)),
-        )
-        .child(tool_button("more", "ellipsis", "More commands (⌘K)").dropdown_menu(|menu, _, _| {
-            menu.menu("Command Palette…", Box::new(OpenCommandPalette))
-                .separator()
-                .menu("Add to Favorites", Box::new(AddFavorite))
-                .menu("Tags…", Box::new(EditTags))
-                .separator()
-                .menu("Copy", Box::new(CopyItems))
-                .menu("Cut", Box::new(CutItems))
-                .menu("Paste", Box::new(PasteItems))
-                .separator()
-                .menu("Batch Rename…", Box::new(BatchRename))
-                .menu("Open With…", Box::new(OpenWith))
-                .menu("Preview", Box::new(TogglePreview))
-                .separator()
-                .menu("Compare Folders…", Box::new(CompareFolders))
-                .menu("Analyze Disk Usage…", Box::new(AnalyzeDiskUsage))
-                .menu("Create Archive…", Box::new(CreateArchive))
-                .menu("Extract Archive…", Box::new(ExtractArchive))
-                .separator()
-                .menu("Connect to Server…", Box::new(ConnectToServer))
-        }))
+            "split",
+            &ToggleSplit,
+            w,
+            cx,
+        ))
+        .child(with_key_badge(more_button(), "more", &OpenCommandPalette, w, cx))
         .children(crate::ui::transfers::render_status_icon(w, cx))
+}
+
+fn more_button() -> impl IntoElement {
+    tool_button("more", "ellipsis", "More commands (⌘K)").dropdown_menu(|menu, _, _| {
+        menu.menu("Command Palette…", Box::new(OpenCommandPalette))
+            .separator()
+            .menu("Add to Favorites", Box::new(AddFavorite))
+            .menu("Tags…", Box::new(EditTags))
+            .separator()
+            .menu("Copy", Box::new(CopyItems))
+            .menu("Cut", Box::new(CutItems))
+            .menu("Paste", Box::new(PasteItems))
+            .separator()
+            .menu("Batch Rename…", Box::new(BatchRename))
+            .menu("Open With…", Box::new(OpenWith))
+            .menu("Preview", Box::new(TogglePreview))
+            .separator()
+            .menu("Compare Folders…", Box::new(CompareFolders))
+            .menu("Analyze Disk Usage…", Box::new(AnalyzeDiskUsage))
+            .menu("Create Archive…", Box::new(CreateArchive))
+            .menu("Extract Archive…", Box::new(ExtractArchive))
+            .separator()
+            .menu("Connect to Server…", Box::new(ConnectToServer))
+    })
 }
 
 /// Accessible name of a sidebar tag button; `label` is the shown (localized) tag name.
@@ -403,6 +435,7 @@ fn render_sidebar(w: &Workspace, width: f32, window: &mut Window, cx: &mut Conte
                 .children(items),
         );
     }
+    sidebar = sidebar.child(crate::ui::shelf::render_shelf(window, &p, cx));
     let bar = scrollbar(&scroll, "sidebar-bar".into(), cx);
     div()
         .debug_selector(|| "sidebar-pane".into())
@@ -559,10 +592,13 @@ fn tag_items(w: &Workspace, p: &Palette, cx: &mut Context<Workspace>) -> Vec<Any
 
 /// The status bar's left text: item count, then the selection and its size.
 pub(crate) fn status_info(w: &Workspace) -> String {
-    let rows = w.rows();
+    let tree = w.tree_rows_for(w.tab());
+    let top_level = tree.iter().filter(|r| r.depth == 0).count();
+    let rows: Vec<&Entry> = tree.iter().map(|r| r.entry).collect();
     let sel = w.tab().selected(&rows);
     let sel_bytes: u64 = sel.iter().filter_map(|e| e.size).sum();
-    let mut info = format!("{} items", rows.len());
+    // Like Finder, the count is of the folder's own items, not of expanded folders' children.
+    let mut info = format!("{} items", top_level);
     if !sel.is_empty() {
         info.push_str(&format!(" · {} selected", sel.len()));
         if sel_bytes > 0 {
@@ -575,13 +611,6 @@ pub(crate) fn status_info(w: &Workspace) -> String {
 fn render_status(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let p = palette(cx);
     let info = status_info(w);
-    let clip: SharedString = match &w.clipboard {
-        Some(c) => {
-            format!("{} {} · clear", if c.mode == crate::ui::clipboard::ClipMode::Cut { "✂ Cut" } else { "⧉ Copied" }, c.sources.len())
-                .into()
-        }
-        None => "Clipboard empty".into(),
-    };
     h_flex()
         .debug_selector(|| "status-bar".into())
         .h(px(STATUS_BAR_H))
@@ -595,17 +624,18 @@ fn render_status(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement
         .child(div().text_color(p.muted).child(SharedString::from(info)))
         .when_some(w.status.clone(), |d, s| d.child(div().ml_3().text_color(p.text).truncate().child(s)))
         .child(div().flex_1())
-        .child(
-            Button::new("clip")
-                .ghost()
-                .small()
-                .h(px(STATUS_H))
-                .label(clip)
-                .disabled(w.clipboard.is_none())
-                .tooltip("Clear clipboard marks")
-                .on_click(cx.listener(|w, _, _, cx| w.clear_clipboard(cx))),
-        )
-        .child(
+        .when_some(w.clipboard.as_ref(), |d, c| {
+            d.child(
+                Button::new("clip")
+                    .ghost()
+                    .small()
+                    .h(px(STATUS_H))
+                    .label(c.chip_label())
+                    .tooltip("Clear clipboard marks")
+                    .on_click(cx.listener(|w, _, _, cx| w.clear_clipboard(cx))),
+            )
+        })
+        .child(with_key_badge(
             Button::new("term")
                 .ghost()
                 .small()
@@ -625,5 +655,9 @@ fn render_status(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement
                     )
                 })
                 .on_click(|_, win, cx| win.dispatch_action(Box::new(ToggleTerminal), cx)),
-        )
+            "term",
+            &ToggleTerminal,
+            w,
+            cx,
+        ))
 }

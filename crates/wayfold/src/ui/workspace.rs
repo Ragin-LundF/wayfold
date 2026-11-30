@@ -13,8 +13,9 @@ use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use wayfold_core::fs::{self as wfs, Entry, Mount};
+use wayfold_core::path_text::{PathText, paths_text};
 use wayfold_core::pool::{self, CancelToken};
 use wayfold_core::storage::{self, paths_bytes};
 
@@ -69,6 +70,22 @@ pub struct Prefs {
     /// restores it (spec 09, R7). Never Wayfold. Replaces `previous_folder_handler`, which is ignored.
     #[serde(default)]
     pub previous_file_viewer: Option<String>,
+    /// List view column widths (Name, Size, Kind, Modified); adjustable by dragging (N02, FW-01).
+    #[serde(default = "default_list_columns", deserialize_with = "list_columns_or_default")]
+    pub list_columns: [f32; 4],
+}
+
+pub const LIST_COLUMN_MIN_W: f32 = 60.;
+pub const LIST_COLUMN_MAX_W: f32 = 900.;
+
+fn default_list_columns() -> [f32; 4] {
+    [360., 90., 120., 160.]
+}
+
+/// A garbled value falls back to the defaults instead of discarding the whole prefs file.
+fn list_columns_or_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[f32; 4], D::Error> {
+    let widths = serde_json::from_value::<[f32; 4]>(serde_json::Value::deserialize(d)?).ok();
+    Ok(widths.map_or_else(default_list_columns, |w| w.map(|x| x.clamp(LIST_COLUMN_MIN_W, LIST_COLUMN_MAX_W))))
 }
 
 fn default_preview_width() -> f32 {
@@ -104,7 +121,7 @@ impl Prefs {
         self.recents.truncate(MAX_RECENTS);
     }
 
-    fn remember_folder_view(&mut self, pref: FolderPref) {
+    pub(crate) fn remember_folder_view(&mut self, pref: FolderPref) {
         self.folder_views.retain(|f| f.path != pref.path);
         self.folder_views.insert(0, pref);
         self.folder_views.truncate(MAX_FOLDER_PREFS);
@@ -129,6 +146,7 @@ impl Default for Prefs {
             preview_window_bounds: None,
             preview_window_display: None,
             previous_file_viewer: None,
+            list_columns: default_list_columns(),
         }
     }
 }
@@ -140,12 +158,29 @@ pub struct FolderPref {
     pub path: PathBuf,
     pub view: ViewMode,
     pub sort: Sort,
+    /// FW-05: every subfolder's size is calculated in this folder.
+    #[serde(default)]
+    pub all_sizes: bool,
 }
 
 // Listing versions come from the `ListingCache` clock, so they are unique across folders.
-type RowKey = (u64, u64, String, Sort, Filters);
-/// Per-tab sorted/filtered row order, tagged with the key it was computed for.
-type RowCache = HashMap<TabId, (RowKey, std::rc::Rc<Vec<usize>>)>;
+type RowKey = (u64, u64, Sort, Filters);
+/// One folder's sorted/filtered row order, tagged with the key it was computed for and the walk
+/// that last used it.
+struct LevelRows {
+    key: RowKey,
+    walk: u64,
+    ix: std::rc::Rc<Vec<usize>>,
+}
+/// Per tab: the name filter all its levels were computed with, and the row order of each folder
+/// level it shows (the location and its expanded folders).
+#[derive(Default)]
+struct TabRows {
+    filter: String,
+    walk: u64,
+    levels: HashMap<PathBuf, LevelRows>,
+}
+type RowCache = HashMap<TabId, TabRows>;
 
 const MAX_RECENTS: usize = 12;
 const MAX_FOLDER_PREFS: usize = 500;
@@ -194,11 +229,10 @@ pub struct Workspace {
     pub(crate) terminal_badge: Option<StatusBadge>,
     type_buffer: (String, Instant),
     pub status: Option<SharedString>,
-    watcher: Option<notify::RecommendedWatcher>,
     pub(crate) watched: HashSet<PathBuf>,
+    pub(crate) folder_watch: crate::ui::folder_watch::FolderWatch,
+    pub(crate) expand_all: crate::ui::expand_all::ExpandAll,
     pub home: PathBuf,
-    /// List view column widths (Name, Size, Kind, Modified); adjustable by dragging (N02).
-    pub columns: [f32; 4],
     pub clipboard: Option<crate::ui::clipboard::FileClipboard>,
     pub transfers: Vec<crate::ui::transfers::TransferView>,
     pub transfer_tasks: Vec<Task<()>>,
@@ -207,6 +241,8 @@ pub struct Workspace {
     pub undo_stack: Vec<wayfold_core::ops::UndoAction>,
     pub folder_sizes: HashMap<PathBuf, crate::ui::fileops::SizeState>,
     pub size_tasks: Vec<Task<()>>,
+    /// FW-05 "Calculate all sizes" jobs of the active folder; dropping it cancels them.
+    pub(crate) all_sizes: Option<crate::ui::all_sizes::AllSizes>,
     pub preview: crate::ui::preview::PreviewState,
     pub search: crate::ui::search::SearchState,
     pub(crate) discovery: crate::ui::network::Discovery,
@@ -216,11 +252,42 @@ pub struct Workspace {
     row_cache: std::cell::RefCell<RowCache>,
     /// Tiles per row from the last icons layout; all panes share one width.
     pub(crate) icons_per_row: std::cell::Cell<usize>,
+    /// FW-12: where the keyboard opens the context menu, from the last frame.
+    pub(crate) menu_anchors: std::rc::Rc<std::cell::RefCell<crate::ui::keyboard_menu::MenuAnchors>>,
+    /// FW-11: ⌘ has been held long enough to show key badges on the buttons.
+    pub(crate) key_badges: bool,
+    pub(crate) key_badge_timer: Option<Task<()>>,
     _tasks: Vec<Task<()>>,
     pub(crate) _subscriptions: Vec<Subscription>,
     /// The view of the last tool or batch-rename dialog, so tests reach the view the action opened.
     #[cfg(test)]
     pub(crate) dialog_view: Option<AnyWeakView>,
+}
+
+/// Paths of a tab's tree rows ignoring its name filter (a filtered-out row keeps its selection and
+/// expansion), plus the tree folders whose listing is missing or still loading, so nothing sure is
+/// known below them.
+fn shown_paths<'a>(cache: &'a ListingCache, filters: Filters, tab: &Tab) -> (HashSet<&'a Path>, Vec<PathBuf>) {
+    let (mut present, mut unknown) = (HashSet::new(), vec![]);
+    let tree = tab.view == ViewMode::List;
+    let mut stack = vec![tab.location.clone()];
+    while let Some(dir) = stack.pop() {
+        let Some(l) = cache.get(&dir) else {
+            unknown.push(dir);
+            continue;
+        };
+        // A listing still loading may not have all its entries yet.
+        if l.loading {
+            unknown.push(dir.clone());
+        }
+        for e in l.entries.iter().filter(|e| filters.allows(e)) {
+            present.insert(e.path.as_path());
+            if tree && e.is_dir() && tab.expanded.contains(&e.path) {
+                stack.push(e.path.clone());
+            }
+        }
+    }
+    (present, unknown)
 }
 
 /// Where a main window starts (spec 10, R28).
@@ -263,39 +330,6 @@ fn start_pane(dir: PathBuf, prefs: &Prefs) -> Pane {
         pane.tabs[0].sort = pref.sort;
     }
     pane
-}
-
-/// Panes and tabs of `session.json` (at most two panes); a missing folder falls back to home.
-fn restore_panes(session: &Session, home: &Path) -> (Vec<Pane>, usize) {
-    let mut panes: Vec<Pane> = session
-        .panes
-        .iter()
-        .map(|sp| {
-            let mut p = Pane::new(home.to_path_buf());
-            p.tabs = sp
-                .tabs
-                .iter()
-                .map(|st| {
-                    let loc = if st.location.is_dir() { st.location.clone() } else { home.to_path_buf() };
-                    let mut t = Tab::new(loc);
-                    t.view = st.view;
-                    t.sort = st.sort;
-                    t
-                })
-                .collect();
-            if p.tabs.is_empty() {
-                p.tabs.push(Tab::new(home.to_path_buf()));
-            }
-            p.active = sp.active.min(p.tabs.len() - 1);
-            p
-        })
-        .take(2)
-        .collect();
-    if panes.is_empty() {
-        panes.push(Pane::new(home.to_path_buf()));
-    }
-    let active = session.active_pane.min(panes.len() - 1);
-    (panes, active)
 }
 
 /// Writes the session (if any), then the prefs, in one job: tests use the prefs save as the
@@ -376,10 +410,10 @@ impl Workspace {
             terminal_badge: None,
             type_buffer: (String::new(), Instant::now()),
             status: None,
-            watcher: None,
             watched: HashSet::new(),
+            folder_watch: Default::default(),
+            expand_all: Default::default(),
             home,
-            columns: [360., 90., 120., 160.],
             clipboard: None,
             transfers: vec![],
             transfer_lingers: 0,
@@ -387,27 +421,33 @@ impl Workspace {
             undo_stack: vec![],
             folder_sizes: HashMap::new(),
             size_tasks: vec![],
+            all_sizes: None,
             preview: Default::default(),
             search: Default::default(),
             discovery: Default::default(),
             resolving: HashSet::new(),
             row_cache: Default::default(),
             icons_per_row: std::cell::Cell::new(1),
+            menu_anchors: Default::default(),
+            key_badges: false,
+            key_badge_timer: None,
             _tasks: vec![],
             _subscriptions: vec![],
             #[cfg(test)]
             dialog_view: None,
         };
         if let Some((w, t)) = watch_task {
-            this.watcher = Some(w);
+            this.folder_watch = crate::ui::folder_watch::FolderWatch::with_watcher(w);
             this._tasks.push(t);
         }
         this._tasks.push(Self::poll_volumes(cx));
+        this._tasks.push(Self::poll_unwatched(cx));
         Self::load_volumes(this.home.clone(), cx);
-        subs.push(cx.observe_window_activation(window, |_, window, cx| {
-            // External clipboard and mounted volumes may change while the app is inactive.
+        subs.push(cx.observe_window_activation(window, |w, window, cx| {
+            // External clipboard, mounted volumes and folders may change while the app is inactive.
             if window.is_window_active() {
                 crate::ui::windows::remember_active(cx);
+                w.check_modified(true, cx);
                 cx.notify();
             }
         }));
@@ -435,6 +475,7 @@ impl Workspace {
             w.sync_discovery(cx);
             w.sync_shell_integration(cx);
         }));
+        subs.push(Self::hide_key_badges_on_keystroke(cx));
         this._subscriptions = subs;
         this.sync_discovery(cx);
         this.refresh_visible(cx);
@@ -457,23 +498,88 @@ impl Workspace {
         self.panes[self.active_pane].tab_mut()
     }
 
+    /// Drops cached rows of closed tabs.
+    pub(crate) fn prune_row_cache(&self, live: &HashSet<TabId>) {
+        self.row_cache.borrow_mut().retain(|id, _| live.contains(id));
+    }
+
     /// Visible rows of a tab, applying hidden/system/filter/tag/sort.
     pub fn rows_for<'a>(&'a self, tab: &Tab) -> Vec<&'a Entry> {
+        self.tree_rows_for(tab).into_iter().map(|r| r.entry).collect()
+    }
+
+    /// Visible rows of a tab with their tree depth: each expanded folder's children, sorted and
+    /// filtered like the top level, follow its row (FW-13).
+    pub fn tree_rows_for<'a>(&'a self, tab: &Tab) -> Vec<TreeRow<'a>> {
         if self.search.active_for(tab.id) {
-            return self.search.results.iter().collect();
+            return self.search.results.iter().map(|entry| TreeRow { entry, depth: 0 }).collect();
         }
-        let Some(l) = self.cache.get(&tab.location) else { return vec![] };
+        let mut cache = self.row_cache.borrow_mut();
+        let tab_rows = cache.entry(tab.id).or_default();
+        if tab_rows.filter != tab.filter {
+            tab_rows.filter.clone_from(&tab.filter);
+            tab_rows.levels.clear();
+        }
+        tab_rows.walk += 1;
+        let mut rows = vec![];
+        let shown = self.push_level(tab, &tab.location, 0, tab_rows, &mut rows);
+        // Collapsed or left folders drop out of the cache.
+        if shown < tab_rows.levels.len() {
+            let walk = tab_rows.walk;
+            tab_rows.levels.retain(|_, level| level.walk == walk);
+        }
+        rows
+    }
+
+    /// Appends `dir`'s rows and those of its expanded subfolders; returns how many levels it showed.
+    fn push_level<'a>(&'a self, tab: &Tab, dir: &Path, depth: usize, cache: &mut TabRows, rows: &mut Vec<TreeRow<'a>>) -> usize {
+        let Some(l) = self.cache.get(dir) else { return 0 };
         // The effective sort is part of the key, so toggling the global pref invalidates cached rows.
         let sort = self.effective_sort(tab.sort);
-        let key = (l.version, l.generation, tab.filter.clone(), sort, self.filters);
-        let mut cache = self.row_cache.borrow_mut();
-        let hit = cache.get(&tab.id).filter(|(k, _)| *k == key).map(|(_, v)| v.clone());
-        let ix = hit.unwrap_or_else(|| {
-            let v = std::rc::Rc::new(visible_indices(&l.entries, self.filters, &tab.filter, sort));
-            cache.insert(tab.id, (key, v.clone()));
-            v
-        });
-        ix.iter().filter_map(|&i| l.entries.get(i)).collect()
+        let key = (l.version, l.generation, sort, self.filters);
+        let walk = cache.walk;
+        let ix = match cache.levels.get_mut(dir) {
+            Some(level) if level.key == key => {
+                level.walk = walk;
+                level.ix.clone()
+            }
+            _ => {
+                let ix = std::rc::Rc::new(visible_indices(&l.entries, self.filters, &tab.filter, sort));
+                cache.levels.insert(dir.to_path_buf(), LevelRows { key, walk, ix: ix.clone() });
+                ix
+            }
+        };
+        let tree = tab.view == ViewMode::List;
+        let mut shown = 1;
+        for entry in ix.iter().filter_map(|&i| l.entries.get(i)) {
+            rows.push(TreeRow { entry, depth });
+            if tree && entry.is_dir() && tab.expanded.contains(&entry.path) {
+                shown += self.push_level(tab, &entry.path, depth + 1, cache, rows);
+            }
+        }
+        shown
+    }
+
+    /// FW-13: expands a visible folder row of the active tab and loads its children.
+    pub fn expand_folder(&mut self, dir: &Path, cx: &mut Context<Self>) -> bool {
+        let is_folder_row = self.rows().iter().any(|e| e.path == dir && e.is_dir());
+        if !is_folder_row || !self.tab_mut().expand(dir) {
+            return false;
+        }
+        self.refresh_visible(cx);
+        cx.notify();
+        true
+    }
+
+    /// FW-13: collapses an expanded folder of the active tab.
+    pub fn collapse_folder(&mut self, dir: &Path, cx: &mut Context<Self>) -> bool {
+        if !self.tab_mut().collapse(dir) {
+            return false;
+        }
+        self.cancel_expand_all_in(dir);
+        self.refresh_visible(cx);
+        cx.notify();
+        true
     }
 
     /// A tab's sort with the global "Folders First" pref applied.
@@ -504,11 +610,11 @@ impl Workspace {
     // ----- loading ---------------------------------------------------------------------
 
     /// Folders currently on screen: active tab of each pane plus Miller column ancestors.
-    fn visible_dirs(&self) -> HashSet<PathBuf> {
+    pub(crate) fn visible_dirs(&self) -> HashSet<PathBuf> {
         let mut s = HashSet::new();
         for p in &self.panes {
             let t = p.tab();
-            s.insert(t.location.clone());
+            s.extend(t.tree_dirs().cloned());
             if t.view == ViewMode::Columns {
                 s.extend(crate::ui::browser::column_dirs(&t.location));
                 if let Some(c) = &t.cursor {
@@ -545,12 +651,13 @@ impl Workspace {
         }
         let generation = self.cache.begin(&dir);
         let (tx, rx) = async_channel::bounded::<Vec<Entry>>(16);
-        let (done_tx, done_rx) = async_channel::bounded::<Option<String>>(1);
+        let (done_tx, done_rx) = async_channel::bounded::<(Option<String>, Option<SystemTime>)>(1);
         let cancel = CancelToken::new();
         let (worker_dir, worker_cancel) = (dir.clone(), cancel.clone());
         self.pool_for(&dir).execute(move || {
+            let modified = crate::ui::folder_watch::modified_time(&worker_dir);
             let r = wfs::list_dir(&worker_dir, &worker_cancel, |b| tx.send_blocking(b).is_ok());
-            let _ = done_tx.send_blocking(r.err().map(|e| e.to_string()));
+            let _ = done_tx.send_blocking((r.err().map(|e| e.to_string()), modified));
         });
         let path = dir.clone();
         let task = cx.spawn(async move |this, cx| {
@@ -567,20 +674,15 @@ impl Workspace {
                     return;
                 }
             }
-            let error = done_rx.recv().await.ok().flatten();
+            let (error, modified) = done_rx.recv().await.unwrap_or_default();
             this.update(cx, |w, cx| {
-                if w.cache.finish(&path, generation, error)
-                    && let Some(l) = w.cache.get(&path)
-                {
-                    let entries = l.entries.clone();
-                    for p in &mut w.panes {
-                        for t in &mut p.tabs {
-                            if t.location == path {
-                                t.reconcile(&entries);
-                            }
-                        }
-                    }
+                w.cache.set_modified(&path, generation, modified);
+                // Only the watches follow a pruned folder here; a full `refresh_visible` per finished listing costs too much.
+                if w.cache.finish(&path, generation, error) && w.reconcile_tabs(&path) {
+                    w.update_watches(&w.visible_dirs());
                 }
+                w.continue_expand_all(cx);
+                w.sync_all_sizes(cx);
                 cx.notify();
             })
             .ok();
@@ -588,65 +690,25 @@ impl Workspace {
         self.loads.insert(dir, task);
     }
 
-    fn update_watches(&mut self, dirs: &HashSet<PathBuf>) {
-        use notify::Watcher as _;
-        let new = dirs.iter().filter(|d| !self.watched.contains(*d) && self.may_watch(d)).cloned().collect::<Vec<_>>();
-        let Some(w) = self.watcher.as_mut() else { return };
-        for gone in self.watched.difference(dirs).cloned().collect::<Vec<_>>() {
-            let _ = w.unwatch(&gone);
-            self.watched.remove(&gone);
-        }
-        for d in new {
-            if w.watch(&d, notify::RecursiveMode::NonRecursive).is_ok() {
-                self.watched.insert(d);
+    /// For every tab that shows `dir`: drops selected paths that are no longer shown, and expanded
+    /// folders that are gone (renamed, moved, deleted or hidden). Returns whether an expanded folder
+    /// went, so the caller stops watching it.
+    pub(crate) fn reconcile_tabs(&mut self, dir: &Path) -> bool {
+        let (cache, filters) = (&self.cache, self.filters);
+        let mut pruned = false;
+        for t in self.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()) {
+            if !t.tree_dirs().any(|d| d == dir) {
+                continue;
+            }
+            let (present, unknown) = shown_paths(cache, filters, t);
+            t.reconcile(&present);
+            if t.view == ViewMode::List {
+                let before = t.expanded.len();
+                t.expanded.retain(|d| present.contains(d.as_path()) || unknown.iter().any(|u| d.starts_with(u)));
+                pruned |= t.expanded.len() != before;
             }
         }
-    }
-
-    /// FSEvents watcher; events are coalesced for 150 ms and reload affected visible folders.
-    fn start_watcher(cx: &mut Context<Self>) -> Option<(notify::RecommendedWatcher, Task<()>)> {
-        let (tx, rx) = async_channel::unbounded::<notify::Result<notify::Event>>();
-        let watcher = notify::recommended_watcher(move |ev| {
-            let _ = tx.send_blocking(ev);
-        })
-        .ok()?;
-        let task = cx.spawn(async move |this, cx| {
-            while let Ok(first) = rx.recv().await {
-                cx.background_executor().timer(Duration::from_millis(150)).await;
-                let mut events = vec![first];
-                while let Ok(e) = rx.try_recv() {
-                    events.push(e);
-                }
-                let mut dirs = HashSet::new();
-                let mut rescan = false;
-                for e in events {
-                    match e {
-                        Ok(e) => {
-                            rescan |= e.need_rescan();
-                            for p in e.paths {
-                                if let Some(parent) = p.parent() {
-                                    dirs.insert(parent.to_path_buf());
-                                }
-                                dirs.insert(p);
-                            }
-                        }
-                        Err(_) => rescan = true,
-                    }
-                }
-                let r = this.update(cx, |w, cx| {
-                    let visible = w.visible_dirs();
-                    for d in visible {
-                        if rescan || dirs.contains(&d) {
-                            w.load(d, cx);
-                        }
-                    }
-                });
-                if r.is_err() {
-                    return;
-                }
-            }
-        });
-        Some((watcher, task))
+        pruned
     }
 
     /// Mount table changes (new volume, unmounted share) refresh the sidebar.
@@ -719,6 +781,7 @@ impl Workspace {
             self.after_location_change(cx);
             return;
         }
+        crate::ui::folder_history::record(&path, cx);
         if let Some(pref) = pref {
             t.view = pref.view;
             t.sort = pref.sort;
@@ -835,6 +898,7 @@ impl Workspace {
             term.update(cx, |t, cx| t.browser_location_changed(loc, cx));
         }
         self.pick_terminal_pool(cx);
+        self.sync_all_sizes(cx);
         cx.notify();
     }
 
@@ -868,6 +932,7 @@ impl Workspace {
                 });
             }
             self.pick_terminal_pool(cx);
+            self.sync_all_sizes(cx);
             cx.notify();
         }
     }
@@ -938,7 +1003,12 @@ impl Workspace {
 
     /// Panes and tabs to save; `None` in a secondary window.
     pub fn session(&self) -> Option<Session> {
-        (!self.secondary).then(|| Session {
+        (!self.secondary).then(|| self.snapshot())
+    }
+
+    /// This window's panes, tabs and filters.
+    pub fn snapshot(&self) -> Session {
+        Session {
             panes: self
                 .panes
                 .iter()
@@ -949,14 +1019,26 @@ impl Workspace {
                 .collect(),
             active_pane: self.active_pane,
             filters: self.filters,
-        })
+        }
     }
 
     /// Remembers the tab's view and sort for its folder (N02) and saves.
     fn remember_folder_view(&mut self, cx: &mut App) {
         let t = self.tab();
-        let pref = FolderPref { path: t.location.clone(), view: t.view, sort: t.sort };
+        let all_sizes = self.all_sizes_on(&t.location);
+        let pref = FolderPref { path: t.location.clone(), view: t.view, sort: t.sort, all_sizes };
         self.update_prefs(cx, |p| p.remember_folder_view(pref));
+    }
+
+    /// Copies the selected paths in `form`, or the current folder when nothing is selected.
+    fn copy_paths(&mut self, form: PathText, status: &'static str, cx: &mut Context<Self>) {
+        let location = self.tab().location.clone();
+        let mut paths: Vec<PathBuf> = self.selected_entries().into_iter().map(|e| e.path).collect();
+        if paths.is_empty() {
+            paths.push(location.clone());
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(paths_text(&paths, &location, form)));
+        self.notify_status(status, cx);
     }
 
     pub fn notify_status(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -994,8 +1076,9 @@ impl Workspace {
         .on_action(cx.listener(|w, _: &GoToPath, window, cx| w.start_path_edit(window, cx)))
         .on_action(cx.listener(|w, _: &FocusPath, window, cx| w.start_path_edit(window, cx)))
         .on_action(cx.listener(|w, _: &Refresh, _, cx| {
-            let loc = w.tab().location.clone();
-            w.load(loc, cx);
+            for dir in w.tab().tree_dirs().cloned().collect::<Vec<_>>() {
+                w.load(dir, cx);
+            }
         }))
         .on_action(cx.listener(|w, _: &NewTab, _, cx| {
             w.panes[w.active_pane].new_tab();
@@ -1038,6 +1121,11 @@ impl Workspace {
         .on_action(cx.listener(|w, _: &SortByModified, _, cx| w.set_sort(SortKey::Modified, cx)))
         .on_action(cx.listener(|w, _: &ToggleHidden, _, cx| {
             w.filters.show_hidden = !w.filters.show_hidden;
+            // The flat view applies the hidden filter at scan start, so rescan.
+            if w.search.flat_view_for(w.tab().id) {
+                w.search.clear();
+                crate::ui::search::toggle_flat_view(w, cx);
+            }
             w.save_session(cx);
             cx.notify();
         }))
@@ -1054,6 +1142,10 @@ impl Workspace {
             } else if !w.tab().filter.is_empty() || w.tag_filter.is_some() {
                 w.tab_mut().filter.clear();
                 w.tag_filter = None;
+            } else if w.search.flat_view_for(w.tab().id) {
+                w.search.clear();
+            } else if w.clipboard.is_some() {
+                w.clipboard = None;
             }
             cx.notify();
         }))
@@ -1092,13 +1184,24 @@ impl Workspace {
         .on_action(cx.listener(|w, _: &OpenInNewTab, _, cx| w.open_in_new_tab(cx)))
         .on_action(cx.listener(|w, _: &OpenInNewWindow, window, cx| w.open_in_new_window(window, cx)))
         .on_action(cx.listener(|w, _: &OpenCommandPalette, window, cx| w.open_palette(window, cx)))
+        .on_action(cx.listener(|w, _: &ShowShortcuts, window, cx| w.open_shortcuts(window, cx)))
+        .on_action(cx.listener(|_, _: &ClearFolderHistory, _, cx| crate::ui::folder_history::clear(cx)))
+        .on_action(cx.listener(|w, _: &OpenContextMenu, window, cx| crate::ui::keyboard_menu::open_context_menu(w, window, cx)))
         .on_action(cx.listener(|w, _: &AddFavorite, _, cx| w.add_favorite(cx)))
-        .on_action(cx.listener(|w, _: &CopyPath, _, cx| {
-            let text = w.selected_entries().iter().map(|e| e.path.display().to_string()).collect::<Vec<_>>().join("\n");
-            let text = if text.is_empty() { w.tab().location.display().to_string() } else { text };
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-            w.notify_status("Path copied", cx);
+        .on_action(cx.listener(|w, _: &AddToShelf, _, cx| w.add_selection_to_shelf(cx)))
+        .on_action(cx.listener(|w, _: &CopyShelfHere, window, cx| w.transfer_shelf_here(wayfold_core::ops::TransferMode::Copy, window, cx)))
+        .on_action(cx.listener(|w, _: &MoveShelfHere, window, cx| w.transfer_shelf_here(wayfold_core::ops::TransferMode::Move, window, cx)))
+        .on_action(cx.listener(|_, _: &ClearShelf, _, cx| crate::ui::shelf::update_shelf(cx, wayfold_core::shelf::Shelf::clear)))
+        .on_action(cx.listener(|w, _: &UndoShelf, _, cx| {
+            if !crate::ui::shelf::undo_shelf(cx) {
+                w.notify_status("Nothing to undo on the shelf", cx);
+            }
         }))
+        .on_action(cx.listener(|w, _: &CopyPath, _, cx| w.copy_paths(PathText::Posix, "Path copied", cx)))
+        .on_action(cx.listener(|w, _: &CopyQuotedPath, _, cx| w.copy_paths(PathText::Quoted, "Quoted path copied", cx)))
+        .on_action(cx.listener(|w, _: &CopyFileUrl, _, cx| w.copy_paths(PathText::FileUrl, "File URL copied", cx)))
+        .on_action(cx.listener(|w, _: &CopyRelativePath, _, cx| w.copy_paths(PathText::Relative, "Relative path copied", cx)))
+        .on_action(cx.listener(|w, _: &CopyName, _, cx| w.copy_paths(PathText::Name, "Name copied", cx)))
         .on_action(cx.listener(|_, _: &ToggleTheme, _, cx| {
             Settings::update(cx, |s| s.light_theme = !s.light_theme);
             theme::apply(cx);
@@ -1120,6 +1223,8 @@ impl Workspace {
             w.scroll_cursor_into_view(cx);
         }))
         .on_action(cx.listener(|w, _: &ToggleSizeColumn, _, cx| w.toggle_column("Size", cx)))
+        .on_action(cx.listener(|w, _: &ToggleAllSizes, _, cx| w.toggle_all_sizes(cx)))
+        .on_action(cx.listener(|w, _: &ToggleFlatView, _, cx| crate::ui::search::toggle_flat_view(w, cx)))
         .on_action(cx.listener(|w, _: &ToggleKindColumn, _, cx| w.toggle_column("Kind", cx)))
         .on_action(cx.listener(|w, _: &ToggleModifiedColumn, _, cx| w.toggle_column("Modified", cx)))
         .on_action(cx.listener(|w, _: &OpenSettings, window, cx| crate::ui::settings::open_settings(w, window, cx)))
@@ -1169,10 +1274,15 @@ impl Workspace {
     }
 
     pub fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.terminal_open = !self.terminal_open;
+        let loc = self.tab().location.clone();
+        self.set_terminal_open(!self.terminal_open, loc, window, cx);
+    }
+
+    /// Shows or hides the terminal; a panel created now starts in `start`.
+    pub(crate) fn set_terminal_open(&mut self, open: bool, start: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal_open = open;
         if self.terminal_open && self.terminal.is_none() {
-            let loc = self.tab().location.clone();
-            let panel = cx.new(|cx| TerminalPanel::new(loc, window, cx));
+            let panel = cx.new(|cx| TerminalPanel::new(start, window, cx));
             self._subscriptions.push(cx.subscribe_in(&panel, window, |w, _, ev: &TerminalPanelEvent, window, cx| match ev {
                 TerminalPanelEvent::Hide => {
                     // A shell that exits while the pane is hidden must not take the keyboard from a dialog.
@@ -1305,11 +1415,11 @@ impl Workspace {
     }
 
     /// Applies a cursor move to the active tab, then keeps the cursor row visible.
-    fn move_cursor_with(&mut self, cx: &mut Context<Self>, mv: impl FnOnce(&mut Tab, &[&Entry])) {
+    pub(crate) fn move_cursor_with(&mut self, cx: &mut Context<Self>, mv: impl FnOnce(&mut Tab, &[&Entry])) {
         let mut t = self.tab().clone();
         let rows = self.rows_for(&t);
         mv(&mut t, &rows);
-        let item = t.cursor.as_ref().and_then(|c| rows.iter().position(|e| &e.path == c)).map(|ix| self.scroll_item(&t, &rows, ix));
+        let item = t.cursor.as_ref().and_then(|c| rows.iter().position(|e| &e.path == c)).map(|ix| self.scroll_item(&t, ix));
         let view = t.view;
         *self.tab_mut() = t;
         if let (Some(item), Some(h)) = (item, self.cursor_scroll(self.tab())) {
@@ -1321,7 +1431,8 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Left/right: in columns view move between columns; in icons view move by one tile.
+    /// Left/right: in columns view move between columns; in icons view move by one tile; in list view
+    /// expand, collapse and walk the folder tree.
     fn horizontal_move(&mut self, dir: isize, cx: &mut Context<Self>) {
         match self.tab().view {
             ViewMode::Icons => self.move_cursor(dir, false, cx),
@@ -1338,17 +1449,17 @@ impl Workspace {
                     }
                 }
             }
-            ViewMode::List => {}
+            ViewMode::List => crate::ui::browser::tree_arrow(self, dir > 0, cx),
         }
     }
 
     /// The scroll list item that shows row `ix`: icon rows hold several tiles, and grouped lists
     /// have header items between the rows.
-    fn scroll_item(&self, tab: &Tab, rows: &[&Entry], ix: usize) -> usize {
+    fn scroll_item(&self, tab: &Tab, ix: usize) -> usize {
         match tab.view {
             ViewMode::Icons => ix / self.icons_per_row.get(),
             ViewMode::Columns => ix,
-            _ => crate::ui::browser::display_index(rows, tab.sort.group_kind, ix),
+            _ => crate::ui::browser::display_index(&self.tree_rows_for(tab), tab.sort.group_kind, ix),
         }
     }
 
@@ -1366,7 +1477,7 @@ impl Workspace {
         if t.type_select(&rows, &prefix) {
             let ix = t.cursor.as_ref().and_then(|c| rows.iter().position(|e| &e.path == c));
             if let (Some(ix), Some(h)) = (ix, self.cursor_scroll(&t)) {
-                h.scroll_to_item(self.scroll_item(&t, &rows, ix), ScrollStrategy::Center);
+                h.scroll_to_item(self.scroll_item(&t, ix), ScrollStrategy::Center);
             }
             *self.tab_mut() = t;
             cx.notify();
@@ -1410,13 +1521,38 @@ impl Workspace {
         cx.notify();
     }
 
+    /// A palette folder pick: one that is no longer a folder is forgotten (FW-20).
+    fn go_to_history_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.history_folder_exists(&path, cx) {
+            self.navigate(path, cx);
+        }
+    }
+
+    /// Whether a picked history folder is still a folder; one that is not is forgotten with a notice.
+    pub(crate) fn history_folder_exists(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        if path.is_dir() {
+            return true;
+        }
+        crate::ui::folder_history::forget(path, cx);
+        self.notify_status(format!("Not found: {}", path.display()), cx);
+        false
+    }
+
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use gpui_kit::component::command::{Command, CommandItem, CommandState};
+        use crate::ui::folder_history::{commands_first, palette_hits};
+        use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
+        enum Pick {
+            Command(usize),
+            Folder(PathBuf),
+        }
         let state = cx.new(|cx| CommandState::new(window, cx));
-        let commands = palette_commands();
-        let labels: Vec<&'static str> = commands.iter().map(|(l, _)| *l).collect();
+        let external = external_app_commands(cx.global::<Settings>());
+        let commands: Vec<(SharedString, Box<dyn Action>)> =
+            palette_commands().into_iter().map(|(label, action)| (label.into(), action)).chain(external).collect();
+        let labels: std::rc::Rc<Vec<SharedString>> = std::rc::Rc::new(commands.iter().map(|(l, _)| l.clone()).collect());
         let actions: std::rc::Rc<Vec<Box<dyn Action>>> = std::rc::Rc::new(commands.into_iter().map(|(_, a)| a).collect());
         let focus = self.pane_focus[self.active_pane].clone();
+        let workspace = cx.entity().downgrade();
         let first = std::cell::Cell::new(true);
         window.open_dialog(cx, move |dialog, window, cx| {
             // Without focus in the search field, typing goes nowhere and Return only closes the dialog.
@@ -1427,22 +1563,54 @@ impl Workspace {
             let labels = labels.clone();
             let actions = actions.clone();
             let focus = focus.clone();
-            dialog.close_button(false).p_0().w(px(520.)).content(move |content, _, _| {
+            let workspace = workspace.clone();
+            dialog.close_button(false).p_0().w(px(520.)).content(move |content, _, cx| {
+                // Filtered here, not by the palette: folder hits match fuzzily, commands by plain text.
+                let query = state.read(cx).query(cx).trim().to_lowercase();
+                let matched: Vec<usize> = (0..labels.len()).filter(|&i| labels[i].to_lowercase().contains(&query)).collect();
+                let folders: Vec<Pick> = palette_hits(&query, cx).into_iter().map(Pick::Folder).collect();
+                let label = |pick: &Pick| -> SharedString {
+                    match pick {
+                        Pick::Command(i) => labels[*i].clone(),
+                        Pick::Folder(path) => path.to_string_lossy().into_owned().into(),
+                    }
+                };
+                let item = |pick: &Pick| CommandItem::new().label(label(pick));
+                let mut palette = Command::new(&state).bordered(false).filterable(false).placeholder("Type a command or folder…");
+                let picks: Vec<Vec<Pick>> = if folders.is_empty() {
+                    let commands: Vec<Pick> = matched.into_iter().map(Pick::Command).collect();
+                    palette = palette.items(commands.iter().map(item));
+                    vec![commands]
+                } else {
+                    let matched_labels: Vec<&str> = matched.iter().map(|&i| labels[i].as_ref()).collect();
+                    let commands_lead = commands_first(&query, &matched_labels);
+                    let commands: Vec<Pick> = matched.into_iter().map(Pick::Command).collect();
+                    let mut groups = vec![("Commands", commands), ("Go to folder", folders)];
+                    if !commands_lead {
+                        groups.reverse();
+                    }
+                    groups.retain(|(_, picks)| !picks.is_empty());
+                    for (heading, picks) in &groups {
+                        palette = palette.group(CommandGroup::new().label(*heading).items(picks.iter().map(item)));
+                    }
+                    groups.into_iter().map(|(_, picks)| picks).collect()
+                };
                 let actions = actions.clone();
                 let focus = focus.clone();
-                content.child(
-                    Command::new(&state)
-                        .bordered(false)
-                        .placeholder("Type a command…")
-                        .items(labels.iter().map(|l| CommandItem::new().label(*l)))
-                        .on_confirm(move |ix, window, cx| {
-                            let action = actions[ix.row].boxed_clone();
-                            window.close_dialog(cx);
-                            // Dispatch from the browser so workspace handlers receive it.
-                            window.focus(&focus, cx);
-                            window.dispatch_action(action, cx);
-                        }),
-                )
+                let workspace = workspace.clone();
+                content.child(palette.on_confirm(move |ix, window, cx| {
+                    let Some(pick) = picks.get(ix.section).and_then(|s| s.get(ix.row)) else { return };
+                    window.close_dialog(cx);
+                    // Back to the browser first, so workspace handlers receive a dispatched action.
+                    window.focus(&focus, cx);
+                    match pick {
+                        Pick::Command(i) => window.dispatch_action(actions[*i].boxed_clone(), cx),
+                        Pick::Folder(path) => {
+                            let path = path.clone();
+                            let _ = workspace.update(cx, |w, cx| w.go_to_history_folder(path, cx));
+                        }
+                    }
+                }))
             })
         });
     }

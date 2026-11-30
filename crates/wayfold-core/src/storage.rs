@@ -22,7 +22,8 @@ pub fn load<T: DeserializeOwned + Default>(name: &str) -> T {
     load_in(&data_dir(), name)
 }
 
-fn load_in<T: DeserializeOwned + Default>(dir: &Path, name: &str) -> T {
+/// Like `load`, from a dir resolved by the caller.
+pub fn load_in<T: DeserializeOwned + Default>(dir: &Path, name: &str) -> T {
     let path = dir.join(format!("{name}.json"));
     match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
