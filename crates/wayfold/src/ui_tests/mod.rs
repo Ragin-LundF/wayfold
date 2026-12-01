@@ -24,6 +24,7 @@ mod keys;
 mod move_to;
 mod navigation;
 mod network;
+mod open_with;
 mod other_pane;
 mod pane_resize;
 mod preview;

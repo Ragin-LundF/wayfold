@@ -64,7 +64,7 @@ impl Frecency {
         self.record_at(path, now_secs());
     }
 
-    /// The folders matching `query` (see `fuzzy_match`), best first: folders whose last component
+    /// The folders matching `query` (see `fuzzy_positions`), best first: folders whose last component
     /// matches the query's last part come before the rest, then higher frecency wins.
     pub fn ranked(&self, query: &str) -> Vec<&Path> {
         self.ranked_at(query, now_secs())
@@ -98,19 +98,15 @@ impl Frecency {
     }
 
     fn ranked_at(&self, query: &str, now: u64) -> Vec<&Path> {
-        let query = query.to_lowercase();
-        let parts: Vec<&str> = query.split_whitespace().collect();
+        let last_part = query.split_whitespace().last();
         let mut hits: Vec<(bool, f64, &Path)> = self
             .visits
             .iter()
             .filter_map(|v| {
-                let text = v.path.to_string_lossy().to_lowercase();
-                if !fuzzy_match(&parts, &text) {
-                    return None;
-                }
-                let name = v.path.file_name().map(|n| n.to_string_lossy().to_lowercase());
-                let in_name = match (parts.last(), name) {
-                    (Some(last), Some(name)) => fuzzy_match(&[last], &name),
+                fuzzy_positions(query, &v.path.to_string_lossy())?;
+                let name = v.path.file_name().map(|n| n.to_string_lossy());
+                let in_name = match (last_part, name) {
+                    (Some(last), Some(name)) => fuzzy_positions(last, &name).is_some(),
                     _ => false,
                 };
                 Some((in_name, v.score(now), v.path.as_path()))
@@ -129,11 +125,16 @@ impl Frecency {
     }
 }
 
-/// Whether every part occurs in `text` as a subsequence, each part after the previous one
-/// ("wf ui" matches ".../wayfold/src/ui"). No parts match everything. Both sides lowercase.
-fn fuzzy_match(parts: &[&str], text: &str) -> bool {
-    let mut rest = text.chars();
-    parts.iter().all(|part| part.chars().all(|c| rest.any(|t| t == c)))
+/// Byte offsets in `text` of the query's letters, each found after the previous one, ignoring case
+/// and the query's spaces ("wf ui" matches ".../wayfold/src/ui", "vsc" "Visual Studio Code").
+/// `None` when a letter is missing; an empty query matches everything with no offsets.
+pub fn fuzzy_positions(query: &str, text: &str) -> Option<Vec<usize>> {
+    let mut rest = text.char_indices();
+    query.chars().filter(|q| !q.is_whitespace()).map(|q| rest.find(|&(_, t)| same_letter(t, q)).map(|(at, _)| at)).collect()
+}
+
+fn same_letter(a: char, b: char) -> bool {
+    a == b || a.to_lowercase().eq(b.to_lowercase())
 }
 
 fn now_secs() -> u64 {
@@ -202,6 +203,14 @@ mod tests {
         assert!(h.ranked_at("ui wf", NOW).is_empty(), "parts keep their order");
         assert_eq!(names(&h.ranked_at("musi", NOW)), ["/Users/me/music"]);
         assert!(h.ranked_at("xyz", NOW).is_empty());
+    }
+
+    #[test]
+    fn fuzzy_positions_are_byte_offsets_of_the_letters_in_order() {
+        assert_eq!(fuzzy_positions("vsc", "Visual Studio Code"), Some(vec![0, 2, 14]));
+        assert_eq!(fuzzy_positions("ÄP p", "Bär App"), Some(vec![1, 6, 7]), "any case, spaces skipped, multi-byte letters");
+        assert_eq!(fuzzy_positions("cv", "Visual Studio Code"), None, "letters keep their order");
+        assert_eq!(fuzzy_positions("", "Preview"), Some(vec![]));
     }
 
     #[test]

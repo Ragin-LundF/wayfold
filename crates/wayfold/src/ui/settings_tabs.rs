@@ -329,18 +329,27 @@ fn app_row(id: &'static str, title: &'static str, app: Option<&Path>, set: fn(&m
         )
 }
 
-/// Stores the app bundle picked in the system file picker (it lists `.app` bundles as files);
-/// anything else is refused with a notice.
 fn choose_app(set: fn(&mut Settings, Option<PathBuf>), window: &mut Window, cx: &mut App) {
-    let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Choose App".into()) };
-    let picked = cx.prompt_for_paths(options);
+    prompt_for_app("Choose App", window, cx, move |app, _, cx| Settings::update(cx, |s| set(s, Some(app))));
+}
+
+/// Hands the app bundle picked in the system file picker (it lists `.app` bundles as files) to
+/// `picked`; anything else is refused with a notice.
+pub(crate) fn prompt_for_app(
+    prompt: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+    picked: impl FnOnce(PathBuf, &mut Window, &mut App) + 'static,
+) {
+    let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some(prompt.into()) };
+    let paths = cx.prompt_for_paths(options);
     window
         .spawn(cx, async move |cx| {
-            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let Ok(Ok(Some(paths))) = paths.await else { return };
             let Some(app) = paths.into_iter().next() else { return };
             let _ = cx.update(|window, cx| {
                 if app.extension().is_some_and(|ext| ext == "app") {
-                    Settings::update(cx, |s| set(s, Some(app)));
+                    picked(app, window, cx);
                 } else {
                     window.push_notification(Notification::error(NOT_AN_APP), cx);
                 }

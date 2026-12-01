@@ -17,6 +17,7 @@ pub mod keyboard_menu;
 pub mod media_player;
 pub mod move_to;
 pub mod network;
+pub mod open_with;
 pub mod pane_resize;
 pub mod path_complete;
 pub mod pdf_reader;
