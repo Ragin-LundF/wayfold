@@ -404,16 +404,19 @@ pub fn set_menus(cx: &mut App) {
     ]);
 }
 
-/// FW-09: `Open in <Editor>` and `Open in <Terminal>` for the apps set in Settings; an unset app
-/// has no entry. Shared by the palette and the context menus.
-pub fn external_app_commands(settings: &Settings) -> Vec<(SharedString, Box<dyn gpui_kit::Action>)> {
-    let entry = |app: &Option<PathBuf>, action: Box<dyn gpui_kit::Action>| {
-        app.as_deref().map(|app| (SharedString::from(format!("Open in {}", app_display_name(app))), action))
+/// FW-09: `Open in <Editor>` and `Open in <Terminal>` for the apps set in Settings, with their
+/// context-menu icon; an unset app has no entry. Shared by the palette and the context menus.
+pub fn external_app_commands(settings: &Settings) -> Vec<(SharedString, &'static str, Box<dyn gpui_kit::Action>)> {
+    let entry = |app: &Option<PathBuf>, icon: &'static str, action: Box<dyn gpui_kit::Action>| {
+        app.as_deref().map(|app| (SharedString::from(format!("Open in {}", app_display_name(app))), icon, action))
     };
-    [entry(&settings.external_editor, Box::new(OpenInEditor)), entry(&settings.external_terminal, Box::new(OpenInTerminal))]
-        .into_iter()
-        .flatten()
-        .collect()
+    [
+        entry(&settings.external_editor, "code-xml", Box::new(OpenInEditor)),
+        entry(&settings.external_terminal, "square-terminal", Box::new(OpenInTerminal)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// Palette entries: label and action, in display order.
@@ -506,7 +509,7 @@ mod tests {
     use gpui_kit::Action as _;
 
     fn labels(settings: &Settings) -> Vec<(String, &'static str)> {
-        external_app_commands(settings).into_iter().map(|(label, action)| (label.to_string(), action.name())).collect()
+        external_app_commands(settings).into_iter().map(|(label, _, action)| (label.to_string(), action.name())).collect()
     }
 
     #[test]

@@ -1556,8 +1556,11 @@ impl Workspace {
         }
         let state = cx.new(|cx| CommandState::new(window, cx));
         let external = external_app_commands(cx.global::<Settings>());
-        let commands: Vec<(SharedString, Box<dyn Action>)> =
-            palette_commands().into_iter().map(|(label, action)| (label.into(), action)).chain(external).collect();
+        let commands: Vec<(SharedString, Box<dyn Action>)> = palette_commands()
+            .into_iter()
+            .map(|(label, action)| (label.into(), action))
+            .chain(external.into_iter().map(|(label, _, action)| (label, action)))
+            .collect();
         let labels: std::rc::Rc<Vec<SharedString>> = std::rc::Rc::new(commands.iter().map(|(l, _)| l.clone()).collect());
         let actions: std::rc::Rc<Vec<Box<dyn Action>>> = std::rc::Rc::new(commands.into_iter().map(|(_, a)| a).collect());
         let focus = self.pane_focus[self.active_pane].clone();

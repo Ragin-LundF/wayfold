@@ -426,3 +426,40 @@ fn choose_after_right_click(ws: &Entity<Workspace>, cx: &mut VisualTestContext, 
     choose(cx, label);
     settle(ws, cx);
 }
+
+#[gpui_kit::test]
+fn a_multi_selection_menu_is_headed_by_its_item_count(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt", "b.txt", "c.txt"]);
+    let (ws, cx) = open(cx, &env);
+    keys(&ws, cx, "down shift-down");
+
+    right_click_row(&ws, cx, "b.txt");
+    assert!(menu_item(cx, "Batch Rename…").is_some(), "the entry menu is open on the selection");
+    assert!(menu_item(cx, "2 items").is_some(), "the header names the selection's size");
+}
+
+#[gpui_kit::test]
+fn a_file_menu_is_headed_by_its_name_and_the_header_does_nothing(cx: &mut TestAppContext) {
+    let env = Env::new(&["notes.txt", "other.txt"]);
+    let (ws, cx) = open(cx, &env);
+
+    right_click_row(&ws, cx, "notes.txt");
+    let header = menu_item(cx, "notes.txt").expect("the header names the file");
+    cx.simulate_click(header.bounds().center(), Modifiers::none());
+    settle(&ws, cx);
+    assert!(!dialog_open(cx), "the header runs no action");
+    assert_eq!(names(&ws, cx), ["notes.txt", "other.txt"], "nothing changed on disk");
+    let selected = ws.read_with(cx, |w, _| w.selected_entries().into_iter().map(|e| e.name).collect::<Vec<_>>());
+    assert_eq!(selected, [std::ffi::OsString::from("notes.txt")], "the selection stays");
+}
+
+#[gpui_kit::test]
+fn the_background_menu_is_headed_by_the_current_folder(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    let title = ws.read_with(cx, |w, _| w.tab().title());
+
+    right_click_below(&ws, cx, "list-row-a.txt");
+    assert!(menu_item(cx, "New Folder").is_some(), "the background menu is open");
+    assert!(menu_item(cx, &title).is_some(), "the header names the current folder {title}");
+}
