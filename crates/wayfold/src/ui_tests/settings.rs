@@ -363,3 +363,31 @@ fn t4_tab_from_done_reaches_the_selected_tab_and_home_end_switch(cx: &mut TestAp
     assert_eq!(tab_element(cx, SettingsTab::General).focused(), Some(true));
     assert!(fake.writes.borrow().is_empty());
 }
+
+#[gpui_kit::test]
+fn t3_after_cmd_digit_in_the_strip_arrows_keep_selection_and_focus_on_one_tile(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let _fake = fake_viewer(None, true);
+    let (ws, cx) = open(cx, &env);
+    keys(&ws, cx, "cmd-,");
+    let view = settings_view(&ws, cx);
+    let selected_and_focused = |cx: &mut VisualTestContext, tab| {
+        let el = tab_element(cx, tab);
+        (el.selected(), el.focused())
+    };
+
+    // Focus stays on Browser while Cmd+3 selects Compression; Right steps from the focused tile.
+    click_tab(&ws, cx, SettingsTab::Browser);
+    keys(&ws, cx, "cmd-3");
+    assert_eq!(shown_tab(&view, cx), SettingsTab::Compression);
+    keys(&ws, cx, "right");
+    assert_eq!(shown_tab(&view, cx), SettingsTab::Compression);
+    assert_eq!(selected_and_focused(cx, SettingsTab::Compression), (Some(true), Some(true)));
+
+    keys(&ws, cx, "cmd-1 end");
+    assert_eq!(shown_tab(&view, cx), SettingsTab::Appearance);
+    assert_eq!(selected_and_focused(cx, SettingsTab::Appearance), (Some(true), Some(true)), "End lands on the last tile");
+    keys(&ws, cx, "cmd-2 home");
+    assert_eq!(shown_tab(&view, cx), SettingsTab::General);
+    assert_eq!(selected_and_focused(cx, SettingsTab::General), (Some(true), Some(true)), "Home lands on the first tile");
+}

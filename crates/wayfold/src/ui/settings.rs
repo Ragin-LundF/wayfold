@@ -4,14 +4,14 @@
 
 use crate::app::settings_model::Settings;
 use crate::app::state::resolve_input;
+use crate::ui::browser::icon;
 use crate::ui::fileops::footer;
 use crate::ui::settings_tabs;
-use crate::ui::theme::palette;
+use crate::ui::theme::{BASE_FONT_SIZE, palette};
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -171,6 +171,15 @@ impl SettingsTab {
         }
     }
 
+    fn icon(self) -> &'static str {
+        match self {
+            Self::General => "settings",
+            Self::Browser => "folder-open",
+            Self::Compression => "package",
+            Self::Appearance => "palette",
+        }
+    }
+
     fn step(self, by: isize) -> Self {
         let n = Self::ALL.len() as isize;
         Self::ALL[(self as isize + by).rem_euclid(n) as usize]
@@ -182,7 +191,7 @@ pub(crate) fn label_tab(tab: SettingsTab) -> String {
 }
 
 /// The tab a key press switches to: Cmd+1..4 anywhere in the dialog; Left/Right (wrapping),
-/// Home and End only while the tab strip has focus, where the strip moves its focus the same way.
+/// Home and End only while a tile has focus (`current`), where the strip moves its focus the same way.
 fn tab_for_key(current: SettingsTab, key: &Keystroke, in_strip: bool) -> Option<SettingsTab> {
     let m = &key.modifiers;
     if m.platform && !m.control && !m.alt && !m.shift {
@@ -207,8 +216,9 @@ impl Global for LastTab {}
 
 pub struct SettingsView {
     tab: SettingsTab,
-    /// Contains the tabs' own focus handles: arrows switch tabs only while one of them has focus.
-    tab_strip: FocusHandle,
+    /// One per tile, around the tile's own focus handle: arrows step from the focused tile, as the
+    /// tab list moves focus from there, so selection and focus never drift apart.
+    tile_focus: [FocusHandle; 4],
     done_focus: FocusHandle,
     io: HandlerIo,
     workspace: WeakEntity<Workspace>,
@@ -256,7 +266,7 @@ pub fn open_settings(w: &mut Workspace, window: &mut Window, cx: &mut Context<Wo
         let start_observe = cx.observe(&start_input, |v: &mut SettingsView, _, cx| v.on_start_text(cx));
         let mut view = SettingsView {
             tab: cx.try_global::<LastTab>().map(|t| t.0).unwrap_or_default(),
-            tab_strip: cx.focus_handle(),
+            tile_focus: std::array::from_fn(|_| cx.focus_handle()),
             done_focus: done_focus.clone(),
             handler: (io.read)(),
             io,
@@ -325,7 +335,8 @@ impl SettingsView {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = tab_for_key(self.tab, &event.keystroke, self.tab_strip.contains_focused(window, cx)) {
+        let focused = SettingsTab::ALL.into_iter().zip(&self.tile_focus).find(|(_, h)| h.contains_focused(window, cx)).map(|(t, _)| t);
+        if let Some(tab) = tab_for_key(focused.unwrap_or(self.tab), &event.keystroke, focused.is_some()) {
             self.select(tab, cx);
         }
     }
@@ -480,11 +491,6 @@ impl SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tabs = TabBar::new("settings-tabs")
-            .underline()
-            .selected_index(self.tab as usize)
-            .children(SettingsTab::ALL.map(|t| Tab::new().label(t.title()).aria_label(label_tab(t))))
-            .on_click(cx.listener(|v, ix: &usize, _, cx| v.select(SettingsTab::ALL[*ix], cx)));
         let sections = match self.tab {
             SettingsTab::General => {
                 let mut sections = vec![
@@ -509,7 +515,7 @@ impl Render for SettingsView {
         // Capture phase: the strip stops the arrow keys after moving its focus.
         v_flex()
             .capture_key_down(cx.listener(Self::on_key))
-            .child(div().track_focus(&self.tab_strip).child(tabs))
+            .child(self.render_tabs(cx))
             // Large text or a big terminal sample can outgrow the fixed height: the body scrolls, the frame stays.
             .child(
                 div()
@@ -522,6 +528,7 @@ impl Render for SettingsView {
                             .overflow_y_scroll()
                             .track_scroll(&self.body_scroll)
                             .pt_4()
+                            .gap_3()
                             .children(sections),
                     )
                     .vertical_scrollbar(&self.body_scroll),
@@ -533,17 +540,63 @@ impl Render for SettingsView {
 }
 
 impl SettingsView {
+    /// A preferences-style toolbar: icon above label. `base::Tabs` gives the tab roles, the roving
+    /// focus and the arrow/Home/End focus moves; selecting on those keys stays in `on_key`.
+    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        let rem = |px: f32| rems(px / BASE_FONT_SIZE);
+        base::Tabs::new("settings-tabs")
+            .flex()
+            .justify_center()
+            .gap_1()
+            .px_5()
+            .pt_1()
+            .pb(px(10.))
+            .border_b_1()
+            .border_color(p.line)
+            .bg(p.panel)
+            .children(SettingsTab::ALL.into_iter().zip(&self.tile_focus).enumerate().map(|(ix, (t, focus))| {
+                let on = t == self.tab;
+                let tile = base::Tab::new(("settings-tab", ix))
+                    .selected(on)
+                    .accessibility_label(label_tab(t))
+                    .on_click(cx.listener(move |v, _, _, cx| v.select(t, cx)))
+                    .flex_col()
+                    .gap(px(3.))
+                    .min_w(rem(92.))
+                    .px_1()
+                    .pt(px(7.))
+                    .pb(px(6.))
+                    .rounded(px(8.))
+                    .text_size(rem(12.))
+                    .map(|tile| {
+                        if on {
+                            tile.bg(p.selection).text_color(p.accent).font_weight(FontWeight::SEMIBOLD)
+                        } else {
+                            tile.text_color(p.muted).hover(|s| s.bg(p.hover).text_color(p.text))
+                        }
+                    })
+                    // Inset, so the bottom line and the dialog edge never clip it.
+                    .focus_visible(|s| {
+                        s.shadow(vec![BoxShadow {
+                            color: p.accent,
+                            offset: point(px(0.), px(0.)),
+                            blur_radius: px(0.),
+                            spread_radius: px(2.),
+                            inset: true,
+                        }])
+                    })
+                    .child(icon(t.icon()).size(rem(22.)))
+                    .child(t.title());
+                div().track_focus(focus).child(tile)
+            }))
+    }
+
     fn render_default_manager(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         let row = self.row();
         let help_open = self.help_open;
-        v_flex()
-            .gap_2()
-            .mt_4()
-            .pt_4()
-            .border_t_1()
-            .border_color(p.line)
-            .child(div().text_sm().font_weight(FontWeight::BOLD).child("Default file manager"))
+        settings_tabs::section("Default file manager", "folder-check", cx)
             .child(
                 h_flex()
                     .gap_1()
@@ -609,5 +662,19 @@ impl SettingsView {
 
     pub(crate) fn start_missing(&self) -> bool {
         self.start_missing
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SettingsTab;
+    use gpui_kit::AssetSource as _;
+
+    #[test]
+    fn every_tab_icon_ships_with_the_app() {
+        for tab in SettingsTab::ALL {
+            let shipped = gpui_kit::assets::AllAssets.load(&format!("icons/{}.svg", tab.icon())).ok().flatten();
+            assert!(shipped.is_some(), "{} has no shipped icon", tab.title());
+        }
     }
 }

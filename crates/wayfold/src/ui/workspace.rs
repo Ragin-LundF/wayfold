@@ -188,6 +188,8 @@ const MAX_FOLDER_PREFS: usize = 500;
 const MAX_WINDOWS_UNASKED: usize = 10;
 /// Listing cache bound (entries across all cached folders).
 const CACHE_ENTRIES: usize = 300_000;
+/// How long a status message stays: long enough to read an error naming a path.
+pub(crate) const STATUS_FOR: Duration = Duration::from_secs(8);
 
 pub struct Workspace {
     pub panes: Vec<Pane>,
@@ -231,6 +233,9 @@ pub struct Workspace {
     pub status: Option<SharedString>,
     /// The status text that carries the "Grant Full Disk Access…" button (FDA-2); any other status hides it.
     pub(crate) status_fda: Option<SharedString>,
+    /// The status text the running clear timer was started for; a new text restarts the timer.
+    status_timed: Option<SharedString>,
+    status_clear: Option<Task<()>>,
     pub(crate) watched: HashSet<PathBuf>,
     pub(crate) folder_watch: crate::ui::folder_watch::FolderWatch,
     pub(crate) expand_all: crate::ui::expand_all::ExpandAll,
@@ -412,6 +417,8 @@ impl Workspace {
             terminal_badge: None,
             type_buffer: (String::new(), Instant::now()),
             status: None,
+            status_timed: None,
+            status_clear: None,
             status_fda: None,
             watched: HashSet::new(),
             folder_watch: Default::default(),
@@ -480,6 +487,7 @@ impl Workspace {
             w.sync_shell_integration(cx);
         }));
         subs.push(Self::hide_key_badges_on_keystroke(cx));
+        subs.push(cx.observe_self(Self::time_status));
         this._subscriptions = subs;
         this.sync_discovery(cx);
         this.refresh_visible(cx);
@@ -1049,6 +1057,29 @@ impl Workspace {
         self.notify_status(status, cx);
     }
 
+    /// Clears a status message after `STATUS_FOR`, unless a newer one replaced it or it carries
+    /// the "Grant Full Disk Access…" button. A note ending in "…" ("Connecting to office…") tells
+    /// of work still running and stays until its owner clears it. Runs on every notify, so every
+    /// way of setting the status counts.
+    fn time_status(&mut self, cx: &mut Context<Self>) {
+        if self.status == self.status_timed {
+            return;
+        }
+        self.status_timed = self.status.clone();
+        self.status_clear = self.status.as_ref().filter(|s| !s.ends_with('…')).map(|_| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(STATUS_FOR).await;
+                this.update(cx, |w, cx| {
+                    if !crate::ui::fda::status_offers(w, cx) {
+                        w.status = None;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+        });
+    }
+
     pub fn notify_status(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.status = Some(msg.into());
         cx.notify();
@@ -1556,8 +1587,11 @@ impl Workspace {
         }
         let state = cx.new(|cx| CommandState::new(window, cx));
         let external = external_app_commands(cx.global::<Settings>());
-        let commands: Vec<(SharedString, Box<dyn Action>)> =
-            palette_commands().into_iter().map(|(label, action)| (label.into(), action)).chain(external).collect();
+        let commands: Vec<(SharedString, Box<dyn Action>)> = palette_commands()
+            .into_iter()
+            .map(|(label, action)| (label.into(), action))
+            .chain(external.into_iter().map(|(label, _, action)| (label, action)))
+            .collect();
         let labels: std::rc::Rc<Vec<SharedString>> = std::rc::Rc::new(commands.iter().map(|(l, _)| l.clone()).collect());
         let actions: std::rc::Rc<Vec<Box<dyn Action>>> = std::rc::Rc::new(commands.into_iter().map(|(_, a)| a).collect());
         let focus = self.pane_focus[self.active_pane].clone();

@@ -119,7 +119,21 @@ fn first_free(dir: &Path, name: &OsStr, first: u32, stem_for: impl Fn(&[u8], u32
 pub(crate) fn rename_excl(from: &Path, to: &Path) -> io::Result<()> {
     let (f, t) = (cstr(from)?, cstr(to)?);
     // SAFETY: both are valid NUL-terminated paths.
-    if unsafe { libc::renamex_np(f.as_ptr(), t.as_ptr(), libc::RENAME_EXCL) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    if unsafe { libc::renamex_np(f.as_ptr(), t.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    // SMB, NFS, AFP and WebDAV refuse the RENAME_EXCL flag with ENOTSUP.
+    if e.raw_os_error() == Some(libc::ENOTSUP) { rename_checked(from, to) } else { Err(e) }
+}
+
+/// shortcut: check-then-rename is not atomic, another client could create `to` in between;
+/// upgrade if network volumes ever offer an exclusive rename.
+fn rename_checked(from: &Path, to: &Path) -> io::Result<()> {
+    if exists(to) {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    std::fs::rename(from, to)
 }
 
 pub(crate) fn cstr(p: &Path) -> io::Result<CString> {
@@ -185,5 +199,17 @@ mod tests {
         fs::write(&b, b"b").unwrap();
         assert_eq!(rename_excl(&a, &b).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&b).unwrap(), b"b");
+    }
+
+    #[test]
+    fn rename_checked_never_overwrites_and_renames_folders() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b, c) = (t.path().join("a"), t.path().join("b"), t.path().join("c"));
+        fs::create_dir(&a).unwrap();
+        fs::write(&b, b"b").unwrap();
+        assert_eq!(rename_checked(&a, &b).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&b).unwrap(), b"b");
+        rename_checked(&a, &c).unwrap();
+        assert!(c.is_dir() && !exists(&a));
     }
 }

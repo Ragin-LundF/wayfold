@@ -7,8 +7,8 @@ use gpui_kit::Action;
 use wayfold_core::archive::ArchiveFormat;
 use wayfold_core::fs::{Entry, Kind};
 
-/// Shown label and the action the item dispatches.
-pub type MenuItem = (&'static str, Box<dyn Action>);
+/// Shown label, Lucide icon name and the action the item dispatches.
+pub type MenuItem = (&'static str, &'static str, Box<dyn Action>);
 
 /// Menu for right-clicked entries; `selection` is what the actions act on (it holds the clicked entry).
 /// Folders get the extra open item the Browser setting picks (spec 10, R9).
@@ -23,45 +23,45 @@ pub fn entry_menu(selection: &[Entry], clipboard_has_items: bool, folder_click: 
     let single_archive = single.is_some_and(|e| !e.is_dir() && ArchiveFormat::detect(&e.path).is_some());
     groups([
         vec![
-            Some(item("Open", OpenItems)),
+            Some(item("Open", if all_dirs { "folder-open" } else { "square-arrow-out-up-right" }, OpenItems)),
             all_dirs.then(|| match folder_click {
-                FolderClick::NewTab => item("Open in New Tab", OpenInNewTab),
-                FolderClick::NewWindow => item("Open in New Window", OpenInNewWindow),
+                FolderClick::NewTab => item("Open in New Tab", "square-plus", OpenInNewTab),
+                FolderClick::NewWindow => item("Open in New Window", "app-window", OpenInNewWindow),
             }),
-            single.filter(|e| opens_with(e)).map(|_| item("Open With…", OpenWith)),
+            single.filter(|e| opens_with(e)).map(|_| item("Open With…", "blocks", OpenWith)),
             // shortcut: Finder alias files list as plain files, so only symlinks get the item; detect
             // aliases in the listing if users miss it (the palette's Show Original handles both).
-            single.filter(|e| matches!(e.kind, Kind::Symlink { .. })).map(|_| item("Show Original", RevealOriginal)),
+            single.filter(|e| matches!(e.kind, Kind::Symlink { .. })).map(|_| item("Show Original", "locate", RevealOriginal)),
         ],
         vec![
-            Some(item("Copy", CopyItems)),
-            Some(item("Cut", CutItems)),
-            (clipboard_has_items && single_dir).then(|| item("Paste", PasteIntoFolder)),
+            Some(item("Copy", "copy", CopyItems)),
+            Some(item("Cut", "scissors", CutItems)),
+            (clipboard_has_items && single_dir).then(|| item("Paste", "clipboard-paste", PasteIntoFolder)),
         ],
         vec![
-            Some(item("Copy Path", CopyPath)),
-            Some(item("Copy Quoted Path", CopyQuotedPath)),
-            Some(item("Copy File URL", CopyFileUrl)),
-            Some(item("Copy Relative Path", CopyRelativePath)),
-            Some(item("Copy Name", CopyName)),
+            Some(item("Copy Path", "route", CopyPath)),
+            Some(item("Copy Quoted Path", "quote", CopyQuotedPath)),
+            Some(item("Copy File URL", "link", CopyFileUrl)),
+            Some(item("Copy Relative Path", "corner-down-right", CopyRelativePath)),
+            Some(item("Copy Name", "type", CopyName)),
         ],
         vec![
-            (count == 1).then(|| item("Rename", RenameItem)),
-            (count >= 2).then(|| item("Batch Rename…", BatchRename)),
-            Some(item("Duplicate", DuplicateItems)),
-            Some(item("Make Alias", MakeAlias)),
-            Some(item("Tags…", EditTags)),
-            single_dir.then(|| item("Add to Favorites", AddFavorite)),
-            Some(item("Add to Shelf", AddToShelf)),
+            (count == 1).then(|| item("Rename", "pencil", RenameItem)),
+            (count >= 2).then(|| item("Batch Rename…", "replace-all", BatchRename)),
+            Some(item("Duplicate", "copy-plus", DuplicateItems)),
+            Some(item("Make Alias", "file-symlink", MakeAlias)),
+            Some(item("Tags…", "tag", EditTags)),
+            single_dir.then(|| item("Add to Favorites", "star", AddFavorite)),
+            Some(item("Add to Shelf", "inbox", AddToShelf)),
         ],
         vec![
-            Some(item(if any_dir { "Get Info / Folder Size" } else { "Get Info" }, GetInfo)),
-            Some(item("Compress…", CreateArchive)),
-            single_archive.then(|| item("Extract…", ExtractArchive)),
-            (count == 2 && all_dirs).then(|| item("Compare Folders…", CompareFolders)),
-            single_dir.then(|| item("Analyze Disk Usage…", AnalyzeDiskUsage)),
+            Some(item(if any_dir { "Get Info / Folder Size" } else { "Get Info" }, "info", GetInfo)),
+            Some(item("Compress…", "package", CreateArchive)),
+            single_archive.then(|| item("Extract…", "package-open", ExtractArchive)),
+            (count == 2 && all_dirs).then(|| item("Compare Folders…", "git-compare", CompareFolders)),
+            single_dir.then(|| item("Analyze Disk Usage…", "chart-pie", AnalyzeDiskUsage)),
         ],
-        vec![Some(item("Move to Trash", TrashItems))],
+        vec![Some(item("Move to Trash", "trash", TrashItems))],
     ])
 }
 
@@ -73,18 +73,31 @@ pub fn opens_with(entry: &Entry) -> bool {
 /// Menu for the empty area of a folder view.
 pub fn background_menu(clipboard_has_items: bool) -> Vec<Vec<MenuItem>> {
     groups([
-        vec![Some(item("New Folder", NewFolder)), Some(item("New File", NewFile)), clipboard_has_items.then(|| item("Paste", PasteItems))],
-        vec![Some(item("as Icons", ViewIcons)), Some(item("as List", ViewList)), Some(item("as Columns", ViewColumns))],
         vec![
-            Some(item("Get Info / Folder Size", GetInfo)),
-            Some(item("Add to Favorites", AddFavorite)),
-            Some(item("Analyze Disk Usage…", AnalyzeDiskUsage)),
+            Some(item("New Folder", "folder-plus", NewFolder)),
+            Some(item("New File", "file-plus", NewFile)),
+            clipboard_has_items.then(|| item("Paste", "clipboard-paste", PasteItems)),
+        ],
+        vec![
+            Some(item("as Icons", "layout-grid", ViewIcons)),
+            Some(item("as List", "list", ViewList)),
+            Some(item("as Columns", "columns-3", ViewColumns)),
+        ],
+        vec![
+            Some(item("Get Info / Folder Size", "info", GetInfo)),
+            Some(item("Add to Favorites", "star", AddFavorite)),
+            Some(item("Analyze Disk Usage…", "chart-pie", AnalyzeDiskUsage)),
         ],
     ])
 }
 
-fn item(label: &'static str, action: impl Action) -> MenuItem {
-    (label, Box::new(action))
+/// Inserted after Open for a single item in search results.
+pub fn show_in_enclosing_folder() -> MenuItem {
+    item("Show in Enclosing Folder", "folder-search", ShowInEnclosingFolder)
+}
+
+fn item(label: &'static str, icon: &'static str, action: impl Action) -> MenuItem {
+    (label, icon, Box::new(action))
 }
 
 fn groups<const N: usize>(groups: [Vec<Option<MenuItem>>; N]) -> Vec<Vec<MenuItem>> {
@@ -119,7 +132,7 @@ mod tests {
     }
 
     fn labels(groups: &[Vec<MenuItem>]) -> Vec<Vec<&'static str>> {
-        groups.iter().map(|g| g.iter().map(|(label, _)| *label).collect()).collect()
+        groups.iter().map(|g| g.iter().map(|(label, ..)| *label).collect()).collect()
     }
 
     fn flat(groups: &[Vec<MenuItem>]) -> Vec<&'static str> {
@@ -140,7 +153,7 @@ mod tests {
                 vec!["Move to Trash"],
             ]
         );
-        assert_eq!(menu[1][2].1.name(), PasteIntoFolder.name(), "Paste on a folder pastes into it");
+        assert_eq!(menu[1][2].2.name(), PasteIntoFolder.name(), "Paste on a folder pastes into it");
     }
 
     #[test]
@@ -222,8 +235,42 @@ mod tests {
     }
 
     #[test]
+    fn every_menu_icon_ships_with_the_app() {
+        use crate::app::actions::external_app_commands;
+        use crate::app::settings_model::Settings;
+        use gpui_kit::AssetSource as _;
+        let link = entry("link", Kind::Symlink { to_dir: false, broken: false });
+        let selections = [
+            vec![file("a.txt")],
+            vec![folder("d")],
+            vec![file("a.txt"), folder("d")],
+            vec![link],
+            vec![file("a.zip")],
+            vec![folder("a"), folder("b")],
+        ];
+        let mut menus: Vec<Vec<Vec<MenuItem>>> =
+            selections.iter().flat_map(|s| [FolderClick::NewTab, FolderClick::NewWindow].map(|click| entry_menu(s, true, click))).collect();
+        menus.push(background_menu(true));
+        menus.push(vec![vec![show_in_enclosing_folder()]]);
+        let apps =
+            Settings { external_editor: Some("/A/Ed.app".into()), external_terminal: Some("/A/Term.app".into()), ..Settings::default() };
+        let mut icons: Vec<&str> = menus.iter().flatten().flatten().map(|(_, icon, _)| *icon).collect();
+        icons.extend(external_app_commands(&apps).into_iter().map(|(_, icon, _)| icon));
+        assert!(icons.contains(&"folder-open") && icons.contains(&"square-arrow-out-up-right"), "folder and file Open icons");
+        for icon in icons {
+            let shipped = gpui_kit::assets::AllAssets.load(&format!("icons/{icon}.svg")).ok().flatten();
+            assert!(shipped.is_some(), "icons/{icon}.svg is not in the shipped assets");
+        }
+    }
+
+    #[test]
     fn groups_with_every_item_hidden_are_dropped_so_separators_never_lead_trail_or_double() {
-        let menu = groups([vec![None], vec![Some(item("Copy", CopyItems)), None], vec![None, None], vec![Some(item("Cut", CutItems))]]);
+        let menu = groups([
+            vec![None],
+            vec![Some(item("Copy", "copy", CopyItems)), None],
+            vec![None, None],
+            vec![Some(item("Cut", "scissors", CutItems))],
+        ]);
         assert_eq!(labels(&menu), [vec!["Copy"], vec!["Cut"]]);
     }
 }

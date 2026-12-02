@@ -4,13 +4,13 @@
 use crate::app::actions::*;
 use crate::app::settings_model::Settings;
 use crate::app::state::*;
-use crate::ui::entry_menu::{MenuItem, background_menu, entry_menu};
+use crate::ui::entry_menu::{MenuItem, background_menu, entry_menu, show_in_enclosing_folder};
 use crate::ui::keyboard_menu::{anchor_path, forget_row, is_anchor, record_body, record_row};
 use crate::ui::theme::{self, HEADER_H, Palette, ROW_H, TABSTRIP_H, palette};
 use crate::ui::workspace::{LIST_COLUMN_MAX_W, LIST_COLUMN_MIN_W, Workspace};
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::menu::{ContextMenuExt, PopupMenu};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -409,9 +409,9 @@ pub(crate) fn entry_context_menu<E: ContextMenuExt + 'static>(
         let selection = w.selected_entries();
         let mut groups = entry_menu(&selection, w.paste_sources().is_some(), cx.global::<Settings>().folder_click);
         if selection.len() == 1 && w.search.active_for(w.tab().id) {
-            groups[0].insert(1, ("Show in Enclosing Folder", Box::new(crate::app::actions::ShowInEnclosingFolder)));
+            groups[0].insert(1, show_in_enclosing_folder());
         }
-        fill_menu(menu, groups, cx)
+        fill_menu(menu, menu_header(&selection, w.tab()), groups, cx)
     })
 }
 
@@ -440,6 +440,7 @@ fn background_context_menu<E: ContextMenuExt + 'static>(
         let folder_click = cx.global::<Settings>().folder_click;
         fill_menu(
             menu,
+            menu_header(&selection, w.tab()),
             if selection.is_empty() {
                 background_menu(clipboard_has_items)
             } else {
@@ -458,14 +459,52 @@ fn select_background(w: &mut Workspace, ix: usize, window: &mut Window, cx: &mut
     cx.notify();
 }
 
-/// FW-09: the external app commands (when an app is set) form their own group after the first.
-fn fill_menu(menu: PopupMenu, groups: Vec<Vec<MenuItem>>, cx: &App) -> PopupMenu {
+const MENU_HEADER_MAX_CHARS: usize = 40;
+
+/// Keeps the start and the end of a long name (the extension stays visible), "…" in between.
+fn shorten_middle(name: &str, max_chars: usize) -> String {
+    let count = name.chars().count();
+    if count <= max_chars {
+        return name.to_owned();
+    }
+    let tail = (max_chars - 1) / 2;
+    let head = max_chars - 1 - tail;
+    let start: String = name.chars().take(head).collect();
+    let end: String = name.chars().skip(count - tail).collect();
+    format!("{start}…{end}")
+}
+
+/// The popup menu forces its icons to `xsmall` (0.75 rem, about 10 px), so they are drawn 1.4×
+/// larger. The 0.15 rem margins cover the overflow of the bigger drawing; the right one adds what
+/// the menu's 0.25 rem gap lacks for 5 px of clear space before the label.
+fn menu_icon(icon: Icon) -> Icon {
+    icon.transform(Transformation::scale(size(1.4, 1.4))).ml(rems(0.15)).mr(rems(0.15 + 5. / theme::BASE_FONT_SIZE - 0.25))
+}
+
+/// The menu's quiet first row names its target: the entry, "N items", or the current folder.
+fn menu_header(selection: &[Entry], tab: &Tab) -> (SharedString, Icon) {
+    match selection {
+        [] => (shorten_middle(&tab.title(), MENU_HEADER_MAX_CHARS).into(), icon("folder-open")),
+        [entry] => (shorten_middle(&entry.display_name(), MENU_HEADER_MAX_CHARS).into(), entry_icon(entry)),
+        many => (format!("{} items", many.len()).into(), icon("files")),
+    }
+}
+
+/// A disabled header row naming the target comes first; the external app commands (FW-09, when an
+/// app is set) form their own group after the first group of items.
+fn fill_menu(menu: PopupMenu, (title, title_icon): (SharedString, Icon), groups: Vec<Vec<MenuItem>>, cx: &App) -> PopupMenu {
+    let danger = palette(cx).danger;
     let external = external_app_commands(cx.global::<Settings>());
-    let mut groups = groups.into_iter().map(|g| g.into_iter().map(|(label, action)| (SharedString::from(label), action)).collect());
+    let mut groups =
+        groups.into_iter().map(|g| g.into_iter().map(|(label, icon, action)| (SharedString::from(label), icon, action)).collect());
     let first = groups.next();
+    let menu = menu.item(PopupMenuItem::new(title).icon(menu_icon(title_icon)).disabled(true)).separator();
     first.into_iter().chain((!external.is_empty()).then_some(external)).chain(groups).enumerate().fold(menu, |menu, (i, group)| {
         let menu = if i > 0 { menu.separator() } else { menu };
-        group.into_iter().fold(menu, |menu, (label, action)| menu.menu(label, action))
+        group.into_iter().fold(menu, |menu, (label, name, action)| {
+            let item_icon = if action.name() == TrashItems.name() { icon(name).text_color(danger) } else { icon(name) };
+            menu.menu_with_icon(label, menu_icon(item_icon), action)
+        })
     })
 }
 
@@ -1079,5 +1118,33 @@ impl Workspace {
         self.scroll.retain(|id, _| live.contains(id));
         self.column_scroll.borrow_mut().retain(|id, _| live.contains(id));
         self.prune_row_cache(&live);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shorten_middle;
+
+    #[test]
+    fn a_short_name_stays_whole() {
+        assert_eq!(shorten_middle("notes.txt", 40), "notes.txt");
+        let exactly_max = "a".repeat(40);
+        assert_eq!(shorten_middle(&exactly_max, 40), exactly_max);
+    }
+
+    #[test]
+    fn a_long_name_keeps_its_start_and_extension() {
+        let name = format!("{}.txt", "x".repeat(250));
+        let short = shorten_middle(&name, 40);
+        assert_eq!(short.chars().count(), 40);
+        assert!(short.starts_with("xxxx") && short.ends_with("x.txt") && short.contains('…'), "{short}");
+    }
+
+    #[test]
+    fn multibyte_names_are_cut_between_characters() {
+        let name = format!("{}.pdf", "Größe-日本語-".repeat(10));
+        let short = shorten_middle(&name, 40);
+        assert_eq!(short.chars().count(), 40);
+        assert!(short.starts_with("Größe-日本語-") && short.ends_with(".pdf"), "{short}");
     }
 }

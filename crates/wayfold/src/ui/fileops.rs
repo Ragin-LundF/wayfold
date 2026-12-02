@@ -21,7 +21,7 @@ use wayfold_core::fs::size::{SizeTotals, folder_size};
 use wayfold_core::fs::{Entry, format_size, tags};
 use wayfold_core::ops::{self, ItemOutcome, TransferMode, UndoAction, Verify};
 use wayfold_core::platform;
-use wayfold_core::pool::{self, CancelToken};
+use wayfold_core::pool::CancelToken;
 
 /// Test hook: holds size (and flat view) workers until released or cancelled, and counts workers that ended cancelled.
 #[cfg(test)]
@@ -651,55 +651,6 @@ impl Workspace {
     }
 
     // ----- dialogs ---------------------------------------------------------------------
-
-    fn open_with_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(e) = self.focused_entry().filter(crate::ui::entry_menu::opens_with) else {
-            self.notify_status("Select a file to open", cx);
-            return;
-        };
-        let path = e.path.clone();
-        let fut = pool::local().run({
-            let p = path.clone();
-            move || platform::list_open_with(&p)
-        });
-        cx.spawn_in(window, async move |_, cx| {
-            let apps = fut.await.unwrap_or_default();
-            cx.update(|window, cx| {
-                window.open_dialog(cx, move |dialog, _, cx| {
-                    let p = palette(cx);
-                    dialog
-                        .title("Open With")
-                        .w(px(560.))
-                        .child(
-                            v_flex()
-                                .id("apps")
-                                .gap_1()
-                                .max_h(px(360.))
-                                .overflow_y_scroll()
-                                .when(apps.is_empty(), |d| d.child(div().text_color(p.muted).child("No registered applications")))
-                                .children(apps.iter().enumerate().map(|(i, app)| {
-                                    let (app, file) = (app.clone(), path.clone());
-                                    let name = app.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                                    Button::new(("app", i))
-                                        .ghost()
-                                        .w_full()
-                                        .justify_start()
-                                        .label(if i == 0 { format!("{name} (default)") } else { name })
-                                        .on_click(move |_, window, cx| {
-                                            window.close_dialog(cx);
-                                            if let Err(e) = platform::open_with(&file, &app) {
-                                                window.push_notification(format!("Could not open: {e}"), cx);
-                                            }
-                                        })
-                                })),
-                        )
-                        .footer(footer(cx).child(Button::new("close").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx))))
-                });
-            })
-            .ok();
-        })
-        .detach();
-    }
 
     /// Tags: toggling a color applies it to all selected items, or removes it when all have it.
     fn tags_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -8,6 +8,7 @@ use crate::app::settings_model::{
     UiSize, app_display_name,
 };
 use crate::terminal_view::app_terminal_font;
+use crate::ui::browser::icon;
 use crate::ui::fileops::{Segment, segmented};
 use crate::ui::theme::{self, palette};
 use gpui_kit::component::button::Button;
@@ -15,7 +16,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{Disableable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
@@ -84,13 +85,20 @@ pub(crate) fn label_terminal_larger(size: u8) -> String {
     format!("Make terminal text larger, now {size} points{end}")
 }
 
-/// A titled block; every block after the first is set off by a divider line.
-fn section(title: &'static str, first: bool, cx: &App) -> Div {
+/// A titled card with the section's icon beside the title.
+pub(crate) fn section(title: &'static str, icon_name: &str, cx: &App) -> Div {
+    section_with_icon(title, icon(icon_name).text_color(palette(cx).muted), cx)
+}
+
+fn section_with_icon(title: &'static str, icon: Icon, cx: &App) -> Div {
     let p = palette(cx);
-    v_flex()
-        .gap_2()
-        .when(!first, |d| d.mt_4().pt_4().border_t_1().border_color(p.line))
-        .child(div().text_sm().font_weight(FontWeight::BOLD).child(title))
+    v_flex().gap_2().p_3().bg(p.panel).border_1().border_color(p.line).rounded_lg().child(
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(icon.size(rems(15. / theme::BASE_FONT_SIZE)))
+            .child(div().text_sm().font_weight(FontWeight::BOLD).child(title)),
+    )
 }
 
 /// Names a button group for screen readers; the visible section title is not tied to it.
@@ -108,7 +116,7 @@ pub(crate) fn start_section(input: &Entity<InputState>, missing: bool, cx: &App)
     let mode = cx.global::<Settings>().start;
     let modes = segmented("settings-start", &START_MODES, mode, |_| false, |m, _, cx| Settings::update(cx, |s| s.start = *m));
     let input = input.clone();
-    section(LABEL_START, true, cx).child(group(LABEL_START, modes)).when(mode == StartMode::Folder, |d| {
+    section(LABEL_START, "power", cx).child(group(LABEL_START, modes)).when(mode == StartMode::Folder, |d| {
         d.child(
             h_flex()
                 .gap_2()
@@ -161,15 +169,15 @@ pub(crate) fn browser_tab(cx: &App) -> Vec<AnyElement> {
         |verify, _, cx| Settings::update(cx, |s| s.transfer_verify = *verify),
     );
     vec![
-        section("Right-click on a folder", true, cx)
+        section("Right-click on a folder", "mouse-pointer-click", cx)
             .child(h_flex().gap_2().child(div().text_sm().child("Extra menu item:")).child(group(LABEL_FOLDER_CLICK, folder_click)))
             .child(hint("\"Open\" still opens the folder in the same tab.", cx))
             .into_any_element(),
-        section("File size units", false, cx)
+        section("File size units", "ruler", cx)
             .child(group(LABEL_SIZE_BASE, size_base))
             .child(hint(size_example(settings.size_base), cx))
             .into_any_element(),
-        section("Scroll bars", false, cx)
+        section("Scroll bars", "move-vertical", cx)
             .child(
                 Checkbox::new("settings-scrollbars")
                     .label("Show scroll bars")
@@ -177,7 +185,7 @@ pub(crate) fn browser_tab(cx: &App) -> Vec<AnyElement> {
                     .on_click(|checked, _, cx| Settings::update(cx, |s| s.show_scrollbars = *checked)),
             )
             .into_any_element(),
-        section("Copy and move", false, cx)
+        section("Copy and move", "copy-check", cx)
             .child(h_flex().gap_2().child(div().text_sm().child(format!("{LABEL_VERIFY}:"))).child(group(LABEL_VERIFY, verify)))
             .child(hint(
                 match settings.transfer_verify {
@@ -199,7 +207,7 @@ pub(crate) fn key_preset_section(cx: &App) -> impl IntoElement {
         KeyPreset::Finder => "The keys of the macOS Finder.",
         KeyPreset::Commander => COMMANDER_KEYS,
     };
-    let section = section(LABEL_KEY_PRESET, false, cx).child(group(LABEL_KEY_PRESET, presets)).child(hint(text, cx));
+    let section = section(LABEL_KEY_PRESET, "keyboard", cx).child(group(LABEL_KEY_PRESET, presets)).child(hint(text, cx));
     section.when(preset == KeyPreset::Commander, |s| s.child(hint(FN_KEYS_HINT, cx)))
 }
 
@@ -212,14 +220,14 @@ pub(crate) fn keymap_notice(cx: &App) -> Option<AnyElement> {
         return None;
     }
     let warning = palette(cx).warning;
-    let lines = problems.iter().map(|p| div().text_sm().text_color(warning).child(format!("⚠ {p}")));
-    Some(section(LABEL_KEYMAP, false, cx).children(lines).into_any_element())
+    let lines = problems.iter().map(|p| div().text_sm().text_color(warning).child(p.clone()));
+    Some(section_with_icon(LABEL_KEYMAP, icon("triangle-alert").text_color(warning), cx).children(lines).into_any_element())
 }
 
 /// General tab: what the sidebar shows (spec 10 R7, T18).
 pub(crate) fn sidebar_section(cx: &App) -> impl IntoElement {
     let settings = cx.global::<Settings>();
-    section("Sidebar", false, cx)
+    section("Sidebar", "panel-left", cx)
         .child(
             Checkbox::new("settings-recent-folders")
                 .label("Show recent folders in the sidebar")
@@ -249,7 +257,7 @@ pub(crate) fn sidebar_section(cx: &App) -> impl IntoElement {
 /// `shells`: the loaded `/etc/shells` list, `None` while it loads.
 pub(crate) fn terminal_section(shells: Option<&[PathBuf]>, cx: &App) -> impl IntoElement {
     let settings = cx.global::<Settings>();
-    section("Terminal", false, cx)
+    section("Terminal", "square-terminal", cx)
         .child(
             Checkbox::new("settings-shell-integration")
                 .label("Folder sync (shell integration)")
@@ -271,25 +279,38 @@ pub(crate) fn terminal_section(shells: Option<&[PathBuf]>, cx: &App) -> impl Int
 /// General tab (FDA-4): whether WayFold has Full Disk Access, as of the last check (opening the
 /// dialog, showing General, window activation).
 pub(crate) fn full_disk_access_section(cx: &App) -> impl IntoElement {
-    let state = if crate::ui::fda::granted(cx) { "Granted" } else { "Not granted" };
-    section("Full Disk Access", false, cx)
+    let p = palette(cx);
+    let (state, icon_name, header_color, color) = if crate::ui::fda::granted(cx) {
+        ("Granted", "shield-check", p.muted, p.success)
+    } else {
+        ("Not granted", "shield-alert", p.warning, p.warning)
+    };
+    let pill = h_flex()
+        .id("settings-fda-state")
+        .gap_1()
+        .items_center()
+        .px_2()
+        .rounded_full()
+        .border_1()
+        .border_color(color)
+        .text_color(color)
+        .text_sm()
+        .aria_label(format!("Full Disk Access: {state}"))
+        .child(icon(icon_name).small())
+        .child(state)
+        .test_support();
+    section_with_icon("Full Disk Access", icon(icon_name).text_color(header_color), cx)
         .child(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .child(
-                    div().id("settings-fda-state").text_sm().aria_label(format!("Full Disk Access: {state}")).child(state).test_support(),
-                )
-                .child(
-                    Button::new("settings-fda-open")
-                        .label("Open System Settings")
-                        .accessibility_label("Open System Settings at Full Disk Access")
-                        .on_click(|_, window, cx| {
-                            if let Err(e) = wayfold_core::platform::open_full_disk_access_settings() {
-                                window.push_notification(e.to_string(), cx);
-                            }
-                        }),
-                ),
+            h_flex().gap_2().items_center().child(pill).child(
+                Button::new("settings-fda-open")
+                    .label("Open System Settings")
+                    .accessibility_label("Open System Settings at Full Disk Access")
+                    .on_click(|_, window, cx| {
+                        if let Err(e) = wayfold_core::platform::open_full_disk_access_settings() {
+                            window.push_notification(e.to_string(), cx);
+                        }
+                    }),
+            ),
         )
         .child(hint("Needed for protected folders such as Desktop, Documents and Downloads. Reopen WayFold after granting.", cx))
 }
@@ -297,7 +318,7 @@ pub(crate) fn full_disk_access_section(cx: &App) -> impl IntoElement {
 /// FW-09: the apps behind `Open in <Editor>` and `Open in <Terminal>`; "None" hides the command.
 pub(crate) fn external_apps_section(cx: &App) -> impl IntoElement {
     let settings = cx.global::<Settings>();
-    section("External apps", false, cx)
+    section("External apps", "blocks", cx)
         .child(app_row("editor", "Editor", settings.external_editor.as_deref(), |s, app| s.external_editor = app))
         .child(app_row("terminal", "Terminal app", settings.external_terminal.as_deref(), |s, app| s.external_terminal = app))
         .child(hint("Adds \"Open in …\" to the context menu and the command palette.", cx))
@@ -329,18 +350,27 @@ fn app_row(id: &'static str, title: &'static str, app: Option<&Path>, set: fn(&m
         )
 }
 
-/// Stores the app bundle picked in the system file picker (it lists `.app` bundles as files);
-/// anything else is refused with a notice.
 fn choose_app(set: fn(&mut Settings, Option<PathBuf>), window: &mut Window, cx: &mut App) {
-    let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Choose App".into()) };
-    let picked = cx.prompt_for_paths(options);
+    prompt_for_app("Choose App", window, cx, move |app, _, cx| Settings::update(cx, |s| set(s, Some(app))));
+}
+
+/// Hands the app bundle picked in the system file picker (it lists `.app` bundles as files) to
+/// `picked`; anything else is refused with a notice.
+pub(crate) fn prompt_for_app(
+    prompt: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+    picked: impl FnOnce(PathBuf, &mut Window, &mut App) + 'static,
+) {
+    let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some(prompt.into()) };
+    let paths = cx.prompt_for_paths(options);
     window
         .spawn(cx, async move |cx| {
-            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let Ok(Ok(Some(paths))) = paths.await else { return };
             let Some(app) = paths.into_iter().next() else { return };
             let _ = cx.update(|window, cx| {
                 if app.extension().is_some_and(|ext| ext == "app") {
-                    Settings::update(cx, |s| set(s, Some(app)));
+                    picked(app, window, cx);
                 } else {
                     window.push_notification(Notification::error(NOT_AN_APP), cx);
                 }
@@ -400,7 +430,7 @@ pub(crate) fn compression_tab(cx: &App) -> Vec<AnyElement> {
         |d, _, cx| Settings::update(cx, |s| s.extract_destination = *d),
     );
     vec![
-        section("When compressing", true, cx)
+        section("When compressing", "eye-off", cx)
             .child(
                 Checkbox::new("settings-exclude-hidden")
                     .label("Skip hidden files and folders")
@@ -412,7 +442,7 @@ pub(crate) fn compression_tab(cx: &App) -> Vec<AnyElement> {
                 cx,
             ))
             .into_any_element(),
-        section(LABEL_ARCHIVE_DESTINATION, false, cx)
+        section(LABEL_ARCHIVE_DESTINATION, "package", cx)
             .child(group(LABEL_ARCHIVE_DESTINATION, archive))
             .child(hint(
                 match archive_to {
@@ -422,7 +452,7 @@ pub(crate) fn compression_tab(cx: &App) -> Vec<AnyElement> {
                 cx,
             ))
             .into_any_element(),
-        section(LABEL_EXTRACT_DESTINATION, false, cx)
+        section(LABEL_EXTRACT_DESTINATION, "package-open", cx)
             .child(group(LABEL_EXTRACT_DESTINATION, extract))
             .child(hint(
                 match extract_to {
@@ -458,8 +488,8 @@ pub(crate) fn appearance_tab(cx: &App) -> Vec<AnyElement> {
         },
     );
     vec![
-        section("Theme", true, cx).child(group(LABEL_THEME, theme)).into_any_element(),
-        section("Interface text size", false, cx)
+        section("Theme", "sun-moon", cx).child(group(LABEL_THEME, theme)).into_any_element(),
+        section("Interface text size", "a-large-small", cx)
             .child(group(LABEL_UI_SIZE, ui_size))
             .child(hint("Changes names, menus and labels in every part of WayFold.", cx))
             .into_any_element(),
@@ -510,5 +540,5 @@ fn terminal_font_section(size: u8, cx: &App) -> impl IntoElement {
         .font_family(app_terminal_font(cx).family)
         .text_size(px(f32::from(size)))
         .child("~/Projects $ ls");
-    section("Terminal font size", false, cx).child(group(LABEL_TERMINAL_FONT, stepper)).child(sample)
+    section("Terminal font size", "square-terminal", cx).child(group(LABEL_TERMINAL_FONT, stepper)).child(sample)
 }

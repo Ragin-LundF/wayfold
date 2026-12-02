@@ -339,7 +339,16 @@ fn moved_path(path: &Path, moved: &[(PathBuf, PathBuf)]) -> Option<PathBuf> {
 /// path (also in the selection) at once, then every result is stated again off the UI thread; items
 /// that are gone, or no longer carry the tag of a tag search, leave the list.
 pub fn refresh_results(w: &mut Workspace, moved: &[(PathBuf, PathBuf)], cx: &mut Context<Workspace>) {
-    let (Some(tab_id), Some(pool)) = (w.search.tab, w.search.pool) else { return };
+    // Every tab, not only the search tab: a renamed item stays selected instead of the cursor jumping to the top.
+    for tab in w.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()) {
+        tab.selection = tab.selection_mut().drain().map(|p| moved_path(&p, moved).unwrap_or(p)).collect();
+        for p in [&mut tab.anchor, &mut tab.cursor].into_iter().flatten() {
+            if let Some(to) = moved_path(p, moved) {
+                *p = to;
+            }
+        }
+    }
+    let (Some(_), Some(pool)) = (w.search.tab, w.search.pool) else { return };
     let s = &mut w.search;
     s.version += 1;
     for e in &mut s.results {
@@ -349,14 +358,6 @@ pub fn refresh_results(w: &mut Workspace, moved: &[(PathBuf, PathBuf)], cx: &mut
             }
             e.name = to.file_name().map(|n| n.to_os_string()).unwrap_or_default();
             e.path = to;
-        }
-    }
-    if let Some(tab) = w.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()).find(|t| t.id == tab_id) {
-        tab.selection = tab.selection_mut().drain().map(|p| moved_path(&p, moved).unwrap_or(p)).collect();
-        for p in [&mut tab.anchor, &mut tab.cursor].into_iter().flatten() {
-            if let Some(to) = moved_path(p, moved) {
-                *p = to;
-            }
         }
     }
     let paths: Vec<PathBuf> = w.search.results.iter().map(|e| e.path.clone()).collect();
