@@ -60,6 +60,23 @@ fn u02_return_in_rename_dialog_renames_the_file(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn renamed_item_keeps_the_cursor(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt", "b.txt", "c.txt"]);
+    let (ws, cx) = open(cx, &env);
+
+    keys(&ws, cx, "down down enter");
+    assert!(dialog_open(cx), "Rename dialog did not open");
+    cx.simulate_input("x");
+    keys(&ws, cx, "enter");
+
+    settle_until(&ws, cx, "rename to x.txt", |cx| names(&ws, cx) == ["a.txt", "c.txt", "x.txt"]);
+    let x = env.work().join("x.txt");
+    let (cursor, selected) = ws.read_with(cx, |w, _| (w.tab().cursor.clone(), w.tab().selection.iter().cloned().collect::<Vec<_>>()));
+    assert_eq!(cursor.as_ref(), Some(&x));
+    assert_eq!(selected, [x]);
+}
+
+#[gpui_kit::test]
 fn u03_return_in_search_dialog_applies_the_query(cx: &mut TestAppContext) {
     let env = Env::new(&["needle.txt", "other.txt"]);
     let (ws, cx) = open(cx, &env);
@@ -130,4 +147,24 @@ fn u05_rename_of_a_folder_replaces_the_whole_name(cx: &mut TestAppContext) {
 
     settle_until(&ws, cx, "rename to x", |cx| names(&ws, cx) == ["x"]);
     assert!(env.work().join("x").is_dir());
+}
+
+#[gpui_kit::test]
+fn a_status_message_clears_itself_and_a_newer_one_gets_its_full_time(cx: &mut TestAppContext) {
+    use crate::ui::workspace::STATUS_FOR;
+    use std::time::Duration;
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    let status = |cx: &mut VisualTestContext| ws.read_with(cx, |w, _| w.status.as_ref().map(ToString::to_string));
+
+    ws.update(cx, |w, cx| w.notify_status("first", cx));
+    cx.executor().advance_clock(STATUS_FOR - Duration::from_secs(1));
+    ws.update(cx, |w, cx| w.notify_status("second", cx));
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(status(cx).as_deref(), Some("second"), "the first message's timer must not clear the second");
+
+    cx.executor().advance_clock(STATUS_FOR);
+    cx.run_until_parked();
+    assert_eq!(status(cx), None);
 }

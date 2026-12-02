@@ -2,6 +2,18 @@
 
 All notable changes to WayFold are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 0.7.0 - 2026-12-02
+
+### Changed
+- **Open With… is a searchable list.** It opens right away with the default app first and the other apps A–Z. Type a few letters to filter (for example "vsc" finds Visual Studio Code). "Choose another app…" is always the last row.
+- **Context menus have icons** and a first row naming what they act on: the item's name, "2 items", or the current folder.
+- **Settings has a toolbar** with an icon above each section name.
+- **A renamed item stays selected.** After renaming (also Batch Rename, moving, or undoing a rename) the cursor stays on the item instead of jumping to the top of the list.
+
+### Fixed
+- **Renaming works on network drives.** Renaming a file or folder on an SMB, NFS, AFP or WebDAV share failed with "Operation not supported (os error 45)". Restoring from the Trash, moving and extracting archives on such shares failed the same way.
+- **Messages in the status bar go away after a few seconds.** Before, a message (for example an error) stayed until the next one replaced it. A message with **Grant Full Disk Access…** stays until you act on it.
+
 ## 0.6.0 - 2026-11-30
 
 ### Added

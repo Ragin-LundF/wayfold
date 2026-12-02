@@ -242,3 +242,18 @@ fn fda4_settings_general_shows_the_state_and_opens_system_settings(cx: &mut Test
     settle(&ws, cx);
     assert_eq!(test_fda_opened(), [format!("open {FULL_DISK_ACCESS_URL}")]);
 }
+
+#[gpui_kit::test]
+fn fda2_a_status_with_the_grant_button_stays(cx: &mut TestAppContext) {
+    let env = env_without_fda(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    ws.update(cx, |w, cx| {
+        w.status = Some("Permission denied".into());
+        w.status_fda = w.status.clone();
+        cx.notify();
+    });
+    cx.executor().advance_clock(crate::ui::workspace::STATUS_FOR * 2);
+    settle(&ws, cx);
+    assert_eq!(status(&ws, cx), "Permission denied");
+    assert!(shown(cx, "status-fda"));
+}
