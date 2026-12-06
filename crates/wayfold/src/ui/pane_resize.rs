@@ -3,7 +3,7 @@
 //! clamps to the current window, so a smaller window or a bad saved value never hides the browser.
 //! Handles are mouse-only (no keyboard resizing); a double-click resets the default size.
 
-use crate::ui::theme::{MIN_LIST_W, NARROW_W, PREVIEW_W, QUEUE_H, SIDEBAR_W, STATUS_BAR_H, TERMINAL_H, TOOLBAR_H};
+use crate::ui::theme::{MIN_LIST_W, NARROW_W, PREVIEW_W, QUEUE_H, SIDEBAR_W, STATUS_BAR_H, STRIP_W, TERMINAL_H, TOOLBAR_H};
 use crate::ui::workspace::{Prefs, Workspace};
 use gpui_kit::*;
 
@@ -102,8 +102,11 @@ fn clamp_split_ratio(ratio: f32, area_w: f32) -> f32 {
 }
 
 impl Workspace {
-    /// Narrow windows keep the slim sidebar; it is not resizable there.
+    /// Narrow windows keep the slim sidebar; it is not resizable there. A hidden sidebar takes no room.
     pub fn sidebar_width(&self, viewport_w: f32) -> f32 {
+        if self.prefs.sidebar_hidden {
+            return 0.;
+        }
         if viewport_w <= NARROW_W {
             return SIDEBAR_MIN_W;
         }
@@ -116,17 +119,22 @@ impl Workspace {
         viewport_w - self.sidebar_width(viewport_w) - preview
     }
 
-    /// Share of the browser area the first pane takes in Split view.
+    /// Width the two split panes share: the browser area less the action strip between them (RD-16).
+    fn split_area_width(&self, viewport_w: f32) -> f32 {
+        self.browser_area_width(viewport_w) - STRIP_W
+    }
+
+    /// Share of the split area the first pane takes in Split view.
     pub fn split_ratio(&self, viewport_w: f32) -> f32 {
-        clamp_split_ratio(self.prefs.split_ratio, self.browser_area_width(viewport_w))
+        clamp_split_ratio(self.prefs.split_ratio, self.split_area_width(viewport_w))
     }
 
     /// Width of browser pane `ix`, from the window layout.
     pub fn pane_width(&self, ix: usize, viewport_w: f32) -> f32 {
-        let area = self.browser_area_width(viewport_w);
         if self.panes.len() < 2 {
-            return area;
+            return self.browser_area_width(viewport_w);
         }
+        let area = self.split_area_width(viewport_w);
         let ratio = self.split_ratio(viewport_w);
         area * if ix == 0 { ratio } else { 1. - ratio }
     }
@@ -156,7 +164,7 @@ impl Workspace {
         match kind {
             PaneDrag::Preview => return self.resize_side_preview(size, vw, cx),
             PaneDrag::Sidebar => self.update_prefs_soon(cx, |p| p.sidebar_width = size.clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W)),
-            PaneDrag::Split => return self.resize_split(size, self.browser_area_width(vw), cx),
+            PaneDrag::Split => return self.resize_split(size, self.split_area_width(vw), cx),
             PaneDrag::Terminal => {
                 self.prefs.terminal_height = size;
                 let height = self.terminal_height(vh);
@@ -171,7 +179,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Applies a dragged split ratio, clamped against `area_w`, the measured browser area.
+    /// Applies a dragged split ratio, clamped against `area_w`, the measured area both panes share.
     pub fn resize_split(&mut self, ratio: f32, area_w: f32, cx: &mut Context<Self>) {
         self.update_prefs_soon(cx, |p| p.split_ratio = clamp_split_ratio(ratio, area_w));
         cx.notify();

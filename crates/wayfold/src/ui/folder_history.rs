@@ -36,6 +36,11 @@ pub fn forget(folder: &Path, cx: &mut App) {
     history.store.save();
 }
 
+/// A copy of the history, for a worker (the Overview's "Jump back in", RD-19).
+pub fn snapshot(cx: &App) -> Frecency {
+    cx.global::<FolderHistory>().store.clone()
+}
+
 /// Writes the history on this thread, for quitting.
 pub fn save_now(cx: &App) {
     if let Some(history) = cx.try_global::<FolderHistory>() {

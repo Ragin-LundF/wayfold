@@ -1,15 +1,18 @@
 //! Spec 10 T18/T19: the "Show recent folders" setting and the sidebar sections' order and
 //! collapsed state (click, keyboard, heading menu, drag), kept in `settings.json`. T-251: the
-//! CLOUD section.
+//! CLOUD section. RD-05: hiding and showing the whole sidebar.
 
-use super::harness::{Env, keys, menu_item, open, settle, settle_until};
+use super::harness::{Env, keys, menu_item, open, scroll_settings_to, settle, settle_until};
 use super::settings_tabs::saved_settings_match;
+use crate::app::actions::{ToggleSidebar, palette_commands, set_menus};
 use crate::app::settings_model::{Settings, SidebarSection};
 use crate::ui::chrome::label_section_heading;
-use crate::ui::workspace::Workspace;
+use crate::ui::theme::SIDEBAR_W;
+use crate::ui::workspace::{Prefs, Workspace};
 use SidebarSection::{Cloud, Favorites, Locations, Network, Recent, Tags};
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
-use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext};
+use gpui_kit::{Action as _, Bounds, Entity, Modifiers, OwnedMenuItem, Pixels, TestAppContext, VisualTestContext, px, size};
+use wayfold_core::storage;
 
 fn heading(cx: &mut VisualTestContext, section: SidebarSection) -> Option<ElementSnapshot> {
     cx.update(|window, cx| {
@@ -55,6 +58,7 @@ fn t18_recent_folders_setting_hides_and_shows_the_section_and_is_saved(cx: &mut 
     assert!(heading(cx, Recent).is_some(), "the opened folder is a recent one");
 
     keys(&ws, cx, "cmd-, cmd-1");
+    scroll_settings_to(cx, "settings-recent-folders");
     click(&ws, cx, "settings-recent-folders".into());
     assert!(heading(cx, Recent).is_none(), "off hides RECENT");
     saved_settings_match(&ws, cx, |s| !s.show_recent_folders);
@@ -263,4 +267,96 @@ fn t251_cloud_section_is_hidden_without_cloud_drives(cx: &mut TestAppContext) {
     });
     settle(&ws, cx);
     assert!(heading(cx, Cloud).is_none(), "an empty Cloud section is hidden");
+}
+
+fn sidebar_shown(cx: &mut VisualTestContext) -> bool {
+    cx.update(|window, cx| window.render_frame(cx));
+    cx.debug_bounds("sidebar-pane").is_some()
+}
+
+fn list_focused(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+    ws.update_in(cx, |w, window, _| w.pane_focus[w.active_pane].is_focused(window))
+}
+
+fn row_bounds(cx: &mut VisualTestContext) -> Bounds<Pixels> {
+    cx.update(|window, cx| window.render_frame(cx));
+    cx.debug_bounds("list-row-a.txt").expect("the row is drawn")
+}
+
+#[gpui_kit::test]
+fn rd05_toggle_sidebar_hides_and_shows_it_widens_the_panes_and_keeps_collapsed_sections(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    click(&ws, cx, "sidebar-heading-Recent".into());
+    let beside_sidebar = row_bounds(cx);
+
+    cx.dispatch_action(ToggleSidebar);
+    settle(&ws, cx);
+    assert!(!sidebar_shown(cx));
+    assert!(cx.debug_bounds("sidebar-resize").is_none(), "no resize handle without a sidebar");
+    let full_width = row_bounds(cx);
+    assert_eq!(full_width.left(), beside_sidebar.left() - px(SIDEBAR_W), "the pane starts at the window edge");
+    assert_eq!(full_width.size.width, beside_sidebar.size.width + px(SIDEBAR_W), "the pane takes the sidebar's room");
+
+    cx.dispatch_action(ToggleSidebar);
+    settle(&ws, cx);
+    assert!(sidebar_shown(cx));
+    assert_eq!(row_bounds(cx), beside_sidebar);
+    assert_eq!(heading_label(cx, Recent), label_section_heading(Recent, true), "a collapsed section stays collapsed");
+}
+
+#[gpui_kit::test]
+fn rd05_a_hidden_sidebar_survives_a_reopen_and_takes_no_room_in_a_narrow_window(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, vcx) = open(cx, &env);
+    keys(&ws, vcx, "cmd-ctrl-s");
+    settle_until(&ws, vcx, "hidden sidebar saved", |_| storage::load::<Prefs>("prefs").sidebar_hidden);
+
+    let (reopened, cx) = open(cx, &env);
+    assert!(!sidebar_shown(cx));
+    cx.simulate_resize(size(px(800.), px(600.)));
+    assert!(!sidebar_shown(cx), "narrow windows do not bring back the slim sidebar");
+    assert_eq!(reopened.read_with(cx, |w, _| w.browser_area_width(800.)), 800.);
+}
+
+#[gpui_kit::test]
+fn rd05_hiding_the_sidebar_from_a_focused_heading_keeps_the_keyboard_working(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, cx) = open(cx, &env);
+    focus_heading(cx, Tags);
+
+    keys(&ws, cx, "cmd-ctrl-s");
+    assert!(!sidebar_shown(cx));
+    assert!(list_focused(&ws, cx), "the focus moved to the file list instead of vanishing with the sidebar");
+    keys(&ws, cx, "cmd-ctrl-s");
+    assert!(sidebar_shown(cx));
+
+    keys(&ws, cx, "cmd-ctrl-s");
+    assert!(list_focused(&ws, cx), "hiding with the focus in the list leaves it there");
+}
+
+#[gpui_kit::test]
+fn rd05_a_sidebar_hidden_in_another_window_gives_up_the_focus_here_too(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (first, cx) = open(cx, &env);
+    cx.update(|_, cx| crate::ui::windows::init(cx));
+    let (handle, second) = cx.update(|_, cx| crate::ui::windows::open_main_window(cx, crate::ui::workspace::Start::Restore));
+    let mut second_cx = VisualTestContext::from_window(handle, cx);
+    focus_heading(&mut second_cx, Tags);
+
+    first.update_in(cx, |w, window, cx| w.toggle_sidebar(window, cx));
+    second_cx.run_until_parked();
+    assert!(second.read_with(&second_cx, |w, _| w.prefs.sidebar_hidden), "the prefs reached the second window");
+    assert!(list_focused(&second, &mut second_cx), "the second window's focus left its hidden sidebar");
+}
+
+#[gpui_kit::test]
+fn rd05_toggle_sidebar_is_in_the_view_menu_and_the_palette(cx: &mut TestAppContext) {
+    cx.update(set_menus);
+    let menus = cx.update(|cx| cx.get_menus()).expect("menus set");
+    let view = menus.iter().find(|m| m.name == "View").expect("View menu");
+    let in_view =
+        view.items.iter().any(|item| matches!(item, OwnedMenuItem::Action { action, .. } if action.name() == ToggleSidebar.name()));
+    assert!(in_view);
+    assert!(palette_commands().iter().any(|(label, a)| *label == "Toggle Sidebar" && a.name() == ToggleSidebar.name()));
 }

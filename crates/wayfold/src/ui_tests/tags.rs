@@ -115,7 +115,7 @@ fn u06_without_finder_prefs_tags_fall_back_to_english(cx: &mut TestAppContext) {
 /// Tagged rows get a light tint of their first tag colour; selection always wins.
 #[test]
 fn a_tagged_row_is_tinted_with_its_tag_colour_unless_selected() {
-    let p = crate::ui::theme::Palette::dark();
+    let p = crate::ui::theme::Palette::new(true, crate::app::settings_model::Accent::Blue);
     let blue = Tag { name: "Blue".into(), color: tags::color_index("Blue").expect("standard tag") };
     let tint = crate::ui::browser::row_bg(false, std::slice::from_ref(&blue), &p);
     let dot = crate::ui::theme::tag_color(blue.color).expect("blue dot");

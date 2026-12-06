@@ -1,10 +1,11 @@
 //! Semantic theme tokens from 02-design.md. Components read roles, never literal colors.
 
-use crate::app::settings_model::{Settings, UiSize};
+use crate::app::settings_model::{Accent, Settings, UiSize};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{App, Global, Hsla, rgb};
+use wayfold_core::color;
 
-/// Interface text at `UiSize::Standard`; gpui-component's Root makes it the window's rem size, so
+/// Interface text at 100 % (`UiSize::Small` since RD-23); gpui-component's Root makes it the window's rem size, so
 /// every `text_*` style follows a change.
 pub const BASE_FONT_SIZE: f32 = 13.;
 const BASE_MONO_FONT_SIZE: f32 = 12.;
@@ -17,6 +18,8 @@ pub struct Palette {
     pub text: Hsla,
     pub muted: Hsla,
     pub accent: Hsla,
+    /// Text and icons on an accent fill (primary buttons).
+    pub accent_fg: Hsla,
     pub selection: Hsla,
     pub warning: Hsla,
     pub danger: Hsla,
@@ -29,39 +32,96 @@ pub struct Palette {
 impl Global for Palette {}
 
 impl Palette {
-    pub fn dark() -> Self {
+    /// The palette of a mode, with `accent` and its tints (selection, hover) taken from the chosen highlight color.
+    pub fn new(dark: bool, accent: Accent) -> Self {
+        let (canvas, (selection_alpha, hover_alpha)) = if dark { (0x15181d, (0.30, 0.18)) } else { (0xffffff, (0.22, 0.10)) };
+        let accent = accent_rgb(accent, dark);
+        let tint = |alpha| rgb(color::blend(accent, canvas, alpha)).into();
+        let neutral = |light_rgb: u32, dark_rgb: u32| rgb(if dark { dark_rgb } else { light_rgb }).into();
         Self {
-            canvas: rgb(0x15181d).into(),
-            panel: rgb(0x1d2128).into(),
-            line: rgb(0x303641).into(),
-            text: rgb(0xe5e9f0).into(),
-            muted: rgb(0x98a3b4).into(),
-            accent: rgb(0x78a9ff).into(),
-            selection: rgb(0x283e60).into(),
-            warning: rgb(0xe6b86b).into(),
-            danger: rgb(0xef6464).into(),
-            success: rgb(0x6fcf97).into(),
-            hover: rgb(0x263243).into(),
-            control: rgb(0x242933).into(),
+            canvas: rgb(canvas).into(),
+            panel: neutral(0xf3f4f6, 0x1d2128),
+            line: neutral(0xd7dbe1, 0x303641),
+            // Light text and muted are checked against WCAG AA.
+            text: neutral(0x1b1f24, 0xe5e9f0),
+            muted: neutral(0x5b6472, 0x98a3b4),
+            accent: rgb(accent).into(),
+            accent_fg: rgb(color::text_on(accent, 0xffffff, 0x15181d)).into(),
+            selection: tint(selection_alpha),
+            warning: neutral(0x8a5a00, 0xe6b86b),
+            danger: neutral(0xb42318, 0xef6464),
+            success: neutral(0x17692e, 0x6fcf97),
+            hover: tint(hover_alpha),
+            control: neutral(0xffffff, 0x242933),
         }
     }
+}
 
-    /// Light equivalents of the same roles (contrast checked against WCAG AA for text/muted).
-    pub fn light() -> Self {
-        Self {
-            canvas: rgb(0xffffff).into(),
-            panel: rgb(0xf3f4f6).into(),
-            line: rgb(0xd7dbe1).into(),
-            text: rgb(0x1b1f24).into(),
-            muted: rgb(0x5b6472).into(),
-            accent: rgb(0x2563c9).into(),
-            selection: rgb(0xcfe0fb).into(),
-            warning: rgb(0x8a5a00).into(),
-            danger: rgb(0xb42318).into(),
-            success: rgb(0x17692e).into(),
-            hover: rgb(0xe8eef8).into(),
-            control: rgb(0xffffff).into(),
-        }
+/// The highlight color of a preset in light or dark mode. Every value contrasts at least 4.5:1 with that mode's
+/// canvas and panel. Pass `System` through `resolve_accent` first; on its own it is Blue.
+pub fn accent_rgb(accent: Accent, dark: bool) -> u32 {
+    let (light, dark_rgb) = match accent {
+        Accent::System | Accent::Blue => (0x2563c9, 0x78a9ff),
+        Accent::Purple => (0x7c3fc4, 0xb79cff),
+        Accent::Pink => (0xc0307a, 0xff8ac4),
+        Accent::Red => (0xc22a2a, 0xff8080),
+        Accent::Orange => (0xb35300, 0xffa257),
+        Accent::Yellow => (0x8a6a00, 0xf2cf4a),
+        Accent::Green => (0x1d7a3a, 0x6fd08f),
+        Accent::Graphite => (0x5f6670, 0xaab1bb),
+    };
+    if dark { dark_rgb } else { light }
+}
+
+/// The preset macOS's raw `AppleAccentColor` maps to (RD-04). Mapping to our presets keeps their contrast
+/// guarantees. Unset (Multicolor) and unknown values are Blue.
+pub fn accent_from_system(value: Option<i64>) -> Accent {
+    match value {
+        Some(-1) => Accent::Graphite,
+        Some(0) => Accent::Red,
+        Some(1) => Accent::Orange,
+        Some(2) => Accent::Yellow,
+        Some(3) => Accent::Green,
+        Some(5) => Accent::Purple,
+        Some(6) => Accent::Pink,
+        _ => Accent::Blue,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The raw `AppleAccentColor` test builds see instead of the real one; unset is Multicolor.
+    pub(crate) static TEST_SYSTEM_ACCENT: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+fn read_system_accent() -> Accent {
+    #[cfg(test)]
+    let raw = TEST_SYSTEM_ACCENT.get();
+    #[cfg(not(test))]
+    let raw = wayfold_core::platform::accent_color();
+    accent_from_system(raw)
+}
+
+/// The preset `Accent::System` stood for at the last `apply`.
+#[derive(Clone, Copy)]
+struct SystemAccent(Accent);
+
+impl Global for SystemAccent {}
+
+/// `accent`, with `System` replaced by the macOS accent's preset as read by the last `apply`.
+pub fn resolve_accent(accent: Accent, cx: &App) -> Accent {
+    match accent {
+        Accent::System => cx.try_global::<SystemAccent>().map_or(Accent::Blue, |system| system.0),
+        preset => preset,
+    }
+}
+
+/// Re-applies the theme when the macOS accent changed since the last `apply`, also under a preset, so the
+/// System swatch shows the new color. Called when a WayFold window becomes active; there is no live observer.
+pub fn follow_system_accent(cx: &mut App) {
+    let system = read_system_accent();
+    if system != resolve_accent(Accent::System, cx) {
+        apply_with_system(system, cx);
     }
 }
 
@@ -69,21 +129,26 @@ pub fn palette(cx: &App) -> Palette {
     *cx.global::<Palette>()
 }
 
-/// Scale of the interface text (R18). Large stays at 115 %: rows keep fixed heights and must not clip.
+/// Scale of the interface text (R18, RD-23). Large stays at 125 %: rows keep fixed heights and must not clip.
 pub fn ui_scale(size: UiSize) -> f32 {
     match size {
-        UiSize::Small => 0.9,
-        UiSize::Standard => 1.,
-        UiSize::Large => 1.15,
+        UiSize::Small => 1.,
+        UiSize::Standard => 1.15,
+        UiSize::Large => 1.25,
     }
 }
 
 /// Applies the theme and interface text size of the `Settings` global to the app and to
 /// gpui-component's theme, so inputs, dialogs and menus match in every window.
 pub fn apply(cx: &mut App) {
+    apply_with_system(read_system_accent(), cx);
+}
+
+fn apply_with_system(system: Accent, cx: &mut App) {
+    cx.set_global(SystemAccent(system));
     let settings = cx.global::<Settings>();
     let (dark, scale) = (!settings.light_theme, ui_scale(settings.ui_size));
-    let p = if dark { Palette::dark() } else { Palette::light() };
+    let p = Palette::new(dark, resolve_accent(settings.accent, cx));
     cx.set_global(p);
     Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
     Theme::update(cx, |t| {
@@ -102,10 +167,14 @@ pub fn apply(cx: &mut App) {
         t.button_primary = t.primary;
         t.button_primary_hover = t.primary_hover;
         t.button_primary_active = t.primary_active;
-        // Canvas on accent: white on the light theme's blue, near-black on the dark theme's light blue.
-        t.primary_foreground = p.canvas;
-        t.button_primary_foreground = p.canvas;
+        t.primary_foreground = p.accent_fg;
+        t.button_primary_foreground = p.accent_fg;
         t.ring = p.accent;
+        // Stock gpui-component blues that would ignore the highlight color; the alphas are the stock ones.
+        t.drag_border = p.accent;
+        t.drop_target = p.accent.opacity(if dark { 0.10 } else { 0.25 });
+        t.list_active_border = p.accent;
+        t.list_highlight_foreground = p.accent;
         t.popover = p.panel;
         t.popover_foreground = p.text;
         t.accent = p.hover;
@@ -159,3 +228,67 @@ pub const QUEUE_H: f32 = 260.;
 pub const NARROW_W: f32 = 900.;
 /// The file list keeps at least this width beside (or under) the side pane, and each split pane too.
 pub const MIN_LIST_W: f32 = 240.;
+/// The action strip between the split panes (RD-16).
+pub const STRIP_W: f32 = 68.;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::Rgba;
+
+    const PRESETS: [Accent; 8] =
+        [Accent::Blue, Accent::Purple, Accent::Pink, Accent::Red, Accent::Orange, Accent::Yellow, Accent::Green, Accent::Graphite];
+
+    fn to_rgb(color: Hsla) -> u32 {
+        let c = Rgba::from(color);
+        [c.r, c.g, c.b].into_iter().fold(0, |rgb, v| rgb << 8 | (v * 255.).round() as u32)
+    }
+
+    fn contrast(a: Hsla, b: Hsla) -> f64 {
+        color::contrast_ratio(to_rgb(a), to_rgb(b))
+    }
+
+    #[test]
+    fn every_preset_stays_readable_in_both_modes() {
+        for accent in PRESETS {
+            for dark in [false, true] {
+                let p = Palette::new(dark, accent);
+                let case = format!("{accent:?} dark={dark}");
+                assert!(contrast(p.accent, p.canvas) >= 4.5, "{case}: accent on canvas");
+                assert!(contrast(p.accent, p.panel) >= 4.5, "{case}: accent on panel");
+                assert!(contrast(p.accent_fg, p.accent) >= 4.5, "{case}: text on accent");
+                assert!(contrast(p.text, p.selection) >= 4.5, "{case}: text on selection");
+                assert!(contrast(p.muted, p.selection) >= 3.0, "{case}: muted on selection");
+            }
+        }
+    }
+
+    #[test]
+    fn blue_keeps_todays_look() {
+        // (dark, accent, selection, hover) before RD-02.
+        for (dark, accent, selection, hover) in [(false, 0x2563c9, 0xcfe0fb, 0xe8eef8), (true, 0x78a9ff, 0x283e60, 0x263243)] {
+            let p = Palette::new(dark, Accent::Blue);
+            assert_eq!(p.accent, rgb(accent).into(), "dark={dark}");
+            for (role, now, before) in [("selection", p.selection, selection), ("hover", p.hover, hover)] {
+                let now = to_rgb(now);
+                let drift = [16, 8, 0].map(|s| (now >> s & 0xff).abs_diff(before >> s & 0xff));
+                assert!(drift.iter().all(|d| *d <= 12), "dark={dark} {role}: {now:06x} vs {before:06x}");
+            }
+            // The text on primary buttons stays what it was: the canvas color.
+            assert_eq!(p.accent_fg, p.canvas, "dark={dark}");
+        }
+    }
+
+    #[test]
+    fn the_macos_accent_maps_to_our_presets_and_unset_is_blue() {
+        let presets =
+            [Accent::Graphite, Accent::Red, Accent::Orange, Accent::Yellow, Accent::Green, Accent::Blue, Accent::Purple, Accent::Pink];
+        for (raw, preset) in (-1..=6).zip(presets) {
+            assert_eq!(accent_from_system(Some(raw)), preset, "AppleAccentColor {raw}");
+        }
+        // Unset is Multicolor, not 0 (Red) as `NSUserDefaults integerForKey` would report it.
+        for raw in [None, Some(-2), Some(7), Some(i64::MAX)] {
+            assert_eq!(accent_from_system(raw), Accent::Blue, "{raw:?}");
+        }
+    }
+}

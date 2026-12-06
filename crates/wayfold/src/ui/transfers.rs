@@ -1,13 +1,13 @@
-//! Transfer queue drawer and conflict dialog (F03). Workers report through events; this file
-//! only turns them into view state and forwards user decisions.
+//! Transfer queue drawer and conflict dialog (F03), and the sidebar's activity card with its key-bar chip
+//! (RD-10). Workers report through events; this file only turns them into view state and forwards user decisions.
 
+use crate::terminal_view::StatusBadge;
 use crate::ui::browser::icon;
-use crate::ui::theme::{PANE_HEADER_H, palette};
+use crate::ui::theme::{PANE_HEADER_H, Palette, STATUS_H, palette};
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::popover::Popover;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -81,11 +81,11 @@ impl Workspace {
         self.start_verified_transfer(mode, retry, dest, verify, window, cx);
     }
 
-    /// Keeps the toolbar icon visible for a moment after the last transfer ended.
-    fn linger_transfer_icon(&mut self, cx: &mut Context<Self>) {
+    /// Keeps the activity card's transfers visible for a moment after the last transfer ended.
+    fn linger_transfers(&mut self, cx: &mut Context<Self>) {
         self.transfer_lingers += 1;
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(ICON_LINGER).await;
+            cx.background_executor().timer(LINGER).await;
             this.update(cx, |w, cx| {
                 w.transfer_lingers -= 1;
                 cx.notify();
@@ -205,7 +205,7 @@ impl Workspace {
                     self.status = Some(msg.into());
                     crate::ui::fda::offer_on_status(self, denied, cx);
                     if self.active_transfer_count() == 0 {
-                        self.linger_transfer_icon(cx);
+                        self.linger_transfers(cx);
                     }
                     if self.cache.get(&dest).is_some() {
                         self.load(dest, cx);
@@ -409,7 +409,9 @@ pub fn render_queue(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElem
                                     t.label,
                                     t.dest.display()
                                 ))))
-                                .when(running || paused, |d| d.children(pause_cancel_buttons("", &t.id, &t.label, &t.handle, paused)))
+                                .when(running || paused, |d| {
+                                    d.children(pause_cancel_buttons("", &t.id, &t.label, &t.handle, paused, false))
+                                })
                                 .when(t.state == TransferState::Failed && !t.failed.is_empty(), |d| {
                                     let id = t.id.clone();
                                     d.child(
@@ -488,39 +490,39 @@ fn verify_report(id: &str, problems: &[VerifyProblem], p: crate::ui::theme::Pale
         .when(more > 0, |d| d.child(div().text_xs().text_color(p.danger).child(SharedString::from(format!("… and {more} more")))))
 }
 
-/// The accessible names carry the transfer name, so a screen reader can tell rows apart.
-fn pause_cancel_buttons(id_prefix: &str, id: &str, name: &str, handle: &Rc<TransferHandle>, paused: bool) -> [Button; 2] {
+/// The accessible names carry the transfer name, so a screen reader can tell rows apart. `icons` draws
+/// icon buttons with the text as tooltip, for the narrow sidebar card.
+fn pause_cancel_buttons(id_prefix: &str, id: &str, name: &str, handle: &Rc<TransferHandle>, paused: bool, icons: bool) -> [Button; 2] {
     let (h1, h2) = (handle.clone(), handle.clone());
-    let pause = if paused { "Resume" } else { "Pause" };
+    let (pause, pause_icon) = if paused { ("Resume", "play") } else { ("Pause", "pause") };
+    let look = |button: Button, text: &'static str, ico: &'static str| {
+        if icons { button.ghost().xsmall().icon(icon(ico)).tooltip(text) } else { button.small().label(text) }
+    };
     [
-        Button::new(SharedString::from(format!("{id_prefix}pause-{id}")))
-            .small()
-            .label(pause)
+        look(Button::new(SharedString::from(format!("{id_prefix}pause-{id}"))), pause, pause_icon)
             .accessibility_label(SharedString::from(format!("{pause} {name}")))
             .on_click(move |_, _, _| if paused { h1.resume() } else { h1.pause() }),
-        Button::new(SharedString::from(format!("{id_prefix}cancel-{id}")))
-            .small()
-            .label("Cancel")
+        look(Button::new(SharedString::from(format!("{id_prefix}cancel-{id}"))), "Cancel", "x")
             .accessibility_label(SharedString::from(format!("Cancel {name}")))
             .on_click(move |_, _, _| h2.cancel()),
     ]
 }
 
-/// How long the toolbar icon stays after the last transfer completed or was cancelled.
-const ICON_LINGER: Duration = Duration::from_secs(4);
+/// How long the activity card keeps its transfer part after the last transfer completed or was cancelled.
+const LINGER: Duration = Duration::from_secs(4);
 
-/// The lingering icon's label: the last transfers may have been cancelled, so not "finished".
+/// The lingering card's line: the last transfers may have been cancelled, so not "finished".
 const IDLE_LABEL: &str = "No active transfers";
 
-/// What the toolbar transfer icon reports. Failed transfers keep it visible until cleared.
-struct IconSummary {
+/// What the activity card and chip report about transfers. Failed transfers keep them until cleared.
+struct TransferSummary {
     active: usize,
     waiting: usize,
     failed: usize,
     percent: Option<u32>,
 }
 
-impl IconSummary {
+impl TransferSummary {
     fn of(w: &Workspace) -> Option<Self> {
         let live = || w.transfers.iter().filter(|t| !t.state.is_final());
         let count = |state| w.transfers.iter().filter(|t| t.state == state).count();
@@ -533,8 +535,9 @@ impl IconSummary {
         Some(Self { active, waiting, failed, percent })
     }
 
-    /// Accessible name and tooltip, e.g. "2 transfers, 40%".
-    fn label(&self) -> String {
+    /// Accessible name, e.g. "2 transfers, 40%"; the live card leaves the percent out, so screen
+    /// readers do not announce every progress step.
+    fn label(&self, with_percent: bool) -> String {
         if self.active == 0 && self.failed == 0 {
             return IDLE_LABEL.into();
         }
@@ -542,7 +545,7 @@ impl IconSummary {
         if self.active > 0 {
             parts.push(format!("{} transfer{}", self.active, if self.active == 1 { "" } else { "s" }));
         }
-        if let Some(p) = self.percent.filter(|_| self.active > 0) {
+        if let Some(p) = self.percent.filter(|_| with_percent && self.active > 0) {
             parts.push(format!("{p}%"));
         }
         if self.waiting > 0 {
@@ -555,9 +558,10 @@ impl IconSummary {
     }
 }
 
+/// The row's state line; the percent is beside the name.
 fn state_text(t: &TransferView) -> String {
     let progress = match t.totals {
-        Some((b, _)) => format!("{} / {} · {:.0}%", format_size(t.bytes_done), format_size(b), t.percent().unwrap_or_default()),
+        Some((b, _)) => format!("{} / {}", format_size(t.bytes_done), format_size(b)),
         None => "calculating…".into(),
     };
     match t.state {
@@ -568,98 +572,165 @@ fn state_text(t: &TransferView) -> String {
     }
 }
 
-/// One popover line, captured at render: the popover content outlives the Workspace borrow.
-struct PopoverRow {
-    id: String,
-    label: SharedString,
-    percent: Option<f32>,
-    detail: SharedString,
-    state: TransferState,
-    handle: Rc<TransferHandle>,
+/// Live transfers (running, paused, waiting), then failed ones: the ones the card lists. Live ones come
+/// first so old failures never push them behind "+N more".
+fn card_transfers(w: &Workspace) -> impl Iterator<Item = &TransferView> {
+    let live = w.transfers.iter().filter(|t| !t.state.is_final());
+    live.chain(w.transfers.iter().filter(|t| t.state == TransferState::Failed))
 }
 
-/// Toolbar icon (upper right) while transfers run, wait or failed; a click opens a small progress
-/// popover whose "Details" button opens the queue pane.
-pub fn render_status_icon(w: &Workspace, cx: &mut Context<Workspace>) -> Option<AnyElement> {
-    let summary = IconSummary::of(w)?;
+/// The card's and chip's accessible name: the transfers, then the agent.
+fn activity_label(transfers: Option<&TransferSummary>, agent: Option<&StatusBadge>, with_percent: bool) -> String {
+    let parts: Vec<String> = [transfers.map(|t| t.label(with_percent)), agent.map(|a| a.activity.clone())].into_iter().flatten().collect();
+    parts.join("; ")
+}
+
+/// At most this many transfer rows in the activity card; a "+N more" line opens the queue for the rest.
+const CARD_ROWS: usize = 3;
+
+/// The activity card at the bottom of the sidebar (RD-10): transfers with Pause/Resume and Cancel, the
+/// terminal's agent, and "Show all transfers"; nothing while there is nothing to show. The ids of rows
+/// and buttons never change with progress, so a focused Pause or Cancel keeps the focus.
+pub fn render_activity_card(w: &Workspace, cx: &mut Context<Workspace>) -> Option<AnyElement> {
+    let transfers = TransferSummary::of(w);
+    let agent = w.terminal_badge.as_ref();
+    if transfers.is_none() && agent.is_none() {
+        return None;
+    }
     let p = palette(cx);
-    let label = SharedString::from(summary.label());
-    // Shape, not only color, tells the state apart.
-    let (ico, color) = if summary.failed > 0 {
-        ("circle-alert", p.danger)
-    } else if summary.waiting > 0 {
-        ("clock-alert", p.warning)
-    } else if summary.active > 0 {
-        ("copy", p.text)
-    } else {
-        ("circle-dashed", p.muted)
-    };
-    let badge = if summary.active > 0 { summary.active } else { summary.failed };
-    let trigger = Button::new("transfers-status")
-        .ghost()
-        .small()
-        .icon(icon(ico).text_color(color))
-        .accessibility_label(label.clone())
-        .tooltip(label)
-        .when(badge > 0, |b| {
-            b.child(div().px_1().rounded_full().bg(color.opacity(0.25)).text_xs().child(SharedString::from(badge.to_string())))
+    let idle = transfers.as_ref().is_some_and(|s| s.active == 0 && s.failed == 0);
+    let more = card_transfers(w).count().saturating_sub(CARD_ROWS);
+    let card = v_flex()
+        .id("activity-card")
+        .test_support()
+        .role(Role::Status)
+        .aria_label(SharedString::from(activity_label(transfers.as_ref(), agent, false)))
+        .flex_none()
+        .m_2()
+        .p_2()
+        .gap_2()
+        .rounded_lg()
+        .bg(p.canvas)
+        .border_1()
+        .border_color(p.line)
+        .shadow_sm()
+        .text_sm()
+        .children(card_transfers(w).take(CARD_ROWS).map(|t| transfer_row(t, &p)))
+        .when(more > 0, |d| {
+            d.child(
+                Button::new("activity-more")
+                    .ghost()
+                    .xsmall()
+                    .label(format!("+{more} more"))
+                    .accessibility_label(SharedString::from(format!("Show {more} more transfer{}", if more == 1 { "" } else { "s" })))
+                    .on_click(cx.listener(open_queue)),
+            )
         })
-        .when_some(summary.percent.filter(|_| summary.active > 0), |b, pct| {
-            b.child(div().text_xs().text_color(p.muted).child(SharedString::from(format!("{pct}%"))))
-        });
-    let rows: Rc<Vec<PopoverRow>> = Rc::new(
-        w.transfers
-            .iter()
-            .filter(|t| !t.state.is_final() || t.state == TransferState::Failed)
-            .map(|t| PopoverRow {
-                id: t.id.clone(),
-                label: t.label.clone().into(),
-                percent: t.percent(),
-                detail: state_text(t).into(),
-                state: t.state,
-                handle: t.handle.clone(),
-            })
-            .collect(),
-    );
-    let ws = cx.entity().downgrade();
-    let popover = Popover::new("transfers-popover").anchor(Anchor::TopRight).trigger(trigger).w(px(340.)).content(move |_, _, cx| {
-        let popover = cx.entity();
-        let ws = ws.clone();
-        v_flex()
-            .gap_2()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Transfers"))
-            .when(rows.is_empty(), |d| d.child(div().text_color(p.muted).child(IDLE_LABEL)))
-            .children(rows.iter().map(|r| {
-                let paused = r.state == TransferState::Paused;
-                v_flex()
-                    .gap_1()
+        .when(idle, |d| d.child(div().text_color(p.muted).child(IDLE_LABEL)))
+        .when_some(agent, |d, agent| {
+            let color = agent.look.tone.color(&p);
+            d.child(
+                Button::new("activity-agent")
+                    .ghost()
+                    .small()
+                    .accessibility_label(SharedString::from(format!("{}, show terminal", agent.activity)))
+                    .tooltip("Show the terminal")
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(div().flex_1().truncate().child(r.label.clone()))
-                            .when(!r.state.is_final(), |d| d.children(pause_cancel_buttons("pop-", &r.id, &r.label, &r.handle, paused))),
+                            .text_color(color)
+                            .child(crate::terminal_view::state_icon(&agent.look, Some(color)))
+                            .child(div().text_color(p.text).truncate().child(SharedString::from(agent.activity.clone()))),
                     )
-                    .child(match r.percent {
-                        Some(v) => Progress::new(SharedString::from(format!("pop-prog-{}", r.id))).value(v),
-                        None => Progress::new(SharedString::from(format!("pop-prog-{}", r.id))).loading(true),
-                    })
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(if r.state == TransferState::Failed { p.danger } else { p.muted })
-                            .child(r.detail.clone()),
-                    )
-            }))
-            .child(h_flex().justify_end().child(Button::new("transfers-details").small().label("Details").on_click(
-                move |_, window, cx| {
-                    popover.update(cx, |s, cx| s.dismiss(window, cx));
-                    ws.update(cx, |w, cx| {
-                        w.queue_open = true;
-                        cx.notify();
-                    })
-                    .ok();
-                },
-            )))
-    });
-    Some(popover.into_any_element())
+                    .on_click(cx.listener(|w, _, window, cx| {
+                        let start = w.tab().location.clone();
+                        w.set_terminal_open(true, start, window, cx);
+                    })),
+            )
+        })
+        .when(transfers.is_some(), |d| {
+            d.child(Button::new("activity-show-all").ghost().xsmall().label("Show all transfers").on_click(cx.listener(open_queue)))
+        });
+    Some(card.into_any_element())
+}
+
+/// Opens (never closes) the queue, which keeps Retry and the history.
+fn open_queue(w: &mut Workspace, _: &ClickEvent, _: &mut Window, cx: &mut Context<Workspace>) {
+    w.queue_open = true;
+    cx.notify();
+}
+
+fn transfer_row(t: &TransferView, p: &Palette) -> impl IntoElement {
+    let failed = t.state == TransferState::Failed;
+    let percent = t.percent();
+    v_flex()
+        .gap_1()
+        .child(
+            h_flex()
+                .gap_2()
+                .child(div().flex_1().min_w_0().truncate().child(SharedString::from(t.label.clone())))
+                .when_some(percent.filter(|_| !failed), |d, pct| d.child(div().text_xs().text_color(p.muted).child(format!("{pct:.0}%")))),
+        )
+        .child(match percent {
+            Some(v) => Progress::new(SharedString::from(format!("card-prog-{}", t.id))).value(v),
+            None => Progress::new(SharedString::from(format!("card-prog-{}", t.id))).loading(true),
+        })
+        .child(
+            h_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(if failed { p.danger } else { p.muted })
+                        .child(SharedString::from(state_text(t))),
+                )
+                .when(!t.state.is_final(), |d| {
+                    d.children(pause_cancel_buttons("card-", &t.id, &t.label, &t.handle, t.state == TransferState::Paused, true))
+                }),
+        )
+}
+
+/// The key bar's chip while the sidebar is hidden: a failure or conflict icon, the first live transfer
+/// with a mini bar and an agent dot; a click shows the sidebar and its card.
+pub fn render_activity_chip(w: &Workspace, cx: &mut Context<Workspace>) -> Option<Button> {
+    let transfers = TransferSummary::of(w);
+    let agent = w.terminal_badge.as_ref();
+    if !w.prefs.sidebar_hidden || (transfers.is_none() && agent.is_none()) {
+        return None;
+    }
+    let p = palette(cx);
+    let label = SharedString::from(activity_label(transfers.as_ref(), agent, true));
+    let first = w.transfers.iter().find(|t| !t.state.is_final()).or_else(|| card_transfers(w).next());
+    // Shape, not only color, tells a problem apart.
+    let alert = transfers
+        .as_ref()
+        .and_then(|s| if s.failed > 0 { Some(("circle-alert", p.danger)) } else { (s.waiting > 0).then_some(("clock-alert", p.warning)) });
+    let chip = Button::new("activity-chip")
+        .ghost()
+        .small()
+        .h(px(STATUS_H))
+        .accessibility_label(SharedString::from(format!("Show activity: {label}")))
+        .tooltip(label)
+        .when_some(alert, |b, (ico, color)| {
+            b.child(div().debug_selector(|| "activity-chip-alert".into()).child(icon(ico).small().text_color(color)))
+        })
+        .when_some(first, |b, t| {
+            let bar = div().h_full().rounded_full().bg(p.accent).w(relative(t.percent().unwrap_or(0.) / 100.));
+            let id = t.id.clone();
+            b.child(
+                div()
+                    .debug_selector(move || format!("activity-chip-transfer-{id}"))
+                    .max_w(px(160.))
+                    .truncate()
+                    .child(SharedString::from(t.label.clone())),
+            )
+            .child(div().w(px(40.)).h(px(4.)).rounded_full().bg(p.line).child(bar))
+        })
+        .when(first.is_none() && transfers.is_some(), |b| b.child(IDLE_LABEL))
+        .when_some(agent, |b, agent| b.child(div().size(px(8.)).rounded_full().bg(agent.look.tone.color(&p))))
+        .on_click(cx.listener(|w, _, window, cx| w.toggle_sidebar(window, cx)));
+    Some(chip)
 }

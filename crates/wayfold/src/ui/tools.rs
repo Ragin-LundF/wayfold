@@ -25,7 +25,8 @@ pub fn table_cell(width: Option<f32>) -> Div {
 /// folder of the first source, like Finder. The finished job names its result in the status line.
 fn target_dir(w: &Workspace, first_source: &Path) -> PathBuf {
     match first_source.parent() {
-        Some(parent) if w.search.active_for(w.tab().id) => parent.to_path_buf(),
+        // Search results and the Overview (RD-19) show no folder of their own.
+        Some(parent) if w.search.active_for(w.tab().id) || w.tab().overview => parent.to_path_buf(),
         _ => w.tab().location.clone(),
     }
 }

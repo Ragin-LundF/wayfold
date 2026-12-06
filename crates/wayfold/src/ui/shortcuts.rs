@@ -1,8 +1,8 @@
 //! Keyboard shortcut cheat sheet (FW-10): built from the registered key bindings, so it never drifts
 //! from `bind_keys`. Labels come from the palette, else from the action name.
-//! Holding ⌘ shows the same keys as badges on the toolbar and status-bar buttons (FW-11).
+//! Holding ⌘ shows the same keys as badges on the toolbar buttons (FW-11); the key bar shows its keys always.
 
-use crate::app::actions::{choose_key_preset, palette_commands};
+use crate::app::actions::{WORKSPACE, choose_key_preset, palette_commands};
 use crate::app::settings_model::{KeyPreset, Settings};
 use crate::ui::settings_tabs::COMMANDER_KEYS;
 use crate::ui::theme::palette;
@@ -47,21 +47,46 @@ pub fn shortcut_sections(cx: &App) -> Vec<ShortcutSection> {
             }
         };
         match section.rows.iter_mut().find(|r| r.label == label) {
-            Some(row) => row.keys.extend(keys),
+            Some(row) => {
+                // A key bound twice (⌘O, see `bind_keys`) shows once.
+                for key in keys {
+                    if !row.keys.contains(&key) {
+                        row.keys.push(key);
+                    }
+                }
+            }
             None => section.rows.push(ShortcutRow { label, keys: keys.collect() }),
         }
     }
     sections
 }
 
-/// The first single-stroke key bound to `action`.
-fn key_for(action: &dyn Action, cx: &App) -> Option<Keystroke> {
+/// The single-stroke key bound to `action` last: the preset's and `keymap.json`'s keys come after the
+/// defaults, so a hint shows the key the user chose.
+pub(crate) fn key_for(action: &dyn Action, cx: &App) -> Option<Keystroke> {
     let keymap = cx.key_bindings();
     let keymap = keymap.borrow();
-    keymap.bindings().filter(|b| b.action().name() == action.name()).find_map(|b| match b.keystrokes() {
+    keymap.bindings().rev().filter(|b| b.action().name() == action.name()).find_map(single_stroke)
+}
+
+/// The single-stroke key that runs `action` while `focus` has the focus, by GPUI's own resolver (context,
+/// shadowing and `NoAction` count; the last binding wins). Reads the last frame: `None` before `focus` was drawn.
+pub(crate) fn key_in(action: &dyn Action, focus: &FocusHandle, window: &Window) -> Option<Keystroke> {
+    window.bindings_for_action_in(action, focus).iter().rev().find_map(single_stroke)
+}
+
+/// Like [`key_in`], for a key that works anywhere in the window: one bound in the `Workspace` context alone.
+pub(crate) fn key_in_workspace(action: &dyn Action, window: &Window) -> Option<Keystroke> {
+    let mut context = KeyContext::default();
+    context.add(WORKSPACE);
+    window.bindings_for_action_in_context(action, context).iter().rev().find_map(single_stroke)
+}
+
+fn single_stroke(binding: &KeyBinding) -> Option<Keystroke> {
+    match binding.keystrokes() {
         [key] => Some(key.inner().clone()),
         _ => None,
-    })
+    }
 }
 
 /// `button` with its key badge overlaid while ⌘ is held; the badge does not shift the layout.

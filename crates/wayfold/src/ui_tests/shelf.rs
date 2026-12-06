@@ -1,12 +1,13 @@
 //! FW-17: the sidebar shelf collects files from several folders, copies or moves them into the
 //! current folder, and Cmd+Z in the shelf brings back a Clear.
 
-use super::harness::{Env, keys, menu_item, open, right_click_row, settle, settle_until};
+use super::harness::{Env, keys, menu_item, open, right_click_row, set_ui_size, settle, settle_until};
 use crate::app::actions::{AddToShelf, CopyShelfHere, MoveShelfHere};
+use crate::app::settings_model::UiSize;
 use crate::ui::shelf::ShelfStore;
 use crate::ui::workspace::Workspace;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext};
+use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 use std::path::{Path, PathBuf};
 
 fn go(ws: &Entity<Workspace>, cx: &mut VisualTestContext, dir: &Path) {
@@ -179,4 +180,23 @@ fn fw17_copy_here_skips_items_of_this_folder_and_folders_into_themselves(cx: &mu
     assert!(seen.borrow().iter().any(|s| s == "1 folder skipped: a folder can't be put inside itself"), "{:?}", seen.borrow());
     settle_until(&ws, cx, "a and b copied", |_| one.join("a.txt").exists() && one.join("b.txt").exists());
     assert!(!one.join("one").exists());
+}
+
+/// RD-23: in the slim sidebar of a narrow window, large text wraps the shelf's actions instead of
+/// pushing Move here out of the sidebar.
+#[gpui_kit::test]
+fn rd23_the_shelf_actions_stay_in_the_slim_sidebar_at_the_largest_text_size(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    keys(&ws, cx, "down");
+    cx.dispatch_action(AddToShelf);
+    settle(&ws, cx);
+    cx.simulate_resize(size(px(760.), px(800.)));
+    set_ui_size(cx, UiSize::Large);
+
+    let sidebar = cx.debug_bounds("sidebar-pane").expect("the sidebar is drawn");
+    for id in ["shelf-copy", "shelf-move"] {
+        let button = cx.update(|window, _| window.find(id).bounds());
+        assert!(button.right() <= sidebar.right(), "{id} {button:?} leaves the sidebar {sidebar:?}");
+    }
 }

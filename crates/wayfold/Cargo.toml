@@ -21,6 +21,8 @@ notify = "8.2"
 url = "2"
 # Only for `image::Frame`, the pixel buffer GPUI's `RenderImage` is built from.
 image = { version = "0.25", default-features = false }
+# The window's NSView for the share picker (RD-17); GPUI implements its trait, so it is in the tree already.
+raw-window-handle = "0.6"
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }

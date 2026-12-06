@@ -4,21 +4,28 @@
 use crate::app::actions::*;
 use crate::app::settings_model::Settings;
 use crate::app::state::*;
+use crate::ui::chrome::{PaneCounts, status_info};
 use crate::ui::entry_menu::{MenuItem, background_menu, entry_menu, show_in_enclosing_folder};
 use crate::ui::keyboard_menu::{anchor_path, forget_row, is_anchor, record_body, record_row};
+use crate::ui::selection_bar;
+use crate::ui::shortcuts::key_for;
 use crate::ui::theme::{self, HEADER_H, Palette, ROW_H, TABSTRIP_H, palette};
 use crate::ui::workspace::{LIST_COLUMN_MAX_W, LIST_COLUMN_MIN_W, Workspace};
 use gpui_kit::base::ElementExt as _;
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
+use gpui_kit::base::input::Escape;
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
 use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::{Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use wayfold_core::fs::tags::Tag;
-use wayfold_core::fs::{Entry, Kind, format_size};
+use wayfold_core::fs::{Entry, Kind, format_size, free_space_at};
 
 pub fn icon(name: &str) -> Icon {
     Icon::empty().path(SharedString::from(format!("icons/{name}.svg")))
@@ -29,16 +36,21 @@ pub fn entry_icon(e: &Entry) -> Icon {
         Kind::Dir => icon("folder"),
         Kind::Symlink { to_dir: true, .. } => icon("folder-symlink"),
         Kind::Symlink { .. } => icon("file-symlink"),
-        _ => match e.kind_label() {
-            "Image" => icon("file-image"),
-            "Archive" => icon("file-archive"),
-            "Code" => icon("file-code"),
-            "Markdown" | "Text" | "PDF" | "HTML" => icon("file-text"),
-            "CSV" => icon("file-spreadsheet"),
-            "Audio" => icon("file-music"),
-            "Video" => icon("file-play"),
-            _ => icon("file"),
-        },
+        _ => file_icon(e.kind_label()),
+    }
+}
+
+/// The icon of a file of `kind` (`Entry::kind_label`).
+pub(crate) fn file_icon(kind: &str) -> Icon {
+    match kind {
+        "Image" => icon("file-image"),
+        "Archive" => icon("file-archive"),
+        "Code" => icon("file-code"),
+        "Markdown" | "Text" | "PDF" | "HTML" => icon("file-text"),
+        "CSV" => icon("file-spreadsheet"),
+        "Audio" => icon("file-music"),
+        "Video" => icon("file-play"),
+        _ => icon("file"),
     }
 }
 
@@ -126,7 +138,7 @@ fn bar_gutter(cx: &App) -> Pixels {
     if cx.global::<Settings>().show_scrollbars { Scrollbar::width() } else { px(0.) }
 }
 
-pub fn render_pane(w: &Workspace, ix: usize, window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
+pub fn render_pane(w: &Workspace, ix: usize, counts: &PaneCounts, window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
     let p = palette(cx);
     let pane = &w.panes[ix];
     let tab = pane.tab();
@@ -136,16 +148,20 @@ pub fn render_pane(w: &Workspace, ix: usize, window: &mut Window, cx: &mut Conte
     if active {
         forget_row(w);
     }
+    crate::ui::overview::hand_back_focus(w, ix, window, cx);
+    let bar = selection_bar::render(w, ix, counts, window, cx);
+    let room = selection_bar::room(w, bar.is_some());
 
     let body: AnyElement = match (listing, tab.view) {
-        _ if w.search.active_for(tab.id) => crate::ui::search::render_results(w, ix, cx),
+        _ if tab.overview => crate::ui::overview::render(w, ix, cx),
+        _ if w.search.active_for(tab.id) => crate::ui::search::render_results(w, ix, room, cx),
         (Some(l), _) if l.error.is_some() => listing_error(&p, l.error.as_deref().unwrap_or(""), cx),
         (None, _) => status_message(&p, "Loading…", false),
-        (_, ViewMode::List) => render_list(w, ix, cx).into_any_element(),
-        (_, ViewMode::Icons) => render_icons(w, ix, window, cx).into_any_element(),
-        (_, ViewMode::Columns) => render_columns(w, ix, window, cx).into_any_element(),
+        (_, ViewMode::List) => render_list(w, ix, room, window, cx).into_any_element(),
+        (_, ViewMode::Icons) => render_icons(w, ix, room, window, cx).into_any_element(),
+        (_, ViewMode::Columns) => render_columns(w, ix, room, window, cx).into_any_element(),
     };
-    let loading = listing.is_some_and(|l| l.loading);
+    let loading = !tab.overview && listing.is_some_and(|l| l.loading);
 
     v_flex()
         .flex_1()
@@ -154,46 +170,84 @@ pub fn render_pane(w: &Workspace, ix: usize, window: &mut Window, cx: &mut Conte
         .overflow_hidden()
         .border_r_1()
         .border_color(p.line)
-        .when(active && w.panes.len() > 1, |d| d.border_t_2().border_color(p.accent))
-        .child(render_tabs(w, ix, cx))
-        .child(render_breadcrumb(w, ix, loading, cx))
+        // Both split panes keep the accent line's room, so their rows line up; only the active one shows it.
+        .when(w.panes.len() > 1, |d| d.child(div().flex_none().h(px(2.)).when(active, |d| d.bg(p.accent))))
+        // RD-Q10: a single pane with one tab needs no strip; ⌘T brings it back.
+        .when(w.panes.len() > 1 || pane.tabs.len() > 1, |d| d.child(render_tabs(w, ix, cx)))
+        .child(render_pane_header(w, ix, loading, cx))
         .child(
             div()
-                .id(("pane-body", ix))
-                .role(Role::List)
-                .aria_label(SharedString::from(format!("Files in {}", tab.title())))
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .track_focus(&focus)
-                .key_context(if w.panes.len() > 1 { BROWSER_SPLIT } else { BROWSER })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |w, _, window, cx| {
-                        if w.active_pane != ix {
-                            w.activate_pane(ix, window, cx);
-                        }
-                    }),
+                .child(
+                    div()
+                        .id(("pane-body", ix))
+                        .test_support()
+                        .role(if tab.overview { Role::Group } else { Role::List })
+                        .aria_label(SharedString::from(if tab.overview { tab.title() } else { format!("Files in {}", tab.title()) }))
+                        .size_full()
+                        .track_focus(&focus)
+                        // The Overview has no list keys, so Space and Return reach its focused cards.
+                        .when(!tab.overview, |d| d.key_context(if w.panes.len() > 1 { BROWSER_SPLIT } else { BROWSER }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |w, _, window, cx| {
+                                if w.active_pane != ix {
+                                    w.activate_pane(ix, window, cx);
+                                }
+                            }),
+                        )
+                        .on_key_down(cx.listener(|w, ev: &KeyDownEvent, _, cx| {
+                            let ks = &ev.keystroke;
+                            if ks.modifiers.platform || ks.modifiers.control || ks.modifiers.function {
+                                return;
+                            }
+                            if let Some(ch) = ks.key_char.as_deref().filter(|c| c.chars().all(|c| !c.is_control() && c != ' ')) {
+                                w.type_to_select(ch, cx);
+                            }
+                        }))
+                        // The Overview shows no folder to drop into.
+                        .when(!tab.overview, |d| {
+                            d.on_drop(cx.listener(move |w, d: &DraggedEntries, window, cx| {
+                                let dest = w.panes[ix].tab().location.clone();
+                                w.drop_paths(d.paths.clone(), dest, window, cx);
+                            }))
+                            .on_drop(cx.listener(move |w, d: &ExternalPaths, window, cx| {
+                                let dest = w.panes[ix].tab().location.clone();
+                                w.drop_paths(d.paths().to_vec(), dest, window, cx);
+                            }))
+                        })
+                        .when(active, |d| d.on_prepaint(record_body(w, ix)))
+                        .child(body),
                 )
-                .on_key_down(cx.listener(|w, ev: &KeyDownEvent, _, cx| {
-                    let ks = &ev.keystroke;
-                    if ks.modifiers.platform || ks.modifiers.control || ks.modifiers.function {
-                        return;
-                    }
-                    if let Some(ch) = ks.key_char.as_deref().filter(|c| c.chars().all(|c| !c.is_control() && c != ' ')) {
-                        w.type_to_select(ch, cx);
-                    }
-                }))
-                .on_drop(cx.listener(move |w, d: &DraggedEntries, window, cx| {
-                    let dest = w.panes[ix].tab().location.clone();
-                    w.drop_paths(d.paths.clone(), dest, window, cx);
-                }))
-                .on_drop(cx.listener(move |w, d: &ExternalPaths, window, cx| {
-                    let dest = w.panes[ix].tab().location.clone();
-                    w.drop_paths(d.paths().to_vec(), dest, window, cx);
-                }))
-                .when(active, |d| d.on_prepaint(record_body(w, ix)))
-                .child(body),
+                // After the body, so it paints on top and Tab from the list reaches it next.
+                .children(bar),
         )
+        .when(!tab.overview, |d| d.child(render_footer(w, ix, counts, &p)))
+}
+
+/// The pane's item count and selection on the left, the free space of its volume on the right (RD-08).
+fn render_footer(w: &Workspace, ix: usize, counts: &PaneCounts, p: &Palette) -> impl IntoElement {
+    let label = |id: &'static str, text: String| {
+        let text = SharedString::from(text);
+        div().id((id, ix)).test_support().role(Role::Label).aria_label(text.clone()).truncate().child(text)
+    };
+    // The whole mount table: a folder on a hidden mount (nobrowse share) shows that mount's space.
+    let free = free_space_at(&w.panes[ix].tab().location);
+    h_flex()
+        .flex_none()
+        .justify_between()
+        .gap_2()
+        .px_3()
+        .py_1()
+        .border_t_1()
+        .border_color(p.line)
+        .text_size(rems(11. / theme::BASE_FONT_SIZE))
+        .text_color(p.muted)
+        .whitespace_nowrap()
+        .child(label("pane-items", status_info(counts)))
+        .when_some(free, |d, free| d.child(label("pane-free", format!("{} free", format_size(free)))))
 }
 
 /// A folder that could not be listed; a permission error offers Full Disk Access while it is missing.
@@ -229,8 +283,10 @@ fn render_tabs(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
     let p = palette(cx);
     let pane = &w.panes[ix];
     let single = pane.tabs.len() == 1;
+    let active_pane = ix == w.active_pane;
     h_flex()
         .id(("tabs", ix))
+        .debug_selector(move || format!("tabs-{ix}"))
         .h(px(TABSTRIP_H + 8.))
         .px_2()
         .gap_2()
@@ -247,7 +303,8 @@ fn render_tabs(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
                 .h(px(TABSTRIP_H - 6.))
                 .rounded(px(6.))
                 .border_1()
-                .border_color(if on { p.accent } else { p.line })
+                // Only the active pane's tab wears the accent, so the active pane stands out.
+                .border_color(if on && active_pane { p.accent } else { p.line })
                 .bg(if on { p.selection } else { p.control })
                 .overflow_hidden()
                 .child(
@@ -263,7 +320,7 @@ fn render_tabs(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
                         .gap_1()
                         .text_sm()
                         .hover(|s| s.bg(p.hover))
-                        .child(icon("folder").xsmall().text_color(p.muted))
+                        .child(icon(if t.overview { "layout-grid" } else { "folder" }).xsmall().text_color(p.muted))
                         .child(title.clone())
                         .on_click(cx.listener(move |w, _, window, cx| {
                             w.active_pane = ix;
@@ -320,22 +377,67 @@ fn render_tabs(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
         )
 }
 
-/// Clickable breadcrumb segments of the pane's location (N01).
-fn render_breadcrumb(w: &Workspace, ix: usize, loading: bool, cx: &mut Context<Workspace>) -> impl IntoElement {
+/// The pane header row: the path (crumbs, or the path field while editing), the view switcher and
+/// the view options.
+fn render_pane_header(w: &Workspace, ix: usize, loading: bool, cx: &mut Context<Workspace>) -> AnyElement {
+    let p = palette(cx);
+    let path = if w.path_editing && ix == w.active_pane { path_field(w, ix, cx) } else { crumbs(w, ix, loading, cx) };
+    let folder_shown = !w.panes[ix].tab().overview;
+    h_flex()
+        .debug_selector(move || format!("pane-header-{ix}"))
+        .h(px(30.))
+        .pr_1()
+        .gap_1()
+        .border_b_1()
+        .border_color(p.line)
+        .child(path)
+        .when(folder_shown, |d| d.child(view_switcher(w, ix, cx)).child(view_options(w, ix, cx)))
+        .into_any_element()
+}
+
+fn path_field(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> AnyElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .px_2()
+        .debug_selector(move || format!("path-field-{ix}"))
+        .key_context(PATH_INPUT)
+        .on_action(cx.listener(|w, _: &CompletePath, window, cx| w.complete_path(window, cx)))
+        // The input lets Escape through once nothing of its own is open: cancel the edit.
+        .on_action(cx.listener(|w, _: &Escape, window, cx| w.cancel_path_edit(window, cx)))
+        .child(Input::new(&w.path_input).small().cleanable(false).list(&w.path_list).aria_label("Folder path"))
+        .into_any_element()
+}
+
+/// Clickable breadcrumb segments of the pane's location (N01); a click on the empty area, ⌘L or
+/// ⇧⌘G turns the active pane's row into the path field.
+fn crumbs(w: &Workspace, ix: usize, loading: bool, cx: &mut Context<Workspace>) -> AnyElement {
     let p = palette(cx);
     let tab = w.panes[ix].tab();
-    let mut crumbs: Vec<PathBuf> = tab.location.ancestors().map(Path::to_path_buf).collect();
+    // The Overview shows its name instead of a path.
+    let mut crumbs: Vec<PathBuf> = if tab.overview { Vec::new() } else { tab.location.ancestors().map(Path::to_path_buf).collect() };
     crumbs.reverse();
+    let label = if tab.overview { tab.title() } else { crumbs_label(&tab.location, key_for(&FocusPath, cx)) };
     let n = crumbs.len();
+    let start_edit = cx.listener(move |w, _: &ClickEvent, window, cx| {
+        if w.active_pane != ix {
+            w.activate_pane(ix, window, cx);
+        }
+        w.start_path_edit(window, cx);
+    });
     h_flex()
         .id(("crumbs", ix))
-        .h(px(30.))
+        .test_support()
+        .debug_selector(move || format!("crumbs-{ix}"))
+        .role(Role::Group)
+        .aria_label(SharedString::from(label))
+        .flex_1()
+        .min_w_0()
+        .h_full()
         .px_3()
         .gap_1()
         .text_sm()
         .text_color(p.muted)
-        .border_b_1()
-        .border_color(p.line)
         .overflow_x_scroll()
         .children(crumbs.into_iter().enumerate().flat_map(move |(k, c)| {
             let label = SharedString::from(display_name(&c));
@@ -351,7 +453,10 @@ fn render_breadcrumb(w: &Workspace, ix: usize, loading: bool, cx: &mut Context<W
                 .when(last, |d| d.text_color(p.text))
                 .hover(|s| s.bg(p.hover))
                 .child(label)
+                .cursor_pointer()
                 .on_click(cx.listener(move |w, _, window, cx| {
+                    // The row behind starts path editing on click.
+                    cx.stop_propagation();
                     w.active_pane = ix;
                     w.navigate(c.clone(), cx);
                     w.focus_browser(window, cx);
@@ -360,6 +465,7 @@ fn render_breadcrumb(w: &Workspace, ix: usize, loading: bool, cx: &mut Context<W
             let sep = (!last).then(|| icon("chevron-right").xsmall().text_color(p.muted).into_any_element());
             std::iter::once(seg).chain(sep)
         }))
+        .when(tab.overview, |d| d.child(div().px_1().text_color(p.text).child(tab.title())))
         .when(!tab.filter.is_empty(), |d| {
             d.child(div().ml_2().text_color(p.warning).child(SharedString::from(format!("Filter: {}", tab.filter))))
         })
@@ -367,6 +473,77 @@ fn render_breadcrumb(w: &Workspace, ix: usize, loading: bool, cx: &mut Context<W
             d.child(div().ml_2().text_color(p.warning).child(SharedString::from(format!("Tag: {t}"))))
         })
         .when(loading, |d| d.child(div().ml_auto().text_xs().child("Loading…")))
+        .cursor_text()
+        .on_click(start_edit)
+        .into_any_element()
+}
+
+/// Accessible name of the crumb row: the full path and how to edit it.
+fn crumbs_label(location: &Path, edit_key: Option<Keystroke>) -> String {
+    let how = edit_key.map_or_else(|| "click".to_owned(), |key| Kbd::format(&key));
+    format!("Path {}, {how} to edit", location.display())
+}
+
+/// List / Icons / Columns for this pane (Q-332 order); a click activates the pane, then sets its view.
+fn view_switcher(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> ButtonGroup {
+    let view = w.panes[ix].tab().view;
+    let options: [(&'static str, &str, &str, ViewMode, &dyn Action); 3] = [
+        ("view-list", "List", "list", ViewMode::List, &ViewList),
+        ("view-icons", "Icons", "layout-grid", ViewMode::Icons, &ViewIcons),
+        ("view-columns", "Columns", "columns-3", ViewMode::Columns, &ViewColumns),
+    ];
+    ButtonGroup::new(("view-switcher", ix)).children(options.into_iter().map(|(id, label, ico, mode, action)| {
+        let tip = key_for(action, cx).map_or_else(|| label.to_owned(), |key| format!("{label} {}", Kbd::format(&key)));
+        Button::new((id, ix)).ghost().small().icon(icon(ico)).accessibility_label(label).tooltip(tip).selected(mode == view).on_click(
+            cx.listener(move |w, _, window, cx| {
+                w.activate_pane(ix, window, cx);
+                w.set_view(mode, cx);
+            }),
+        )
+    }))
+}
+
+/// "⋯ View options": the former toolbar View menu without its "as …" rows. Opening it activates
+/// the pane, so the options apply to the pane they were opened from.
+fn view_options(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let tab = w.panes[ix].tab();
+    let f = w.filters;
+    let group = tab.sort.group_kind;
+    let folders_first = w.prefs.folders_first;
+    let ext = w.prefs.show_extensions;
+    let (cs, ck, cm) = (w.column_visible("Size"), w.column_visible("Kind"), w.column_visible("Modified"));
+    let all_sizes = w.all_sizes_on(&tab.location);
+    let flat_on = w.search.flat_view_for(tab.id);
+    Button::new(("view-options", ix))
+        .ghost()
+        .small()
+        .icon(icon("ellipsis"))
+        .accessibility_label("View options")
+        .tooltip("View options")
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+            menu.menu("Sort by Name", Box::new(SortByName))
+                .menu("Sort by Size", Box::new(SortBySize))
+                .menu("Sort by Kind", Box::new(SortByKind))
+                .menu("Sort by Date Modified", Box::new(SortByModified))
+                .menu_with_check("Group by kind", group, Box::new(ToggleGroupByKind))
+                .menu_with_check("Folders first", folders_first, Box::new(ToggleFoldersFirst))
+                .separator()
+                .menu_with_check("Hidden files", f.show_hidden, Box::new(ToggleHidden))
+                .menu_with_check("System files", f.show_system, Box::new(ToggleSystem))
+                .menu_with_check("File extensions", ext, Box::new(ToggleExtensions))
+                .separator()
+                .menu_with_check("Size column", cs, Box::new(ToggleSizeColumn))
+                .menu_with_check("Kind column", ck, Box::new(ToggleKindColumn))
+                .menu_with_check("Modified column", cm, Box::new(ToggleModifiedColumn))
+                .separator()
+                .menu_with_check("Calculate all sizes", all_sizes, Box::new(ToggleAllSizes))
+                .menu_with_check("Flat view", flat_on, Box::new(ToggleFlatView))
+        })
+        .on_open_change(cx.listener(move |w, open: &bool, window, cx| {
+            if *open && w.active_pane != ix {
+                w.activate_pane(ix, window, cx);
+            }
+        }))
 }
 
 /// Row click semantics shared by all views (N05).
@@ -546,9 +723,27 @@ pub(crate) fn row_bg(sel: bool, tags: &[Tag], p: &Palette) -> Hsla {
 /// Strength of the tag tint behind a row: visible in both themes, text contrast unchanged.
 const TAG_TINT: f32 = 0.18;
 
-fn render_list(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
+/// Size, Kind and Modified as pane `ix` shows them: a column the user hid never, and Kind, then Modified,
+/// give way while the columns would not fit the pane, so no label is cut (RD-20).
+fn shown_columns(w: &Workspace, ix: usize, window: &Window, cx: &App) -> [bool; 3] {
+    let cols = w.prefs.list_columns;
+    // The pane's right border and the scroll bar gutter take room from the row.
+    let room = w.pane_width(ix, window.viewport_size().width.to_f64() as f32) - 1. - bar_gutter(cx).to_f64() as f32;
+    let mut shown = ["Size", "Kind", "Modified"].map(|c| w.column_visible(c));
+    let needed = |shown: &[bool; 3]| cols[0] + 5. + (0..3).filter(|&i| shown[i]).map(|i| cols[i + 1] + 5.).sum::<f32>();
+    for column in [1, 2] {
+        if needed(&shown) <= room {
+            break;
+        }
+        shown[column] = false;
+    }
+    shown
+}
+
+fn render_list(w: &Workspace, ix: usize, room: Pixels, window: &Window, cx: &mut Context<Workspace>) -> impl IntoElement {
     let p = palette(cx);
     let tab = w.panes[ix].tab();
+    let [size_col, kind_col, modified_col] = shown_columns(w, ix, window, cx);
     let count = display_items(&w.tree_rows_for(tab), tab.sort.group_kind).len();
     let scroll = w.scroll.get(&tab.id).cloned().unwrap_or_default();
     let ws = cx.entity().downgrade();
@@ -610,9 +805,9 @@ fn render_list(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
         .border_b_1()
         .border_color(p.line)
         .child(header_cell("Name", SortKey::Name, cols[0], 0, cx))
-        .when(w.column_visible("Size"), |d| d.child(header_cell("Size", SortKey::Size, cols[1], 1, cx)))
-        .when(w.column_visible("Kind"), |d| d.child(header_cell("Kind", SortKey::Kind, cols[2], 2, cx)))
-        .when(w.column_visible("Modified"), |d| d.child(header_cell("Modified", SortKey::Modified, cols[3], 3, cx)));
+        .when(size_col, |d| d.child(header_cell("Size", SortKey::Size, cols[1], 1, cx)))
+        .when(kind_col, |d| d.child(header_cell("Kind", SortKey::Kind, cols[2], 2, cx)))
+        .when(modified_col, |d| d.child(header_cell("Modified", SortKey::Modified, cols[3], 3, cx)));
 
     let list = uniform_list(
         ("list", tab.id.0),
@@ -686,13 +881,13 @@ fn render_list(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
                                     d.child(div().text_xs().text_color(p.danger).child(format!("⚠ {err}")))
                                 }),
                         )
-                        .when(w.column_visible("Size"), |d| {
+                        .when(size_col, |d| {
                             d.child(div().w(px(cols[1] + 5.)).flex_none().px_2().text_color(p.muted).child(size_text(w, e)))
                         })
-                        .when(w.column_visible("Kind"), |d| {
+                        .when(kind_col, |d| {
                             d.child(div().w(px(cols[2] + 5.)).flex_none().px_2().text_color(p.muted).truncate().child(e.kind_label()))
                         })
-                        .when(w.column_visible("Modified"), |d| {
+                        .when(modified_col, |d| {
                             d.child(div().w(px(cols[3] + 5.)).flex_none().px_2().text_color(p.muted).child(format_time(e.modified)))
                         })
                         .when(is_anchor(&anchor, &e.path), |d| d.on_prepaint(record_row(w, ix, &e.path)))
@@ -709,7 +904,8 @@ fn render_list(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
         }),
     )
     .track_scroll(&scroll)
-    .size_full();
+    .size_full()
+    .pb(room);
 
     let view = v_flex().id(("list-background", ix)).size_full().child(header).child(if count == 0 {
         empty_folder(&p).into_any_element()
@@ -902,12 +1098,12 @@ pub fn size_text(w: &Workspace, e: &Entry) -> SharedString {
 }
 
 const TILE_W: f32 = 108.;
-/// Fits a two-line name and the tag/clipboard row at the Large text size (R18, about 112 pt).
-const TILE_H: f32 = 114.;
+/// Fits a two-line name and the tag/clipboard row at the Large text size (R18, RD-23: about 119 pt).
+const TILE_H: f32 = 122.;
 /// Height of one row of icon tiles, gap included.
 pub const ICON_ROW_H: f32 = TILE_H + 8.;
 
-fn render_icons(w: &Workspace, ix: usize, window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
+fn render_icons(w: &Workspace, ix: usize, room: Pixels, window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
     let p = palette(cx);
     let tab = w.panes[ix].tab();
     let count = w.rows_for(tab).len();
@@ -922,7 +1118,8 @@ fn render_icons(w: &Workspace, ix: usize, window: &mut Window, cx: &mut Context<
     } else {
         let scroll = w.scroll.get(&tab.id).cloned().unwrap_or_default();
         let bar = scrollbar(&scroll, format!("icons-{ix}").into(), cx);
-        div().relative().size_full().child(icon_rows(tab.id, &scroll, row_count, per_row, ix, cx)).children(bar).into_any_element()
+        let rows = icon_rows(tab.id, &scroll, row_count, per_row, ix, cx).pb(room);
+        div().relative().size_full().child(rows).children(bar).into_any_element()
     };
     background_context_menu(v_flex().id(("icons-background", ix)).size_full().child(body), ix, cx)
 }
@@ -934,7 +1131,7 @@ fn icon_rows(
     per_row: usize,
     ix: usize,
     cx: &mut Context<Workspace>,
-) -> impl IntoElement {
+) -> UniformList {
     uniform_list(
         ("icons", tab_id.0),
         row_count,
@@ -1003,7 +1200,7 @@ fn icon_rows(
 /// Miller columns: ancestors on the left, current folder, then the selected subfolder. One menu covers
 /// all columns: on empty space it acts on the current folder, on a row on that row (see
 /// `background_context_menu`); a menu per column or row would not draw once the columns shift.
-fn render_columns(w: &Workspace, ix: usize, window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
+fn render_columns(w: &Workspace, ix: usize, room: Pixels, window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
     let p = palette(cx);
     let tab = w.panes[ix].tab();
     let mut dirs = column_dirs(&tab.location);
@@ -1029,7 +1226,8 @@ fn render_columns(w: &Workspace, ix: usize, window: &mut Window, cx: &mut Contex
         let entries = std::rc::Rc::new(entries);
         let count = entries.len();
         let dir_for_list = dir.clone();
-        let list_id = SharedString::from(format!("col-{ix}-{}", dir.display()));
+        // Keyed by tab, not pane: Swap Panes keeps each column's scroll offset.
+        let list_id = SharedString::from(format!("col-{}-{}", tab.id.0, dir.display()));
         // Columns have no tab-owned handle; the window keeps one per column list, as the list kept its own offset.
         let scroll = window
             .use_keyed_state(SharedString::from(format!("{list_id}-scroll")), cx, |_, _| UniformListScrollHandle::new())
@@ -1100,7 +1298,8 @@ fn render_columns(w: &Workspace, ix: usize, window: &mut Window, cx: &mut Contex
                     }),
                 )
                 .track_scroll(&scroll)
-                .size_full(),
+                .size_full()
+                .pb(room),
             )
             .children(bar)
     }));

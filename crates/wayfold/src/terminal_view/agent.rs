@@ -1,5 +1,5 @@
 //! Agent awareness in the terminal panel (spec 08 T5, design "T4 design"): polls each session for
-//! a coding agent, and renders the status row, the tab badges and the status-bar badge.
+//! a coding agent, and renders the status row, the tab badges and the key-bar badge.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -8,8 +8,8 @@ use super::{TerminalPanel, TerminalPanelEvent};
 use crate::app::settings_model::Settings;
 use crate::ui::browser::icon;
 use crate::ui::theme::{NARROW_W, Palette, STATUS_H, palette};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Icon, Sizable as _, h_flex};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use wayfold_core::pool;
@@ -87,9 +87,22 @@ pub(crate) fn agent_look(state: &AgentState, now: Instant) -> AgentLook {
 
 /// The pill as a phrase inside a sentence: `working 40 percent`, `waiting for permission`.
 fn spoken(pill: &str) -> String {
-    let text = pill.replace('%', " percent").replace(" ·", ",");
+    lower_first(&pill.replace('%', " percent").replace(" ·", ","))
+}
+
+fn lower_first(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map(|first| first.to_lowercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// The activity card's agent line (RD-10), e.g. `Claude Code: working 40% in shop`.
+fn activity_text(state: &AgentState, look: &AgentLook) -> String {
+    let mut text = format!("{}: {}", state.name, lower_first(&look.pill));
+    let shown = state.cwd.as_deref().map(crate::demo::shown_path);
+    if let Some(folder) = shown.as_deref().map(std::path::Path::new).and_then(std::path::Path::file_name) {
+        text.push_str(&format!(" in {}", folder.to_string_lossy()));
+    }
+    text
 }
 
 /// The row's text after the name: the question while waiting, else the agent's own task; `None`
@@ -159,25 +172,30 @@ pub(crate) fn session_label(number: usize, state: Option<&AgentState>, now: Inst
     }
 }
 
-/// The hidden panel's hint on the status-bar Terminal button: the most urgent session's state.
+/// The hidden panel's hint on the key-bar Terminal key and the activity card's agent line: the most
+/// urgent session's state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StatusBadge {
-    pub(crate) text: &'static str,
+    /// The Terminal key's hint; `None` for Ready and Running, which the key does not report (T4 answer 6).
+    pub(crate) text: Option<&'static str>,
     pub(crate) look: AgentLook,
+    /// Agent, state and folder, e.g. `Claude Code: working in shop`.
+    pub(crate) activity: String,
 }
 
-/// Waiting > error > finished > working; nothing for Ready or Running (T4 answer 6).
+/// Waiting > error > finished > working > Ready or Running; `None` without an agent.
 pub(crate) fn status_badge<'a>(states: impl Iterator<Item = &'a AgentState>, now: Instant) -> Option<StatusBadge> {
     states
-        .filter_map(|state| {
+        .map(|state| {
             let (rank, text) = match state.status {
-                AgentActivity::Waiting(_) => (3, "Agent waiting"),
-                AgentActivity::Error => (2, "Agent error"),
-                AgentActivity::Finished => (1, "Agent finished"),
-                AgentActivity::Working => (0, "Agent working"),
-                AgentActivity::Running | AgentActivity::Ready => return None,
+                AgentActivity::Waiting(_) => (4, Some("Agent waiting")),
+                AgentActivity::Error => (3, Some("Agent error")),
+                AgentActivity::Finished => (2, Some("Agent finished")),
+                AgentActivity::Working => (1, Some("Agent working")),
+                AgentActivity::Running | AgentActivity::Ready => (0, None),
             };
-            Some((rank, StatusBadge { text, look: agent_look(state, now) }))
+            let look = agent_look(state, now);
+            (rank, StatusBadge { text, activity: activity_text(state, &look), look })
         })
         .max_by_key(|(rank, _)| *rank)
         .map(|(_, badge)| badge)
@@ -209,6 +227,21 @@ impl RenderOnce for SpinningIcon {
             .text_color(self.color.unwrap_or(window.text_style().color))
             .with_timed_transformation(TimedTransformation::rotation(SPIN, Transformation::default()))
     }
+}
+
+/// An 8 px filled circle; the app has no filled-dot icon.
+const DOT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><circle cx="4" cy="4" r="4"/></svg>"#;
+/// One pulse of the working dot, there and back (the prototype's 1.2 s).
+const PULSE: Duration = Duration::from_millis(1200);
+
+/// The card's state dot. While the agent works it pulses in the scene like the spinner (no view
+/// re-renders); GPUI draws it still when the user reduces motion.
+fn state_dot(color: Hsla, pulsing: bool) -> Svg {
+    let dot = svg().data(DOT_SVG).flex_none().size(px(8.)).text_color(color);
+    if !pulsing {
+        return dot;
+    }
+    dot.with_timed_transformation(TimedTransformation::new(PULSE).to(Transformation::alpha(0.35)).alternate())
 }
 
 /// What the row drops on a narrow window, in this order: the chip's prefix, the chip, the name.
@@ -322,7 +355,7 @@ impl TerminalPanel {
         cx.emit(TerminalPanelEvent::AgentFolder(cwd));
     }
 
-    /// Tells the Workspace when the status-bar badge changes; it shows it while the panel is hidden.
+    /// Tells the Workspace when the key-bar badge changes; it shows it while the panel is hidden.
     pub(super) fn update_status_badge(&mut self, cx: &mut Context<Self>) {
         let badge = status_badge(self.tabs.iter().filter_map(|tab| tab.agent.state()), cx.background_executor().now());
         if badge != self.status_badge {
@@ -336,7 +369,8 @@ impl TerminalPanel {
         self.tabs.get(self.active).is_some_and(|tab| tab.agent.state().is_some())
     }
 
-    /// The active session's status row, or nothing while no agent runs there (the header is unchanged).
+    /// The active session's status card on top of the terminal (RD-12), or nothing while no agent runs
+    /// there (the header is unchanged).
     pub(super) fn render_agent_row(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let row = self.tabs.get(self.active).and_then(|tab| tab.agent_row.clone());
         let Some(row) = row else {
@@ -353,7 +387,7 @@ impl TerminalPanel {
             let full = crate::demo::shown_path(&folder);
             let shown = cut_start(&full, CHIP_PATH_CHARS);
             Button::new("terminal-agent-folder")
-                .ghost()
+                .outline()
                 .small()
                 .label(if chip_prefix { format!("Agent in {shown}") } else { shown })
                 .text_color(p.muted)
@@ -371,21 +405,33 @@ impl TerminalPanel {
                 .child(format!("· {task}"))
                 .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
         });
+        let line = h_flex()
+            .min_h(px(STATUS_H - 8.))
+            .gap_2()
+            .child(state_dot(tone, row.look.spinning))
+            .when(name, |line| line.child(div().flex_none().font_weight(FontWeight::BOLD).child(row.name)))
+            .children(task)
+            .child(div().flex_1())
+            .children(folder_chip)
+            // The pill's icon stays still: the dot is the card's one motion.
+            .child(h_flex().flex_none().gap_1().text_color(tone).child(icon(row.look.icon).size(px(14.))).child(row.look.pill.clone()));
         Some(
-            h_flex()
+            v_flex()
                 .id("terminal-agent-row")
                 .debug_selector(|| "terminal-agent-row".into())
                 .role(Role::Status)
                 .aria_label(SharedString::from(row.label.clone()))
                 .track_focus(&self.agent_row_focus)
-                .relative()
                 .flex_none()
-                .min_h(px(STATUS_H))
-                .px_2()
-                .gap_2()
+                .m(px(10.))
+                .px_3()
+                .py_1()
+                .gap_1()
+                .rounded_lg()
                 .bg(p.panel)
-                .border_b_1()
+                .border_1()
                 .border_color(p.line)
+                .shadow_sm()
                 .text_xs()
                 .text_color(p.text)
                 .on_click(cx.listener(|this, _, window, cx| this.focus_handle.focus(window, cx)))
@@ -395,15 +441,15 @@ impl TerminalPanel {
                         cx.stop_propagation();
                     }
                 }))
-                .when(name, |row_el| row_el.child(div().flex_none().font_weight(FontWeight::BOLD).child(row.name)))
-                .children(task)
-                .child(div().flex_1())
-                .children(folder_chip)
-                .child(h_flex().flex_none().gap_1().text_color(tone).child(state_icon(&row.look, Some(tone))).child(row.look.pill.clone()))
-                .when_some(row.progress, |row_el, progress| {
-                    row_el
-                        .child(div().absolute().left_0().bottom_0().w_full().h(px(2.)).bg(p.line))
-                        .child(div().absolute().left_0().bottom_0().h(px(2.)).w(relative(f32::from(progress) / 100.)).bg(p.accent))
+                .child(line)
+                .when_some(row.progress, |card, progress| {
+                    card.child(
+                        div()
+                            .h(px(2.))
+                            .rounded_full()
+                            .bg(p.line)
+                            .child(div().h_full().rounded_full().w(relative(f32::from(progress) / 100.)).bg(p.accent)),
+                    )
                 }),
         )
     }
@@ -533,10 +579,12 @@ mod tests {
     }
 
     #[test]
-    fn the_status_badge_shows_the_most_urgent_session_and_nothing_for_ready_or_running() {
+    fn the_status_badge_shows_the_most_urgent_session_and_no_key_hint_for_ready_or_running() {
         let now = Instant::now();
-        let badge = |states: &[AgentState]| status_badge(states.iter(), now).map(|b| b.text);
-        assert_eq!(badge(&[state(AgentActivity::Ready), state(AgentActivity::Running)]), None);
+        let badge = |states: &[AgentState]| status_badge(states.iter(), now).and_then(|b| b.text);
+        assert_eq!(badge(&[]), None);
+        let ready = status_badge([state(AgentActivity::Ready), state(AgentActivity::Running)].iter(), now);
+        assert_eq!(ready.map(|b| b.text), Some(None), "the card still shows the agent, the key has no hint");
         assert_eq!(badge(&[state(AgentActivity::Working)]), Some("Agent working"));
         assert_eq!(badge(&[state(AgentActivity::Working), state(AgentActivity::Finished)]), Some("Agent finished"));
         assert_eq!(badge(&[state(AgentActivity::Finished), state(AgentActivity::Error)]), Some("Agent error"));
@@ -544,6 +592,16 @@ mod tests {
             badge(&[state(AgentActivity::Error), state(AgentActivity::Waiting(None)), state(AgentActivity::Working)]),
             Some("Agent waiting")
         );
+    }
+
+    #[test]
+    fn the_badge_activity_names_agent_state_and_folder() {
+        let now = Instant::now();
+        let activity = |state: AgentState| status_badge([state].iter(), now).map(|b| b.activity);
+        let working = AgentState { progress: Some(40), ..state(AgentActivity::Working) };
+        assert_eq!(activity(working).as_deref(), Some("Claude Code: working 40% in shop"));
+        let no_folder = AgentState { cwd: None, ..state(AgentActivity::Finished) };
+        assert_eq!(activity(no_folder).as_deref(), Some("Claude Code: finished"));
     }
 
     #[test]

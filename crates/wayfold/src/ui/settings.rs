@@ -524,6 +524,7 @@ impl Render for SettingsView {
                     .child(
                         v_flex()
                             .id("settings-body")
+                            .debug_selector(|| "settings-body".into())
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.body_scroll)

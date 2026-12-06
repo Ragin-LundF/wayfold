@@ -1,10 +1,12 @@
 //! Shared helpers for headless UI tests: isolated env, the real Workspace in a test window, waits.
 
+use crate::app::settings_model::{Settings, UiSize};
 use crate::ui::workspace::{Start, Workspace};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AppContext as _, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext, VisualTestContext, WindowOptions,
+    AppContext as _, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ScrollDelta, ScrollEvent, TestAppContext,
+    VisualTestContext, WindowOptions, point, px,
 };
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
@@ -151,6 +153,35 @@ pub fn right_click_row(ws: &Entity<Workspace>, cx: &mut VisualTestContext, name:
 }
 
 /// Item of the open menu with this label.
+/// Sets the interface text size as the Appearance segment does and draws a frame.
+pub fn set_ui_size(cx: &mut VisualTestContext, size: UiSize) {
+    cx.update(|window, cx| {
+        Settings::update(cx, |s| s.ui_size = size);
+        crate::ui::theme::apply(cx);
+        window.render_frame(cx);
+    });
+}
+
+/// Scrolls the Settings body (360 pt high) down until the control `id` is visible, so tests can click it.
+pub fn scroll_settings_to(cx: &mut VisualTestContext, id: &'static str) {
+    for _ in 0..30 {
+        let shown = cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.find(id).visible()
+        });
+        if shown {
+            return;
+        }
+        let body = cx.debug_bounds("settings-body").expect("the Settings dialog is open");
+        cx.simulate_event(ScrollEvent {
+            position: body.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-60.))),
+            ..Default::default()
+        });
+    }
+    panic!("{id} never scrolled into view");
+}
+
 pub fn menu_item(cx: &mut VisualTestContext, label: &str) -> Option<ElementSnapshot> {
     cx.update(|window, cx| {
         window.render_frame(cx);

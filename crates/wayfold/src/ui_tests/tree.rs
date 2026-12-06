@@ -162,7 +162,7 @@ fn the_status_count_is_of_the_folders_own_items(cx: &mut TestAppContext) {
     let b_dir = env.work().join("b-dir");
     expand(&ws, cx, &b_dir);
     ws.update(cx, |w, _| w.tab_mut().select_only(&b_dir.join("i.txt")));
-    let info = ws.read_with(cx, |w, _| crate::ui::chrome::status_info(w));
+    let info = ws.read_with(cx, |w, _| crate::ui::chrome::status_info(&crate::ui::chrome::PaneCounts::of(w, w.active_pane)));
     assert!(info.starts_with("4 items · 1 selected"), "{info}");
 }
 

@@ -177,7 +177,7 @@ fn transfer_state(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Transfe
 }
 
 /// A copy of a 1 MiB file that stays `Running` for seconds.
-fn start_slow_copy(env: &Env, ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
+pub(super) fn start_slow_copy(env: &Env, ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
     let source = env.work().join("big.bin");
     std::fs::write(&source, vec![7u8; 1 << 20]).unwrap();
     let out = env.work().join("out");

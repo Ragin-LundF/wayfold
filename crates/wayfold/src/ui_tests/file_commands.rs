@@ -151,6 +151,31 @@ fn u25_batch_rename_previews_blocks_a_collision_applies_and_undoes(cx: &mut Test
 }
 
 #[gpui_kit::test]
+fn rd25_find_ignores_case_until_match_case_is_ticked_by_keyboard(cx: &mut TestAppContext) {
+    let env = Env::new(&["IMG_1.jpg", "img_2.jpg"]);
+    let (ws, cx) = open(cx, &env);
+    keys(&ws, cx, "down shift-down cmd-shift-r");
+    let view = dialog_view(&ws, cx).and_then(|v| v.downcast::<BatchRenameView>().ok()).expect("the dialog shows a BatchRenameView");
+    view.update_in(cx, |v, window, cx| v.set_find_replace("IMG", "pic", window, cx));
+    settle_until(&ws, cx, "both names planned", |cx| planned(&view, cx) == [("pic_1.jpg".into(), None), ("pic_2.jpg".into(), None)]);
+
+    let match_case = cx.update(|window, _| window.find("match-case"));
+    assert_eq!((match_case.label(), match_case.checked()), (Some("Match case"), Some(false)), "off by default, with its name");
+    for _ in 0..10 {
+        if cx.update(|window, _| window.find("match-case").focused()) == Some(true) {
+            break;
+        }
+        cx.update(|window, cx| window.press("tab", cx));
+    }
+    assert_eq!(cx.update(|window, _| window.find("match-case").focused()), Some(true), "Tab reaches Match case");
+    cx.update(|window, cx| window.press("space", cx));
+    settle_until(&ws, cx, "only the same case planned", |cx| {
+        planned(&view, cx) == [("pic_1.jpg".into(), None), ("img_2.jpg".into(), None)]
+    });
+    assert_eq!(cx.update(|window, _| window.find("match-case").checked()), Some(true));
+}
+
+#[gpui_kit::test]
 fn u26_tool_dialogs_open_on_their_action_and_close_without_touching_disk(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt"]);
     let (ws, cx) = open(cx, &env);

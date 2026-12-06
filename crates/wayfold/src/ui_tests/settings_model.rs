@@ -1,7 +1,7 @@
 //! Spec 10 T2: `settings.json` defaults, round trip and the one-time seeding from `prefs.json`.
 
 use super::harness::{Env, open, settle_until};
-use crate::app::settings_model::{Destination, Settings, StartMode, UiSize};
+use crate::app::settings_model::{Accent, Destination, Settings, StartMode, UiSize};
 use gpui_kit::TestAppContext;
 use wayfold_core::fs::SizeBase;
 use wayfold_core::ops::Verify;
@@ -44,6 +44,15 @@ fn fw24_an_unknown_verify_mode_means_off_and_keeps_the_rest_of_the_file() {
     }
     let s: Settings = serde_json::from_str(r#"{"transfer_verify":"checksum"}"#).unwrap();
     assert_eq!(s.transfer_verify, Verify::Checksum);
+}
+
+#[test]
+fn an_unknown_stored_accent_loads_as_blue_and_keeps_the_rest_of_the_file() {
+    let s: Settings = serde_json::from_str(r#"{"light_theme":true,"accent":"teal"}"#).unwrap();
+    assert_eq!(s.accent, Accent::Blue);
+    assert!(s.light_theme);
+    let s: Settings = serde_json::from_str(r#"{"accent":"graphite"}"#).unwrap();
+    assert_eq!(s.accent, Accent::Graphite);
 }
 
 #[test]

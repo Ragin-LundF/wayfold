@@ -24,6 +24,7 @@ pub struct BatchRenameView {
     suffix: Entity<InputState>,
     start: Entity<InputState>,
     regex: bool,
+    match_case: bool,
     sequence: bool,
     case: Option<CaseRule>,
     rows: Vec<RenameRow>,
@@ -62,6 +63,7 @@ impl BatchRenameView {
             suffix,
             start,
             regex: false,
+            match_case: false,
             sequence: false,
             case: None,
             rows: vec![],
@@ -80,6 +82,7 @@ impl BatchRenameView {
             find: v(&self.find),
             replace: v(&self.replace),
             regex: self.regex,
+            match_case: self.match_case,
             prefix: v(&self.prefix),
             suffix: v(&self.suffix),
             sequence: self.sequence.then(|| Sequence {
@@ -194,12 +197,22 @@ impl Render for BatchRenameView {
                     .child(div().flex_1().child(field("Find", Input::new(&self.find))))
                     .child(div().flex_1().child(field("Replace with", Input::new(&self.replace)))),
             )
-            .child(Checkbox::new("regex").label("Use regular expression ($1 in replacement)").checked(self.regex).on_click(cx.listener(
-                |v, c: &bool, _, cx| {
-                    v.regex = *c;
-                    v.replan(cx);
-                },
-            )))
+            .child(
+                h_flex()
+                    .gap_4()
+                    .child(Checkbox::new("regex").label("Use regular expression ($1 in replacement)").checked(self.regex).on_click(
+                        cx.listener(|v, c: &bool, _, cx| {
+                            v.regex = *c;
+                            v.replan(cx);
+                        }),
+                    ))
+                    .child(Checkbox::new("match-case").label("Match case").checked(self.match_case).on_click(cx.listener(
+                        |v, c: &bool, _, cx| {
+                            v.match_case = *c;
+                            v.replan(cx);
+                        },
+                    ))),
+            )
             .child(
                 h_flex()
                     .gap_3()

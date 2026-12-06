@@ -4,8 +4,8 @@
 use crate::app::actions::choose_key_preset;
 use crate::app::keymap::KeymapProblems;
 use crate::app::settings_model::{
-    DEFAULT_TERMINAL_FONT_SIZE, Destination, FolderClick, KeyPreset, MAX_TERMINAL_FONT_SIZE, MIN_TERMINAL_FONT_SIZE, Settings, StartMode,
-    UiSize, app_display_name,
+    Accent, DEFAULT_TERMINAL_FONT_SIZE, Destination, FolderClick, KeyPreset, MAX_TERMINAL_FONT_SIZE, MIN_TERMINAL_FONT_SIZE, Settings,
+    StartMode, UiSize, app_display_name,
 };
 use crate::terminal_view::app_terminal_font;
 use crate::ui::browser::icon;
@@ -16,6 +16,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -47,6 +48,18 @@ const UI_SIZES: [Segment<UiSize>; 3] = [
     ("settings-ui-default", "Default", UiSize::Standard),
     ("settings-ui-large", "Large", UiSize::Large),
 ];
+/// RD-03: System first, then the presets in the order of the spec's table.
+const ACCENTS: [Segment<Accent>; 9] = [
+    ("settings-accent-system", "System", Accent::System),
+    ("settings-accent-blue", "Blue", Accent::Blue),
+    ("settings-accent-purple", "Purple", Accent::Purple),
+    ("settings-accent-pink", "Pink", Accent::Pink),
+    ("settings-accent-red", "Red", Accent::Red),
+    ("settings-accent-orange", "Orange", Accent::Orange),
+    ("settings-accent-yellow", "Yellow", Accent::Yellow),
+    ("settings-accent-green", "Green", Accent::Green),
+    ("settings-accent-graphite", "Graphite", Accent::Graphite),
+];
 const ARCHIVE_DESTINATIONS: [Segment<Destination>; 2] =
     [("settings-archive-same", "Same folder", Destination::SameFolder), ("settings-archive-ask", "Ask each time", Destination::Ask)];
 const EXTRACT_DESTINATIONS: [Segment<Destination>; 2] =
@@ -59,6 +72,7 @@ pub(crate) const LABEL_FOLDER_CLICK: &str = "Right-click on a folder, extra menu
 pub(crate) const LABEL_SIZE_BASE: &str = "File size units";
 pub(crate) const LABEL_VERIFY: &str = "Check copies";
 pub(crate) const LABEL_THEME: &str = "Theme";
+pub(crate) const LABEL_ACCENT: &str = "Highlight color";
 pub(crate) const LABEL_UI_SIZE: &str = "Interface text size";
 pub(crate) const LABEL_TERMINAL_FONT: &str = "Terminal font size";
 pub(crate) const AUTOMATIC_SHELL: &str = "Automatic ($SHELL)";
@@ -66,13 +80,18 @@ pub(crate) const NO_APP: &str = "None";
 pub(crate) const NOT_AN_APP: &str = "Choose an application (.app)";
 pub(crate) const LABEL_KEYMAP: &str = "Keyboard shortcuts";
 pub(crate) const LABEL_KEY_PRESET: &str = "Shortcut preset";
-pub(crate) const COMMANDER_KEYS: &str = "F5 copies and F6 moves to the other pane, F7 makes a new folder, F8 moves to the Trash.";
+pub(crate) const COMMANDER_KEYS: &str =
+    "F5 copies and F6 moves (to the other pane in split view, else Copy to…/Move to…), F7 makes a new folder, F8 moves to the Trash.";
 const LABEL_ARCHIVE_DESTINATION: &str = "Where new archives go";
 const LABEL_EXTRACT_DESTINATION: &str = "Where expanded archives go";
 
 /// The live preview line under the size units (Design T1).
 pub(crate) fn size_example(base: SizeBase) -> String {
     format!("1,500,000 bytes shows as {}", format_size_with(SIZE_EXAMPLE_BYTES, base))
+}
+
+pub(crate) fn label_accent(name: &str, selected: bool) -> String {
+    format!("{LABEL_ACCENT} {name}{}", if selected { ", selected" } else { "" })
 }
 
 pub(crate) fn label_terminal_smaller(size: u8) -> String {
@@ -489,12 +508,83 @@ pub(crate) fn appearance_tab(cx: &App) -> Vec<AnyElement> {
     );
     vec![
         section("Theme", "sun-moon", cx).child(group(LABEL_THEME, theme)).into_any_element(),
+        section(LABEL_ACCENT, "palette", cx)
+            .child(accent_swatches(settings.accent, !settings.light_theme, cx))
+            .child(hint("Marks the selection, the active pane and focus. Light and dark keep their own shade.", cx))
+            .into_any_element(),
         section("Interface text size", "a-large-small", cx)
             .child(group(LABEL_UI_SIZE, ui_size))
             .child(hint("Changes names, menus and labels in every part of WayFold.", cx))
             .into_any_element(),
         terminal_font_section(settings.terminal_font_size(), cx).into_any_element(),
     ]
+}
+
+/// The name of a highlight color as its swatch's tooltip shows it.
+fn accent_name(accent: Accent) -> &'static str {
+    ACCENTS.iter().find(|&&(_, _, a)| a == accent).map_or("", |&(_, name, _)| name)
+}
+
+/// RD-03: one round swatch per highlight color; the chosen one wears a 2-pt ring in the text color.
+/// RD-20: the chosen color's name stands beside the row; System names the macOS color it follows.
+fn accent_swatches(active: Accent, dark: bool, cx: &App) -> impl IntoElement {
+    let p = palette(cx);
+    let size = rems(22. / theme::BASE_FONT_SIZE);
+    let system = theme::resolve_accent(Accent::System, cx);
+    let chosen = SharedString::from(match active {
+        Accent::System => format!("System ({})", accent_name(system)),
+        preset => accent_name(preset).to_owned(),
+    });
+    let swatches = base::RadioGroup::new("settings-accent").axis(Axis::Horizontal).aria_label(LABEL_ACCENT).flex().gap_2().children(
+        ACCENTS.iter().enumerate().map(move |(ix, &(id, name, accent))| {
+            let on = accent == active;
+            let dot = |rgb_value: u32| div().size_full().bg(rgb(rgb_value));
+            // System shows the light and dark shade of the macOS accent side by side; a preset shows the shade of the current mode.
+            let fill = if accent == Accent::System {
+                h_flex()
+                    .size_full()
+                    .child(dot(theme::accent_rgb(system, false)).rounded_l_full())
+                    .child(dot(theme::accent_rgb(system, true)).rounded_r_full())
+            } else {
+                dot(theme::accent_rgb(accent, dark)).rounded_full()
+            };
+            base::Radio::new(id)
+                .checked(on)
+                .set_position(ix + 1, ACCENTS.len())
+                .accessibility_label(label_accent(name, on))
+                .tooltip(move |window, cx| Tooltip::new(name).build(window, cx))
+                .size(size)
+                .p(px(2.))
+                .rounded_full()
+                .border_2()
+                .border_color(if on { p.text } else { transparent_black() })
+                .cursor_pointer()
+                .focus_visible(|s| {
+                    s.shadow(vec![BoxShadow {
+                        color: p.accent,
+                        offset: point(px(0.), px(0.)),
+                        blur_radius: px(0.),
+                        spread_radius: px(2.),
+                        inset: false,
+                    }])
+                })
+                .on_change(move |_, _, _, cx| {
+                    Settings::update(cx, |s| s.accent = accent);
+                    theme::apply(cx);
+                })
+                .child(fill)
+        }),
+    );
+    h_flex().gap_3().items_center().child(swatches).child(
+        div()
+            .id("settings-accent-name")
+            .test_support()
+            .role(Role::Label)
+            .aria_label(chosen.clone())
+            .text_sm()
+            .text_color(p.muted)
+            .child(chosen),
+    )
 }
 
 fn set_terminal_font_size(size: u8, cx: &mut App) {

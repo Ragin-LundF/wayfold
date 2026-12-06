@@ -140,6 +140,8 @@ fn to_mount(m: DemoMount, dir: &Path) -> Mount {
         local: m.local,
         user_visible: true,
         ejectable: !m.local || m.ejectable,
+        free: None,
+        total: None,
     }
 }
 

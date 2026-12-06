@@ -1,14 +1,17 @@
 //! FW-26: the Commander preset adds F5-F8 over the defaults; the first start offers it once.
+//! RD-13/RD-Q5: in a single pane F5/F6 open Copy to… / Move or Copy to….
 
-use super::harness::{Env, dialog_open, keys, open, settle, settle_until};
+use super::harness::{Env, dialog_open, keys, open, scroll_settings_to, settle, settle_until};
 use super::keymap::record_actions;
-use crate::app::actions::{CopyToOtherPane, NewFolder, OpenSettings, SelectNext, ToggleSplit, TrashItems, choose_key_preset};
+use crate::app::actions::{
+    CopyTo, CopyToOtherPane, MoveOrCopyTo, NewFolder, OpenSettings, SelectNext, ToggleSplit, TrashItems, choose_key_preset,
+};
 use crate::app::settings_model::{KeyPreset, Settings};
 use crate::ui::shortcuts::offer_key_preset;
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{Action as _, Entity, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px};
+use gpui_kit::{Action as _, Entity, TestAppContext, VisualTestContext};
 use wayfold_core::storage;
 
 fn offer(cx: &mut VisualTestContext) {
@@ -108,11 +111,12 @@ fn fw26_an_existing_settings_file_means_an_existing_user_who_is_not_asked(cx: &m
 }
 
 #[gpui_kit::test]
-fn fw26_commander_f5_copies_only_in_split_view_and_f8_trashes(cx: &mut TestAppContext) {
+fn fw26_commander_f5_f6_open_the_dialogs_in_a_single_pane_and_f5_f8_copy_and_trash_in_split_view(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt"]);
     let (ws, vcx) = open(cx, &env);
     vcx.update(|_, cx| choose_key_preset(KeyPreset::Commander, cx));
-    assert!(run_in_list(&ws, vcx, "f5").is_empty(), "no other pane: F5 runs nothing");
+    assert_eq!(run_in_list(&ws, vcx, "f5"), [CopyTo.name()]);
+    assert_eq!(run_in_list(&ws, vcx, "f6"), [MoveOrCopyTo.name()]);
 
     vcx.dispatch_action(ToggleSplit);
     settle(&ws, vcx);
@@ -121,16 +125,33 @@ fn fw26_commander_f5_copies_only_in_split_view_and_f8_trashes(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn rd13_commander_f5_in_a_single_pane_opens_the_dialog_in_copy_mode(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt", "b.txt"]);
+    let dest = env.root.join("f5-dest");
+    std::fs::create_dir(&dest).unwrap();
+    let (ws, vcx) = open(cx, &env);
+    // Visit the destination once so the dialog lists it.
+    ws.update(vcx, |w, cx| w.navigate(dest.clone(), cx));
+    ws.update(vcx, |w, cx| w.navigate(env.work(), cx));
+    settle(&ws, vcx);
+    vcx.update(|_, cx| choose_key_preset(KeyPreset::Commander, cx));
+    ws.update_in(vcx, |w, window, cx| w.focus_browser(window, cx));
+
+    keys(&ws, vcx, "down f5");
+    assert!(dialog_open(vcx), "F5 opens the dialog");
+    keys(&ws, vcx, "enter");
+
+    settle_until(&ws, vcx, "file copied", |_| dest.join("a.txt").exists());
+    assert!(env.work().join("a.txt").exists(), "Return in Copy to… keeps the source");
+}
+
+#[gpui_kit::test]
 fn fw26_the_settings_switch_to_commander_binds_f7(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt"]);
     let (ws, vcx) = open(cx, &env);
     vcx.dispatch_action(OpenSettings);
-    // The key preset is the last section of the General tab, below the fold of the test window.
-    let over_general = vcx.update(|window, cx| {
-        window.render_frame(cx);
-        window.find("settings-network-devices").bounds().center()
-    });
-    vcx.simulate_event(ScrollEvent { position: over_general, delta: ScrollDelta::Pixels(point(px(0.), px(-2000.))), ..Default::default() });
+    // The key preset is the last section of the General tab, below the fold.
+    scroll_settings_to(vcx, "settings-keys-commander");
     vcx.update(|window, cx| window.click("settings-keys-commander", cx));
     settle(&ws, vcx);
     assert_eq!(preset(vcx), KeyPreset::Commander);

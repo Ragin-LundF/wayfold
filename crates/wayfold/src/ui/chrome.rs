@@ -1,15 +1,15 @@
-//! Window chrome: toolbar, sidebar, status bar, optional panels and the overall layout.
+//! Window chrome: toolbar, sidebar, key bar, optional panels and the overall layout.
 
 use crate::app::actions::*;
 use crate::app::settings_model::{Settings, SidebarSection};
 use crate::app::state::*;
 use crate::ui::browser::{DragPreview, icon, render_pane, scrollbar};
 use crate::ui::pane_resize::{HANDLE_HALF, PaneDrag, resize_handle};
-use crate::ui::shortcuts::with_key_badge;
-use crate::ui::theme::{NARROW_W, Palette, STATUS_BAR_H, STATUS_H, TOOLBAR_H, palette};
+use crate::ui::shortcuts::{key_for, key_in, key_in_workspace, with_key_badge};
+use crate::ui::theme::{BASE_FONT_SIZE, NARROW_W, Palette, STATUS_BAR_H, STATUS_H, STRIP_W, TOOLBAR_H, palette};
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::Input;
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::component::{h_flex, v_flex};
@@ -25,7 +25,10 @@ pub fn render_workspace(w: &mut Workspace, window: &mut Window, cx: &mut Context
     let viewport = window.viewport_size();
     let (viewport_w, viewport_h) = (viewport.width.to_f64() as f32, viewport.height.to_f64() as f32);
     let narrow = viewport_w <= NARROW_W;
+    // Key labels need room in proportion to the text size (RD-23): at 125 % they go below 1125 pt.
+    let keys_narrow = viewport_w <= NARROW_W * window.rem_size().to_f64() as f32 / BASE_FONT_SIZE;
     let sidebar_w = w.sidebar_width(viewport_w);
+    let shown = !w.prefs.sidebar_hidden;
 
     let mut main = v_flex().flex_1().min_w_0().h_full().child(render_browsers(w, viewport_w, window, cx));
     if w.terminal_open
@@ -70,7 +73,7 @@ pub fn render_workspace(w: &mut Workspace, window: &mut Window, cx: &mut Context
                 .flex_1()
                 .min_h_0()
                 .relative()
-                .child(render_sidebar(w, sidebar_w, window, cx))
+                .when(shown, |d| d.child(render_sidebar(w, sidebar_w, window, cx)))
                 .child(main)
                 .when_some(preview, |d, pv| {
                     let pane = div().w(px(preview_w)).h_full().child(pv).child(resize_handle(PaneDrag::Preview, cx).left_0());
@@ -82,7 +85,7 @@ pub fn render_workspace(w: &mut Workspace, window: &mut Window, cx: &mut Context
                     }
                 })
                 // Narrow windows keep the slim sidebar. Placed after `main`, so the handle is on top of it.
-                .when(!narrow, |d| d.child(resize_handle(PaneDrag::Sidebar, cx).left(px(sidebar_w - HANDLE_HALF))))
+                .when(shown && !narrow, |d| d.child(resize_handle(PaneDrag::Sidebar, cx).left(px(sidebar_w - HANDLE_HALF))))
                 // The preview is the row's last child, so its width is the distance to the row's right edge.
                 .on_drag_move(cx.listener(|w, ev: &DragMoveEvent<PaneDrag>, window, cx| {
                     let viewport = window.viewport_size();
@@ -99,27 +102,30 @@ pub fn render_workspace(w: &mut Workspace, window: &mut Window, cx: &mut Context
                     }
                 })),
         )
-        .child(render_status(w, cx));
+        .child(render_key_bar(w, keys_narrow, window, cx));
     let root = w.register_actions(root, cx);
     let root = w.register_file_actions(root, cx);
     w.register_saved_workspace_actions(root, cx)
 }
 
-/// Browser panes side by side; in Split view the first takes `split_ratio` of the area.
-fn render_browsers(w: &mut Workspace, viewport_w: f32, window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
+/// Browser panes side by side; in Split view the first takes `split_ratio` of the area beside the
+/// action strip (RD-16), with the split's resize handle centred on the strip's left edge.
+fn render_browsers(w: &Workspace, viewport_w: f32, window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
     let browsers = h_flex().flex_1().min_h_0().relative();
+    let counts: Vec<PaneCounts> = (0..w.panes.len()).map(|ix| PaneCounts::of(w, ix)).collect();
     if w.panes.len() < 2 {
-        return browsers.child(render_pane(w, 0, window, cx));
+        return browsers.child(render_pane(w, 0, &counts[0], window, cx));
     }
-    let ratio = w.split_ratio(viewport_w);
+    let first_w = w.pane_width(0, viewport_w);
     browsers
-        .child(h_flex().h_full().min_w_0().flex_none().w(relative(ratio)).child(render_pane(w, 0, window, cx)))
-        .children((1..w.panes.len()).map(|ix| render_pane(w, ix, window, cx).into_any_element()))
-        .child(resize_handle(PaneDrag::Split, cx).left(relative(ratio)))
+        .child(h_flex().h_full().min_w_0().flex_none().w(px(first_w)).child(render_pane(w, 0, &counts[0], window, cx)))
+        .child(crate::ui::strip::render(w, &counts[w.active_pane], window, cx))
+        .children((1..w.panes.len()).map(|ix| render_pane(w, ix, &counts[ix], window, cx).into_any_element()))
+        .child(resize_handle(PaneDrag::Split, cx).left(px(first_w - HANDLE_HALF)))
         .on_drag_move(cx.listener(|w, ev: &DragMoveEvent<PaneDrag>, _, cx| {
             if *ev.drag(cx) == PaneDrag::Split {
-                let area = ev.bounds.size.width.to_f64() as f32;
-                let ratio = ((ev.event.position.x - ev.bounds.left()).to_f64() as f32 - HANDLE_HALF) / area;
+                let area = ev.bounds.size.width.to_f64() as f32 - STRIP_W;
+                let ratio = (ev.event.position.x - ev.bounds.left()).to_f64() as f32 / area;
                 w.resize_split(ratio, area, cx);
             }
         }))
@@ -130,44 +136,24 @@ fn bottom_pane(height: f32, content: AnyElement, kind: PaneDrag, p: &Palette, cx
     div().relative().h(px(height)).flex_none().border_t_1().border_color(p.line).child(content).child(resize_handle(kind, cx).top_0())
 }
 
-fn tool_button(id: &'static str, ico: &'static str, tip: &'static str) -> Button {
-    Button::new(id).ghost().small().icon(icon(ico)).tooltip(tip)
+/// An icon button whose tooltip carries the action's current key, if any.
+pub(crate) fn tool_button(id: &'static str, ico: &'static str, label: &'static str, action: &dyn Action, cx: &App) -> Button {
+    let tip = key_for(action, cx).map_or_else(|| label.to_owned(), |key| format!("{label} {}", Kbd::format(&key)));
+    Button::new(id).ghost().small().icon(icon(ico)).accessibility_label(label).tooltip(tip)
 }
 
+/// The title bar (RD-11): sidebar button, Back/Forward, Refresh (RD-Q12) and the workspace switcher on
+/// the left, the ⌘K field in the middle. Up and Search live in the menus, keys and the palette (RD-Q3).
 fn render_toolbar(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let p = palette(cx);
     let tab = w.tab();
-    let (can_back, can_fwd, can_up) = (!tab.back.is_empty(), !tab.forward.is_empty(), tab.location.parent().is_some());
-    let view = tab.view;
-    let split = w.panes.len() > 1;
-    let path_field: AnyElement = if w.path_editing {
-        div()
-            .key_context(PATH_INPUT)
-            .on_action(cx.listener(|w, _: &CompletePath, window, cx| w.complete_path(window, cx)))
-            .child(Input::new(&w.path_input).small().cleanable(false).list(&w.path_list))
-            .into_any_element()
-    } else {
-        div()
-            .id("path-display")
-            .role(Role::Button)
-            .aria_label(SharedString::from(format!("Current folder {}, click to edit path", tab.location.display())))
-            .flex_1()
-            .h(px(28.))
-            .px_2()
-            .flex()
-            .items_center()
-            .rounded_md()
-            .border_1()
-            .border_color(p.line)
-            .bg(p.control)
-            .text_sm()
-            .truncate()
-            .cursor_text()
-            .child(SharedString::from(crate::demo::shown_path(&tab.location)))
-            .on_click(cx.listener(|w, _, window, cx| w.start_path_edit(window, cx)))
-            .into_any_element()
-    };
+    let (can_back, can_fwd) = (tab.overview || !tab.back.is_empty(), !tab.forward.is_empty());
+    let sidebar_shown = !w.prefs.sidebar_hidden;
+    let command = with_key_badge(command_field(&p, cx), "command-field", &OpenCommandPalette, w, cx);
     h_flex()
+        .id("title-bar")
+        .role(Role::Toolbar)
+        .aria_label("Title bar")
         .h(px(TOOLBAR_H))
         .flex_none()
         .px_3()
@@ -176,7 +162,17 @@ fn render_toolbar(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElemen
         .border_b_1()
         .border_color(p.line)
         .child(with_key_badge(
-            tool_button("back", "chevron-left", "Back (⌘[)")
+            tool_button("sidebar-toggle", "panel-left", "Sidebar", &ToggleSidebar, cx)
+                .selected(sidebar_shown)
+                .toggled(sidebar_shown)
+                .on_click(|_, w, cx| w.dispatch_action(Box::new(ToggleSidebar), cx)),
+            "sidebar-toggle",
+            &ToggleSidebar,
+            w,
+            cx,
+        ))
+        .child(with_key_badge(
+            tool_button("back", "chevron-left", "Back", &GoBack, cx)
                 .disabled(!can_back)
                 .on_click(|_, w, cx| w.dispatch_action(Box::new(GoBack), cx)),
             "back",
@@ -185,7 +181,7 @@ fn render_toolbar(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElemen
             cx,
         ))
         .child(with_key_badge(
-            tool_button("fwd", "chevron-right", "Forward (⌘])")
+            tool_button("fwd", "chevron-right", "Forward", &GoForward, cx)
                 .disabled(!can_fwd)
                 .on_click(|_, w, cx| w.dispatch_action(Box::new(GoForward), cx)),
             "fwd",
@@ -194,119 +190,76 @@ fn render_toolbar(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElemen
             cx,
         ))
         .child(with_key_badge(
-            tool_button("up", "arrow-up", "Enclosing folder (⌘↑)")
-                .disabled(!can_up)
-                .on_click(|_, w, cx| w.dispatch_action(Box::new(GoUp), cx)),
-            "up",
-            &GoUp,
-            w,
-            cx,
-        ))
-        .child(with_key_badge(
-            tool_button("refresh", "refresh-cw", "Refresh (⌘R)").on_click(|_, w, cx| w.dispatch_action(Box::new(Refresh), cx)),
+            tool_button("refresh", "refresh-cw", "Refresh", &Refresh, cx).on_click(|_, w, cx| w.dispatch_action(Box::new(Refresh), cx)),
             "refresh",
             &Refresh,
             w,
             cx,
         ))
-        .child(div().flex_1().min_w(px(90.)).mx_2().child(path_field))
-        .child(with_key_badge(
-            Button::new("search")
-                .ghost()
-                .small()
-                .icon(icon("search"))
-                .label("Search")
-                .tooltip("Search (⌘F)")
-                .on_click(|_, w, cx| w.dispatch_action(Box::new(Search), cx)),
-            "search",
-            &Search,
-            w,
-            cx,
-        ))
-        .child(
-            Button::new("view")
-                .ghost()
-                .small()
-                .icon(icon(match view {
-                    ViewMode::List => "list",
-                    ViewMode::Icons => "layout-grid",
-                    ViewMode::Columns => "columns-3",
-                }))
-                .label("View")
-                .tooltip("View options")
-                .dropdown_menu({
-                    let f = w.filters;
-                    let group = tab.sort.group_kind;
-                    let folders_first = w.prefs.folders_first;
-                    let ext = w.prefs.show_extensions;
-                    let (cs, ck, cm) = (w.column_visible("Size"), w.column_visible("Kind"), w.column_visible("Modified"));
-                    let all_sizes = w.all_sizes_on(&tab.location);
-                    let flat_on = w.search.flat_view_for(tab.id);
-                    move |menu, _, _| {
-                        menu.menu_with_check("as Icons  ⌘1", view == ViewMode::Icons, Box::new(ViewIcons))
-                            .menu_with_check("as List  ⌘2", view == ViewMode::List, Box::new(ViewList))
-                            .menu_with_check("as Columns  ⌘3", view == ViewMode::Columns, Box::new(ViewColumns))
-                            .separator()
-                            .menu("Sort by Name", Box::new(SortByName))
-                            .menu("Sort by Size", Box::new(SortBySize))
-                            .menu("Sort by Kind", Box::new(SortByKind))
-                            .menu("Sort by Date Modified", Box::new(SortByModified))
-                            .menu_with_check("Group by kind", group, Box::new(ToggleGroupByKind))
-                            .menu_with_check("Folders first", folders_first, Box::new(ToggleFoldersFirst))
-                            .separator()
-                            .menu_with_check("Hidden files", f.show_hidden, Box::new(ToggleHidden))
-                            .menu_with_check("System files", f.show_system, Box::new(ToggleSystem))
-                            .menu_with_check("File extensions", ext, Box::new(ToggleExtensions))
-                            .separator()
-                            .menu_with_check("Size column", cs, Box::new(ToggleSizeColumn))
-                            .menu_with_check("Kind column", ck, Box::new(ToggleKindColumn))
-                            .menu_with_check("Modified column", cm, Box::new(ToggleModifiedColumn))
-                            .separator()
-                            .menu_with_check("Calculate all sizes", all_sizes, Box::new(ToggleAllSizes))
-                            .menu_with_check("Flat view", flat_on, Box::new(ToggleFlatView))
-                    }
-                }),
-        )
-        .child(with_key_badge(
-            Button::new("split")
-                .ghost()
-                .small()
-                .icon(icon("columns-2"))
-                .label("Split")
-                .selected(split)
-                .tooltip("Split view (⌘⇧D)")
-                .on_click(|_, w, cx| w.dispatch_action(Box::new(ToggleSplit), cx)),
-            "split",
-            &ToggleSplit,
-            w,
-            cx,
-        ))
-        .child(with_key_badge(more_button(), "more", &OpenCommandPalette, w, cx))
-        .children(crate::ui::transfers::render_status_icon(w, cx))
+        .child(with_key_badge(workspace_switcher(w, cx), "workspace-switcher", &SwitchWorkspace, w, cx))
+        .child(div().flex_1())
+        // Shrinks from 360 to 160 px so the title bar fits the 760 px minimum window width.
+        .child(div().flex_1().min_w(px(160.)).max_w(px(360.)).child(command))
+        .child(div().flex_1())
 }
 
-fn more_button() -> impl IntoElement {
-    tool_button("more", "ellipsis", "More commands (⌘K)").dropdown_menu(|menu, _, _| {
-        menu.menu("Command Palette…", Box::new(OpenCommandPalette))
-            .separator()
-            .menu("Add to Favorites", Box::new(AddFavorite))
-            .menu("Tags…", Box::new(EditTags))
-            .separator()
-            .menu("Copy", Box::new(CopyItems))
-            .menu("Cut", Box::new(CutItems))
-            .menu("Paste", Box::new(PasteItems))
-            .separator()
-            .menu("Batch Rename…", Box::new(BatchRename))
-            .menu("Open With…", Box::new(OpenWith))
-            .menu("Preview", Box::new(TogglePreview))
-            .separator()
-            .menu("Compare Folders…", Box::new(CompareFolders))
-            .menu("Analyze Disk Usage…", Box::new(AnalyzeDiskUsage))
-            .menu("Create Archive…", Box::new(CreateArchive))
-            .menu("Extract Archive…", Box::new(ExtractArchive))
-            .separator()
-            .menu("Connect to Server…", Box::new(ConnectToServer))
-    })
+/// The current workspace's name (RD-Q7) with a menu: the saved workspaces (a click switches), then
+/// Save, Rename and Delete. The list is read when the menu opens, so other windows' saves show.
+fn workspace_switcher(w: &Workspace, cx: &Context<Workspace>) -> impl IntoElement + use<> {
+    let name = w.current_workspace.clone();
+    let label = name.clone().unwrap_or_else(|| "Workspaces".into());
+    let ws = cx.entity().downgrade();
+    Button::new("workspace-switcher")
+        .ghost()
+        .small()
+        .max_w(px(180.))
+        .label(label)
+        .dropdown_caret(true)
+        .accessibility_label(name.map_or_else(|| "Workspaces".to_owned(), |n| format!("Workspace {n}")))
+        .tooltip("Switch or save a workspace")
+        .dropdown_menu(move |menu, window, cx| {
+            let saved = crate::app::saved_workspace::load_all();
+            let any = !saved.is_empty();
+            // Deferred: the menu is built while the window draws.
+            let (ws_now, names): (_, Vec<String>) = (ws.clone(), saved.iter().map(|s| s.name.clone()).collect());
+            window.defer(cx, move |_, cx| {
+                ws_now.update(cx, |w, cx| w.forget_missing_workspace(&names, cx)).ok();
+            });
+            let menu = saved.into_iter().fold(menu, |menu, s| {
+                let (ws, name) = (ws.clone(), s.name.clone());
+                menu.item(PopupMenuItem::new(s.name).on_click(move |_, window, cx| {
+                    let (ws, name) = (ws.clone(), name.clone());
+                    // Deferred: the menu hands the focus back first, then the switch focuses the list.
+                    window.defer(cx, move |window, cx| {
+                        ws.update(cx, |w, cx| w.switch_workspace(name, window, cx)).ok();
+                    });
+                }))
+            });
+            let menu = if any { menu.separator() } else { menu };
+            menu.menu("Save Workspace…", Box::new(SaveWorkspace))
+                .menu("Rename…", Box::new(RenameWorkspace))
+                .menu("Delete…", Box::new(DeleteWorkspace))
+        })
+}
+
+/// A field-styled button that opens the command palette.
+fn command_field(p: &Palette, cx: &App) -> Button {
+    const TEXT: &str = "Find a folder, file or command";
+    Button::new("command-field")
+        .outline()
+        .small()
+        .w_full()
+        .accessibility_label(TEXT)
+        .child(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .text_color(p.muted)
+                .child(icon("search").small())
+                .child(div().flex_1().min_w_0().truncate().child(TEXT))
+                .children(key_for(&OpenCommandPalette, cx).map(Kbd::new)),
+        )
+        .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenCommandPalette), cx))
 }
 
 /// Accessible name of a sidebar tag button; `label` is the shown (localized) tag name.
@@ -409,7 +362,8 @@ fn navigate_on_click(path: PathBuf) -> impl Fn(&mut Workspace, &ClickEvent, &mut
 
 fn render_sidebar(w: &Workspace, width: f32, window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
     let p = palette(cx);
-    let loc = w.tab().location.clone();
+    // The Overview's folder is not shown, so no sidebar item marks it.
+    let loc = if w.tab().overview { PathBuf::new() } else { w.tab().location.clone() };
     let recents: Vec<PathBuf> = w.prefs.recents.iter().filter(|r| !w.prefs.favorites.contains(r)).take(5).cloned().collect();
     let settings = cx.global::<Settings>();
     // Recents are still recorded while hidden (T18); an empty RECENT section is not shown at all.
@@ -423,7 +377,15 @@ fn render_sidebar(w: &Workspace, width: f32, window: &mut Window, cx: &mut Conte
         .collect();
 
     let scroll = window.use_keyed_state("sidebar-scroll", cx, |_, _| ScrollHandle::new()).read(cx).clone();
-    let mut sidebar = v_flex().id("sidebar").size_full().px_2().py_1().overflow_y_scroll().track_scroll(&scroll);
+    let mut sidebar = v_flex().id("sidebar").size_full().px_2().pt_1().pb_3().overflow_y_scroll().track_scroll(&scroll).child(
+        sidebar_item("sidebar-overview".into(), icon("layout-grid"), "Overview".into(), w.tab().overview, &p)
+            .test_support()
+            .mt_1()
+            .on_click(cx.listener(|w, _, window, cx| {
+                w.show_overview(cx);
+                w.focus_browser(window, cx);
+            })),
+    );
     for (ix, &(section, collapsed)) in sections.iter().enumerate() {
         let prev = ix.checked_sub(1).map(|i| sections[i].0);
         let next = sections.get(ix + 1).map(|s| s.0);
@@ -444,17 +406,17 @@ fn render_sidebar(w: &Workspace, width: f32, window: &mut Window, cx: &mut Conte
     }
     sidebar = sidebar.child(crate::ui::shelf::render_shelf(window, &p, cx));
     let bar = scrollbar(&scroll, "sidebar-bar".into(), cx);
-    div()
+    v_flex()
         .debug_selector(|| "sidebar-pane".into())
-        .relative()
+        .key_context(SIDEBAR)
         .w(px(width))
         .flex_none()
         .h_full()
         .bg(p.panel)
         .border_r_1()
         .border_color(p.line)
-        .child(sidebar)
-        .children(bar)
+        .child(div().relative().flex_1().min_h_0().child(sidebar).children(bar))
+        .children(crate::ui::transfers::render_activity_card(w, cx))
 }
 
 fn section_items(
@@ -597,39 +559,99 @@ fn tag_items(w: &Workspace, p: &Palette, cx: &mut Context<Workspace>) -> Vec<Any
         .collect()
 }
 
-/// The status bar's left text: item count, then the selection and its size.
-pub(crate) fn status_info(w: &Workspace) -> String {
-    let tree = w.tree_rows_for(w.tab());
-    let top_level = tree.iter().filter(|r| r.depth == 0).count();
-    let rows: Vec<&Entry> = tree.iter().map(|r| r.entry).collect();
-    let sel = w.tab().selected(&rows);
-    let sel_bytes: u64 = sel.iter().filter_map(|e| e.size).sum();
-    // Like Finder, the count is of the folder's own items, not of expanded folders' children.
-    let mut info = format!("{} items", top_level);
-    if !sel.is_empty() {
-        info.push_str(&format!(" · {} selected", sel.len()));
-        if sel_bytes > 0 {
-            info.push_str(&format!(" · {}", format_size(sel_bytes)));
+/// Pane `ix`'s item count and selection, worked out once per frame for its footer and selection bar.
+pub(crate) struct PaneCounts<'a> {
+    /// Like Finder, the folder's own items, not those of expanded folders.
+    items: usize,
+    /// The selected rows that are shown: a selection the filter hides counts as none.
+    pub(crate) selected: Vec<&'a Entry>,
+    pub(crate) bytes: u64,
+}
+
+impl<'a> PaneCounts<'a> {
+    pub(crate) fn of(w: &'a Workspace, ix: usize) -> Self {
+        let tab = w.panes[ix].tab();
+        let tree = w.tree_rows_for(tab);
+        let items = tree.iter().filter(|r| r.depth == 0).count();
+        let rows: Vec<&Entry> = tree.iter().map(|r| r.entry).collect();
+        let selected = tab.selected(&rows);
+        let bytes = selected.iter().filter_map(|e| e.size).sum();
+        Self { items, selected, bytes }
+    }
+}
+
+/// The footer's item count, then the selection and the selection's size.
+pub(crate) fn status_info(counts: &PaneCounts) -> String {
+    let mut info = if counts.items == 1 { "1 item".to_owned() } else { format!("{} items", counts.items) };
+    if !counts.selected.is_empty() {
+        info.push_str(&format!(" · {} selected", counts.selected.len()));
+        if counts.bytes > 0 {
+            info.push_str(&format!(" · {}", format_size(counts.bytes)));
         }
     }
     info
 }
 
-fn render_status(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+/// The key bar (RD-09): view and window keys on the left, then the status text and the Full Disk Access
+/// button; the clipboard chip and, while the sidebar is hidden, the activity chip (RD-10) on the right.
+fn render_key_bar(w: &Workspace, narrow: bool, window: &Window, cx: &mut Context<Workspace>) -> impl IntoElement {
     let p = palette(cx);
-    let info = status_info(w);
+    let split = w.panes.len() > 1;
+    // The keys that work in the active pane's list, where Space previews.
+    let pane = &w.pane_focus[w.active_pane];
+    // `key_in` reads the last frame, which a new list (window open, split, workspace switch) is not in
+    // yet: draw once more. The list is always drawn, so this ends after one frame.
+    if !pane.is_rendered(window) {
+        let ws = cx.entity().downgrade();
+        window.on_next_frame(move |_, cx| {
+            ws.update(cx, |_, cx| cx.notify()).ok();
+        });
+    }
+    let key = |id, label, action: &dyn Action, on| key_button(id, label, key_in(action, pane, window), on, narrow, &p);
+    let preview = key("key-preview", "Preview", &TogglePreview, Some(w.preview_open)).on_click(cx.listener(|w, _, window, cx| {
+        window.dispatch_action(Box::new(TogglePreview), cx);
+        w.focus_browser(window, cx);
+    }));
     h_flex()
-        .debug_selector(|| "status-bar".into())
+        .id("key-bar")
+        .debug_selector(|| "key-bar".into())
+        .role(Role::Toolbar)
+        .aria_label("Keys")
         .h(px(STATUS_BAR_H))
         .flex_none()
         .px_3()
-        .gap_2()
+        .gap_1()
         .text_xs()
         .bg(p.panel)
         .border_t_1()
         .border_color(p.line)
-        .child(div().text_color(p.muted).child(SharedString::from(info)))
-        .when_some(w.status.clone(), |d, s| d.child(div().ml_3().text_color(p.text).truncate().child(s)))
+        .child(preview)
+        .child(key("key-split", "Split", &ToggleSplit, Some(split)).on_click(dispatch(&ToggleSplit)))
+        // Tab switches panes only from the list; the key bar shows a key that works from anywhere.
+        .when(split, |d| {
+            let other = key_in_workspace(&FocusOtherPane, window);
+            d.child(key_button("key-other-pane", "Other pane", other, None, narrow, &p).on_click(dispatch(&FocusOtherPane)))
+        })
+        .child(
+            key("key-terminal", "Terminal", &ToggleTerminal, Some(w.terminal_open))
+                .when_some(
+                    w.terminal_badge.as_ref().filter(|_| !w.terminal_open).and_then(|b| Some((b, b.text?))),
+                    |button, (badge, text)| {
+                        let color = badge.look.tone.color(&p);
+                        button.accessibility_label(format!("Terminal, {text}")).child(
+                            h_flex()
+                                .gap_1()
+                                .text_color(color)
+                                .child(crate::terminal_view::state_icon(&badge.look, Some(color)))
+                                .child(text),
+                        )
+                    },
+                )
+                .on_click(dispatch(&ToggleTerminal)),
+        )
+        .child(key("key-new-folder", "New folder", &NewFolder, None).on_click(dispatch(&NewFolder)))
+        .child(key("key-new-tab", "New tab", &NewTab, None).on_click(dispatch(&NewTab)))
+        .child(div().ml_3().min_w_0().truncate().text_color(p.text).children(w.status.clone()))
         .when(crate::ui::fda::status_offers(w, cx), |d| d.child(crate::ui::fda::grant_button("status-fda").ghost().small().h(px(STATUS_H))))
         .child(div().flex_1())
         .when_some(w.clipboard.as_ref(), |d, c| {
@@ -643,29 +665,25 @@ fn render_status(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement
                     .on_click(cx.listener(|w, _, _, cx| w.clear_clipboard(cx))),
             )
         })
-        .child(with_key_badge(
-            Button::new("term")
-                .ghost()
-                .small()
-                .h(px(STATUS_H))
-                .selected(w.terminal_open)
-                .icon(icon("square-terminal"))
-                .label("Terminal")
-                .tooltip("Toggle terminal (F4)")
-                .when_some(w.terminal_badge.as_ref().filter(|_| !w.terminal_open), |button, badge| {
-                    let color = badge.look.tone.color(&p);
-                    button.accessibility_label(format!("Terminal, {}", badge.text)).child(
-                        h_flex()
-                            .gap_1()
-                            .text_color(color)
-                            .child(crate::terminal_view::state_icon(&badge.look, Some(color)))
-                            .child(badge.text),
-                    )
-                })
-                .on_click(|_, win, cx| win.dispatch_action(Box::new(ToggleTerminal), cx)),
-            "term",
-            &ToggleTerminal,
-            w,
-            cx,
-        ))
+        .children(crate::ui::transfers::render_activity_chip(w, cx))
+}
+
+/// `[key] Label`; the caller adds the click. An unbound key shows the label alone, a narrow window the
+/// key alone. `on` is the pressed state of a toggle key.
+fn key_button(id: &'static str, label: &'static str, key: Option<Keystroke>, on: Option<bool>, narrow: bool, p: &Palette) -> Button {
+    let show_label = !narrow || key.is_none();
+    Button::new(id)
+        .ghost()
+        .small()
+        .h(px(STATUS_H))
+        .accessibility_label(label)
+        .children(key.map(Kbd::new))
+        .when(show_label, |b| b.child(label))
+        .when(!show_label, |b| b.tooltip(label))
+        .when_some(on, |b, on| b.selected(on).toggled(on).when(on, |b| b.text_color(p.accent)))
+}
+
+fn dispatch(action: &dyn Action) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    let action = action.boxed_clone();
+    move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx)
 }

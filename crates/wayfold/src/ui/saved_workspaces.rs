@@ -58,6 +58,9 @@ impl Workspace {
                     format!("Saved workspace “{name}”")
                 }
             });
+            if result.is_ok() {
+                w.current_workspace = Some(name);
+            }
             w.report_workspace_change(result.map(|(done, broken)| (Ok(done), broken)), "save", cx);
         });
         self.ask_name("Save Workspace", "Save", String::new(), on_name, window, cx);
@@ -81,6 +84,9 @@ impl Workspace {
                     None => Err(format!("Workspace “{old}” no longer exists")),
                 }
             });
+            if matches!(result, Ok((Ok(_), _))) && w.current_workspace.as_ref() == Some(&old) {
+                w.current_workspace = Some(to);
+            }
             w.report_workspace_change(result, "rename", cx);
         });
         self.ask_name("Rename Workspace", "Rename", from, on_name, window, cx);
@@ -88,7 +94,19 @@ impl Workspace {
 
     fn delete_workspace(&mut self, name: &str, cx: &mut Context<Self>) {
         let result = update_all(|list| list.retain(|s| s.name != name));
+        if result.is_ok() && self.current_workspace.as_deref() == Some(name) {
+            self.current_workspace = None;
+        }
         self.report_workspace_change(result.map(|((), broken)| (Ok(format!("Deleted workspace “{name}”")), broken)), "delete", cx);
+    }
+
+    /// Forgets the shown workspace name once another window renamed or deleted it; `saved` holds
+    /// the names read when the switcher menu opened.
+    pub(crate) fn forget_missing_workspace(&mut self, saved: &[String], cx: &mut Context<Self>) {
+        if self.current_workspace.as_ref().is_some_and(|name| !saved.contains(name)) {
+            self.current_workspace = None;
+            cx.notify();
+        }
     }
 
     /// One status line for a change: its outcome, or why the list could not be read or written,
@@ -106,7 +124,7 @@ impl Workspace {
 
     /// Replaces this window's tabs with the workspace's, asking first while transfers run. They
     /// keep running either way.
-    fn switch_workspace(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn switch_workspace(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
         let running = self.active_transfer_count();
         if running == 0 {
             return self.apply_workspace(&name, window, cx);
@@ -155,6 +173,7 @@ impl Workspace {
         if open != self.terminal_open {
             self.set_terminal_open(open, start, window, cx);
         }
+        self.current_workspace = Some(name.to_string());
         self.notify_status(format!("Switched to workspace “{name}”"), cx);
     }
 

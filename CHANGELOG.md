@@ -2,6 +2,36 @@
 
 All notable changes to WayFold are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 0.8.0 - 2026-12-06
+
+### Added
+- **Choose your highlight color.** Settings › Appearance › Highlight color offers Blue, Purple, Pink, Red, Orange, Yellow, Green and Graphite, or **System** to follow the accent color set in macOS. It colors the selection, the active pane, focus rings and icons, and stays readable in light and dark mode.
+- **Overview.** ⌘T opens a new tab with your recent folders, files you used in the last 7 days, and your disks with their free space. Click a card to go there. You also find it at the top of the sidebar, in the Go menu and in the command palette. Back returns to the folder you came from.
+- **Actions for the selected items.** When you select something, a bar at the bottom of the pane offers Open, Copy to…, Move to…, Rename (Rename all… for several items), Share and Trash. Each button shows its shortcut.
+- **Buttons between the panes in split view:** Copy and Move to the other pane (the arrows show the direction and how many items go), Compare, Swap and Same (show this folder in the other pane as well). Swap Panes and Show This Folder in Other Pane are also in the View menu and the command palette.
+- **Share** the selected files through the macOS share menu, from the selection bar, the File menu or the command palette.
+- **Copy to…** (File menu and command palette) picks a folder you visited, like Move or Copy to…, but Return copies and ⌥Return moves.
+- **Hide the whole sidebar** with ⌃⌘S, the sidebar button in the toolbar or View › Show/Hide Sidebar.
+- **Each pane shows its own item count, selection size and free space** at its bottom edge.
+- **View › Refresh** in the menu bar.
+- **Minimize the selection bar** with the arrow at its right end, or View › Show/Hide Actions Bar. It shrinks to a small pill with the selection's size and stays small until you bring it back.
+- **Batch rename: Match case.** Tick it to find only the exact spelling.
+
+### Changed
+- **New look.** The toolbar now holds the sidebar button, Back, Forward, Refresh, your saved workspaces and the command field (⌘K). Up, Search and the "⋯" menu left the toolbar; everything they offered is in the menu bar and the command palette.
+- **A key bar replaces the status bar.** It shows Preview, Split, Other pane, Terminal, New folder and New tab with their keys (also your own keys from the Commander preset or `keymap.json`). Click a key to use it. Messages and the clipboard count are shown there too.
+- **Edit the path in the pane itself.** Click next to the folder names above the list, or press ⌘L or ⇧⌘G. Esc cancels.
+- **List, Icons and Columns sit above each pane,** next to a "⋯" button with the sort and display options. Without split view, the tab bar only shows when you have more than one tab.
+- **Copies and the terminal agent now show at the bottom of the sidebar,** with Pause and Cancel for each copy. With the sidebar hidden, a small indicator in the key bar shows them and warns when a copy failed.
+- **The terminal shows the agent's status as a card** above the terminal. The pulsing dot stays still when "Reduce motion" is on in macOS.
+- **Commander keys in a single pane:** F5 opens Copy to… and F6 opens Move to…. In split view they still copy and move to the other pane.
+- **Narrow panes hide the Kind and then the Modified column** instead of cutting off their labels.
+- **Bigger text.** The Default text size is now as large as the old Large, Small is the old Default, and Large is a bit larger again. The view buttons above each pane are bigger too.
+- **Batch rename ignores case when finding text**, also for regular expressions: "IMG" also finds "img". Tick Match case for the old behavior.
+
+### Fixed
+- **The keyboard keeps working after closing the last tab of a pane.** Before, no shortcut worked until you clicked into the window.
+
 ## 0.7.0 - 2026-12-02
 
 ### Changed

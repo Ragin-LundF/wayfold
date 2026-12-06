@@ -1,10 +1,10 @@
 //! FW-20: folders the user visits come back as "Go to folder" results in the ⌘K palette.
 
-use super::harness::{Env, dialog_open, keys, open, settle_until};
+use super::harness::{Env, dialog_open, keys, open, scroll_settings_to, settle_until};
 use crate::ui::folder_history::palette_hits;
 use crate::ui::workspace::Workspace;
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{Entity, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px};
+use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 use std::path::{Path, PathBuf};
 use wayfold_core::frecency::Frecency;
 use wayfold_core::fs::{Mount, use_fixed_mounts};
@@ -75,8 +75,16 @@ fn fw20_a_folder_on_a_mounted_network_share_is_recorded(cx: &mut TestAppContext)
             use_fixed_mounts(None);
         }
     }
-    let mount =
-        |path: PathBuf, local| Mount { path, fs_type: "x".into(), source: String::new(), local, user_visible: true, ejectable: !local };
+    let mount = |path: PathBuf, local| Mount {
+        path,
+        fs_type: "x".into(),
+        source: String::new(),
+        local,
+        user_visible: true,
+        ejectable: !local,
+        free: None,
+        total: None,
+    };
     use_fixed_mounts(Some(vec![mount("/".into(), true), mount(share.clone(), false)]));
     let _reset = KernelMounts;
     let (ws, cx) = open(cx, &env);
@@ -126,11 +134,7 @@ fn fw20_history_is_saved_per_visit_and_on_quit_and_clear_empties_it_on_disk(cx: 
     ws.update(cx, |w, cx| w.navigate(kept.clone(), cx));
     keys(&ws, cx, "cmd-, cmd-1");
     // The button sits below the fold of the General tab.
-    let over_general = cx.update(|window, cx| {
-        window.render_frame(cx);
-        window.find("settings-network-devices").bounds().center()
-    });
-    cx.simulate_event(ScrollEvent { position: over_general, delta: ScrollDelta::Pixels(point(px(0.), px(-200.))), ..Default::default() });
+    scroll_settings_to(cx, "settings-folder-history-clear");
     cx.update(|window, cx| {
         window.render_frame(cx);
         window.click("settings-folder-history-clear", cx);

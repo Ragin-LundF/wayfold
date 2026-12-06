@@ -6,7 +6,7 @@ use std::time::Duration;
 
 fn badges_shown(cx: &mut VisualTestContext) -> bool {
     cx.run_until_parked();
-    let shown = ["key-badge-back", "key-badge-search", "key-badge-term"].map(|selector| cx.debug_bounds(selector).is_some());
+    let shown = ["key-badge-back", "key-badge-sidebar-toggle", "key-badge-fwd"].map(|selector| cx.debug_bounds(selector).is_some());
     assert!(shown.iter().all(|s| *s == shown[0]), "badges only partly shown: {shown:?}");
     shown[0]
 }

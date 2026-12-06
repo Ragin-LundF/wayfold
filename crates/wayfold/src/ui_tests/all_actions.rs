@@ -61,11 +61,14 @@ fn u29_every_bound_action_is_reachable_and_runs_without_a_panic(cx: &mut TestApp
                     local: false,
                     user_visible: true,
                     ejectable: true,
+                    free: None,
+                    total: None,
                 })
             });
         }
-        // Each action starts from the work folder with its first row selected and the browser focused.
+        // Each action starts from the work folder with its first row selected, the browser focused and the sidebar shown.
         ws.update_in(cx, |w, window, cx| {
+            w.update_prefs(cx, |p| p.sidebar_hidden = false);
             w.navigate(work.clone(), cx);
             if let Some(first) = w.rows().first().map(|e| e.path.clone()) {
                 w.tab_mut().select_only(&first);

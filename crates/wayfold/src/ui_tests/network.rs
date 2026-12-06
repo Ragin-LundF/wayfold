@@ -2,7 +2,7 @@
 //! saved), connecting from them, their context menu and the "Show network devices" setting.
 //! Discovery runs on a fake source; connects go to the scripted `platform` test seam.
 
-use super::harness::{Env, keys, open, settle, settle_until};
+use super::harness::{Env, keys, open, scroll_settings_to, settle, settle_until};
 use crate::app::actions::EjectVolume;
 use crate::app::settings_model::Settings;
 use crate::ui::connect::ServerStore;
@@ -39,6 +39,8 @@ fn share(name: &str, source: &str) -> Mount {
         local: false,
         user_visible: true,
         ejectable: true,
+        free: None,
+        total: None,
     }
 }
 
@@ -275,6 +277,7 @@ fn t9_turning_network_devices_off_stops_discovery_and_hides_found_servers_only(c
     assert!(network.running.load(Ordering::SeqCst));
 
     keys(&ws, cx, "cmd-, cmd-1");
+    scroll_settings_to(cx, "settings-network-devices");
     cx.update(|window, cx| window.click("settings-network-devices", cx));
     wait_for_sidebar(&ws, cx, &["office"]);
     assert!(!cx.read(|cx| cx.global::<Settings>().show_network_devices), "the checkbox turns the setting off");
@@ -686,6 +689,8 @@ fn t20_local_volumes_get_an_eject_button_but_the_startup_disk_does_not(cx: &mut 
         local: true,
         user_visible: true,
         ejectable,
+        free: None,
+        total: None,
     };
     ws.update(cx, |w, _| w.volumes.extend([local(stick.clone(), true), local(PathBuf::from("/"), false)]));
 
@@ -710,6 +715,8 @@ fn t20_an_internal_local_volume_has_no_eject_button_and_cmd_e_is_unavailable_the
         local: true,
         user_visible: true,
         ejectable: false,
+        free: None,
+        total: None,
     };
     ws.update(cx, |w, cx| {
         w.volumes.push(internal);

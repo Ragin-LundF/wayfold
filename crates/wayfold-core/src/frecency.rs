@@ -70,6 +70,13 @@ impl Frecency {
         self.ranked_at(query, now_secs())
     }
 
+    /// Every folder, the latest visit first (a later first visit wins a tie within one second).
+    pub fn latest_first(&self) -> Vec<&Path> {
+        let mut visits: Vec<&Visit> = self.visits.iter().rev().collect();
+        visits.sort_by_key(|v| std::cmp::Reverse(v.last));
+        visits.into_iter().map(|v| v.path.as_path()).collect()
+    }
+
     /// Forgets the folder `path`.
     pub fn remove(&mut self, path: &Path) {
         self.visits.retain(|v| v.path != path);
@@ -174,6 +181,17 @@ mod tests {
         visit(&mut h, "rel/dir", 1, NOW);
         visit(&mut h, "/a", 2, NOW);
         assert_eq!(h.visits, [Visit { path: "/a".into(), count: 2, last: NOW }]);
+    }
+
+    #[test]
+    fn latest_first_orders_by_the_last_visit_and_a_later_folder_wins_a_tie() {
+        let mut h = Frecency::default();
+        visit(&mut h, "/revisited", 1, NOW - 2 * DAY);
+        visit(&mut h, "/old", 5, NOW - DAY);
+        visit(&mut h, "/tie-first", 1, NOW - 3);
+        visit(&mut h, "/tie-second", 1, NOW - 3);
+        visit(&mut h, "/revisited", 1, NOW);
+        assert_eq!(names(&h.latest_first()), ["/revisited", "/tie-second", "/tie-first", "/old"]);
     }
 
     #[test]
