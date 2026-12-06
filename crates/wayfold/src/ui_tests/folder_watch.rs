@@ -3,6 +3,7 @@
 
 use super::harness::{Env, names, open, settle_until};
 use crate::ui::workspace::Workspace;
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 use notify::event::{CreateKind, EventKind};
 use std::path::{Path, PathBuf};
@@ -207,4 +208,13 @@ fn activating_the_window_reloads_only_changed_folders(cx: &mut TestAppContext) {
     cx.deactivate_window();
     cx.update(|window, _| window.activate_window());
     settle_until(&ws, cx, "new.txt listed", |cx| names(&ws, cx) == ["a.txt", "new.txt"]);
+}
+
+#[gpui_kit::test]
+fn the_toolbar_refresh_button_lists_a_change_the_watcher_missed(cx: &mut TestAppContext) {
+    let (env, files) = (Env::new(&["a.txt"]), ["a.txt", "b.txt"]);
+    let (ws, cx, real, link) = open_link(cx, &env, &files[..1]);
+    std::fs::write(real.join("b.txt"), b"x").unwrap();
+    cx.update(|window, cx| window.click("refresh", cx));
+    settle_until(&ws, cx, "b.txt listed", |cx| names_in(&ws, cx, &link) == files);
 }

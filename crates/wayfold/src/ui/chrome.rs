@@ -202,6 +202,13 @@ fn render_toolbar(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElemen
             w,
             cx,
         ))
+        .child(with_key_badge(
+            tool_button("refresh", "refresh-cw", "Refresh (⌘R)").on_click(|_, w, cx| w.dispatch_action(Box::new(Refresh), cx)),
+            "refresh",
+            &Refresh,
+            w,
+            cx,
+        ))
         .child(div().flex_1().min_w(px(90.)).mx_2().child(path_field))
         .child(with_key_badge(
             Button::new("search")
