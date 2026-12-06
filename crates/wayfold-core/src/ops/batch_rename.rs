@@ -4,7 +4,7 @@
 
 use super::fileops::rename_set;
 use super::{FileIdentity, ItemResult, NameProblem, RenamedItem, UndoAction, identity, is_case_sensitive, validate_name};
-use regex::Regex;
+use regex::{NoExpand, Regex, RegexBuilder};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
@@ -32,6 +32,8 @@ pub struct RenameRules {
     pub replace: String,
     /// Treat `find` as a regex (`replace` may use `$1`).
     pub regex: bool,
+    /// `find` matches only in the same case; off, it ignores case (Unicode simple case folding).
+    pub match_case: bool,
     pub prefix: String,
     pub suffix: String,
     pub sequence: Option<Sequence>,
@@ -67,10 +69,19 @@ impl RenameRow {
 
 /// Preview a batch. Errors only for an invalid regex. Blocks on stat calls.
 pub fn plan_batch_rename(paths: &[PathBuf], rules: &RenameRules) -> Result<Vec<RenameRow>, regex::Error> {
-    let re = if rules.regex && !rules.find.is_empty() { Some(Regex::new(&rules.find)?) } else { None };
+    let re = find_pattern(rules)?;
     let mut rows: Vec<RenameRow> = paths.iter().enumerate().map(|(i, p)| plan_row(p, rules, re.as_ref(), i as u64)).collect();
     mark_collisions(&mut rows);
     Ok(rows)
+}
+
+/// `find` as a regex: plain text is escaped, so one matcher serves both modes and their case rule.
+fn find_pattern(rules: &RenameRules) -> Result<Option<Regex>, regex::Error> {
+    if rules.find.is_empty() {
+        return Ok(None);
+    }
+    let pattern = if rules.regex { rules.find.clone() } else { regex::escape(&rules.find) };
+    RegexBuilder::new(&pattern).case_insensitive(!rules.match_case).build().map(Some)
 }
 
 fn plan_row(path: &Path, rules: &RenameRules, re: Option<&Regex>, index: u64) -> RenameRow {
@@ -97,10 +108,11 @@ fn plan_row(path: &Path, rules: &RenameRules, re: Option<&Regex>, index: u64) ->
 fn apply_rules(name: &str, is_dir: bool, rules: &RenameRules, re: Option<&Regex>, index: u64) -> String {
     let split = if is_dir { None } else { name.rfind('.').filter(|&i| i > 0) };
     let (stem, ext) = name.split_at(split.unwrap_or(name.len()));
-    let mut s = match (re, rules.find.is_empty()) {
-        (Some(re), _) => re.replace_all(stem, rules.replace.as_str()).into_owned(),
-        (None, false) => stem.replace(&rules.find, &rules.replace),
-        (None, true) => stem.to_owned(),
+    let mut s = match re {
+        Some(re) if rules.regex => re.replace_all(stem, rules.replace.as_str()).into_owned(),
+        // Plain text replaces as typed: a `$` in it is no group reference.
+        Some(re) => re.replace_all(stem, NoExpand(&rules.replace)).into_owned(),
+        None => stem.to_owned(),
     };
     s = match rules.case {
         Some(CaseRule::Lower) => s.to_lowercase(),
@@ -215,6 +227,26 @@ mod tests {
         assert_eq!(after_names(&plan_batch_rename(&p, &rules).unwrap()), vec!["one_x.JPG", "two_x.JPG"]);
         let bad = RenameRules { find: "(".into(), regex: true, ..Default::default() };
         assert!(plan_batch_rename(&p, &bad).is_err());
+    }
+
+    #[test]
+    fn rd25_find_ignores_case_unless_match_case_is_on() {
+        let t = tempfile::tempdir().unwrap();
+        let p = files(t.path(), &["img_01.JPG", "Img IMG.png", "Äpfel ä.txt", "other.txt"]);
+        let names = |find: &str, replace: &str, regex: bool, match_case: bool| {
+            let rules = RenameRules { find: find.into(), replace: replace.into(), regex, match_case, ..Default::default() };
+            after_names(&plan_batch_rename(&p, &rules).unwrap())
+        };
+        assert_eq!(names("IMG", "pic", false, false), ["pic_01.JPG", "pic pic.png", "Äpfel ä.txt", "other.txt"]);
+        assert_eq!(names("IMG", "pic", false, true), ["img_01.JPG", "Img pic.png", "Äpfel ä.txt", "other.txt"]);
+        assert_eq!(names("ä", "ae", false, false)[2], "aepfel ae.txt", "Unicode letters fold too");
+        assert_eq!(names("ä", "ae", false, true)[2], "Äpfel ae.txt");
+        assert_eq!(names("IMG", "$1", false, false)[0], "$1_01.JPG", "plain text replaces as typed");
+        assert_eq!(names(r"IMG_(\d+)", "photo-$1", true, false)[0], "photo-01.JPG");
+        assert_eq!(names(r"IMG_(\d+)", "photo-$1", true, true)[0], "img_01.JPG");
+
+        let rows = plan_batch_rename(&p, &RenameRules { find: "zzz".into(), replace: "x".into(), ..Default::default() }).unwrap();
+        assert!(rows.iter().all(|r| !r.changes() && r.problem.is_none()), "nothing matches, nothing changes");
     }
 
     #[test]

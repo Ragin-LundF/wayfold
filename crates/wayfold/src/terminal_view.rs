@@ -59,7 +59,7 @@ pub enum TerminalPanelEvent {
     ShowFolder(PathBuf),
     /// R4: a new agent's folder, opened once unless the bound pane is busy (e.g. a search).
     AgentFolder(PathBuf),
-    /// The status-bar badge for the hidden panel changed.
+    /// The key-bar badge for the hidden panel changed.
     AgentBadge(Option<StatusBadge>),
 }
 
@@ -787,6 +787,10 @@ impl TerminalPanel {
 
     pub(crate) fn start_pool(&self) -> &'static Pool {
         self.start_pool
+    }
+
+    pub(crate) fn binding_label(&self) -> &str {
+        &self.binding_label
     }
 
     pub(crate) fn active_follow(&self) -> Option<&FollowController> {

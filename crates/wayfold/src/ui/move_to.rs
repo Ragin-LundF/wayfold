@@ -1,5 +1,6 @@
 //! Move or copy to… (FW-19): a palette of visited folders, ranked by frecency and fuzzy-filtered by
-//! the typed text. Return moves the selection to the highlighted folder, ⌥Return copies it.
+//! the typed text. Return runs the dialog's primary mode on the highlighted folder (Move for
+//! "Move or Copy to…", Copy for "Copy to…", RD-13), ⌥Return the other one.
 
 use crate::ui::fileops::{folder_label, transfer_subject};
 use crate::ui::folder_history::destination_hits;
@@ -14,7 +15,7 @@ use wayfold_core::ops::TransferMode;
 
 impl Workspace {
     /// Opens the dialog for the current selection; without a selection nothing happens (like FW-02).
-    pub(crate) fn move_to_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn move_to_dialog(&mut self, primary: TransferMode, window: &mut Window, cx: &mut Context<Self>) {
         let sources: Rc<Vec<PathBuf>> = Rc::new(self.selected_entries().into_iter().map(|e| e.path).collect());
         if sources.is_empty() {
             return;
@@ -26,12 +27,13 @@ impl Workspace {
         let focus = self.pane_focus[self.active_pane].clone();
         let workspace = cx.entity().downgrade();
         let first = std::cell::Cell::new(true);
+        let title: SharedString = dialog_title(primary, &sources).into();
         window.open_dialog(cx, move |dialog, window, cx| {
             if first.replace(false) {
                 state.focus_handle(cx).focus(window, cx);
             }
-            let (state, sources, resolved, here, focus, workspace) =
-                (state.clone(), sources.clone(), resolved.clone(), here.clone(), focus.clone(), workspace.clone());
+            let (state, sources, resolved, here, focus, workspace, title) =
+                (state.clone(), sources.clone(), resolved.clone(), here.clone(), focus.clone(), workspace.clone(), title.clone());
             dialog.close_button(false).p_0().w(px(520.)).content(move |content, _, cx| {
                 let query = state.read(cx).query(cx).to_string();
                 // The current folder is no target (a move there does nothing), nor a selected folder or one inside it.
@@ -53,7 +55,7 @@ impl Workspace {
                 let palette = Command::new(&state)
                     .bordered(false)
                     .filterable(false)
-                    .placeholder("Move or copy to folder…")
+                    .placeholder(title.clone())
                     .items(hits.iter().map(|p| CommandItem::new().label(p.to_string_lossy().into_owned())))
                     .footer(move |state, _, cx| {
                         let target = state.selected_index().and_then(|ix| footer_hits.get(ix.row));
@@ -63,10 +65,10 @@ impl Workspace {
                             .py_2()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
-                            .child(confirm_line(&footer_sources, target.map(PathBuf::as_path)))
+                            .child(confirm_line(&footer_sources, target.map(PathBuf::as_path), primary))
                     });
                 let on_enter = pick.clone();
-                let palette = palette.on_confirm(move |ix, window, cx| on_enter(ix.row, TransferMode::Move, window, cx));
+                let palette = palette.on_confirm(move |ix, window, cx| on_enter(ix.row, primary, window, cx));
                 let selected = state.clone();
                 content.child(div().key_context(crate::app::actions::MOVE_TO).child(palette).capture_action(
                     move |confirm: &Confirm, window, cx| {
@@ -76,7 +78,7 @@ impl Workspace {
                         }
                         cx.stop_propagation();
                         if let Some(ix) = selected.read(cx).selected_index() {
-                            pick(ix.row, TransferMode::Copy, window, cx);
+                            pick(ix.row, other_mode(primary), window, cx);
                         }
                     },
                 ))
@@ -100,9 +102,27 @@ impl Workspace {
 }
 
 /// The footer line: what goes where, and both keys, since the dialog does not know yet which one is pressed.
-pub(crate) fn confirm_line(sources: &[PathBuf], target: Option<&Path>) -> String {
-    match target {
-        Some(dest) => format!("{} → “{}”  ·  ↩ Move  ⌥↩ Copy", transfer_subject(sources), folder_label(dest)),
-        None => "No visited folder matches".to_owned(),
+pub(crate) fn confirm_line(sources: &[PathBuf], target: Option<&Path>, primary: TransferMode) -> String {
+    let Some(dest) = target else { return "No visited folder matches".to_owned() };
+    let (enter, alt_enter) = (mode_name(primary), mode_name(other_mode(primary)));
+    format!("{} → “{}”  ·  ↩ {enter}  ⌥↩ {alt_enter}", transfer_subject(sources), folder_label(dest))
+}
+
+/// Shown in the empty query field: "Copy 2 items to…".
+pub(crate) fn dialog_title(primary: TransferMode, sources: &[PathBuf]) -> String {
+    format!("{} {} to…", mode_name(primary), transfer_subject(sources))
+}
+
+fn other_mode(mode: TransferMode) -> TransferMode {
+    match mode {
+        TransferMode::Copy => TransferMode::Move,
+        TransferMode::Move => TransferMode::Copy,
+    }
+}
+
+fn mode_name(mode: TransferMode) -> &'static str {
+    match mode {
+        TransferMode::Copy => "Copy",
+        TransferMode::Move => "Move",
     }
 }

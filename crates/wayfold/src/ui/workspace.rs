@@ -50,6 +50,12 @@ pub struct Prefs {
     /// Pane sizes dragged by their handles (T-248); clamped to the window when used.
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
+    /// The whole sidebar is hidden (RD-05); its width and sections are kept for when it shows again.
+    #[serde(default)]
+    pub sidebar_hidden: bool,
+    /// The selection bar shows as a small pill with its summary only (RD-24).
+    #[serde(default)]
+    pub actions_bar_minimized: bool,
     #[serde(default = "default_terminal_height")]
     pub terminal_height: f32,
     #[serde(default = "default_queue_height")]
@@ -139,6 +145,8 @@ impl Default for Prefs {
             folders_first: true,
             preview_width: theme::PREVIEW_W,
             sidebar_width: theme::SIDEBAR_W,
+            sidebar_hidden: false,
+            actions_bar_minimized: false,
             terminal_height: theme::TERMINAL_H,
             queue_height: theme::QUEUE_H,
             split_ratio: crate::ui::pane_resize::DEFAULT_SPLIT_RATIO,
@@ -198,6 +206,12 @@ pub struct Workspace {
     pub cache: ListingCache,
     loads: HashMap<PathBuf, Task<()>>,
     pub pane_focus: Vec<FocusHandle>,
+    /// The active pane's selection bar (RD-14), to see when its focused button goes away with it.
+    pub(crate) selection_bar_focus: FocusHandle,
+    /// The minimized selection bar (RD-24), for the same reason.
+    pub(crate) selection_pill_focus: FocusHandle,
+    /// Each pane slot's Overview (RD-19), to see when its focused card goes away with it.
+    pub(crate) overview_focus: [FocusHandle; 2],
     pub scroll: HashMap<TabId, UniformListScrollHandle>,
     /// Columns view: the current folder's column handle per tab, from the last render (keyboard scrolling).
     pub(crate) column_scroll: std::cell::RefCell<HashMap<TabId, (PathBuf, UniformListScrollHandle)>>,
@@ -208,6 +222,8 @@ pub struct Workspace {
     /// which share the change with every window; a direct write is lost at the next Global update.
     pub prefs: Prefs,
     pub volumes: Vec<Mount>,
+    /// The shown free space of the whole mount table at the last poll, to redraw the footers when one changes.
+    pub(crate) mount_free: Vec<Option<String>>,
     /// iCloud Drive and File Provider folders for the CLOUD section, refreshed with the volumes.
     pub clouds: Vec<wfs::cloud::CloudDrive>,
     pub tag_filter: Option<String>,
@@ -224,10 +240,12 @@ pub struct Workspace {
     secondary: bool,
     /// The "Close this window?" alert is showing.
     close_alert_open: bool,
+    /// The saved workspace last saved or switched to in this window: the title bar's switcher label (RD-Q7). Not persisted.
+    pub(crate) current_workspace: Option<String>,
     pub terminal_open: bool,
     pub queue_open: bool,
     pub terminal: Option<Entity<TerminalPanel>>,
-    /// The terminal's most urgent agent state, shown on the status-bar button while the panel is hidden.
+    /// The terminal's most urgent agent state: the activity card's agent row and, while the panel is hidden, the Terminal key's hint.
     pub(crate) terminal_badge: Option<StatusBadge>,
     type_buffer: (String, Instant),
     pub status: Option<SharedString>,
@@ -243,7 +261,7 @@ pub struct Workspace {
     pub clipboard: Option<crate::ui::clipboard::FileClipboard>,
     pub transfers: Vec<crate::ui::transfers::TransferView>,
     pub transfer_tasks: Vec<Task<()>>,
-    /// Pending "just finished" timers; the toolbar transfer icon stays while any is running.
+    /// Pending "just finished" timers; the activity card keeps its transfers while any is running.
     pub transfer_lingers: u32,
     pub undo_stack: Vec<wayfold_core::ops::UndoAction>,
     pub folder_sizes: HashMap<PathBuf, crate::ui::fileops::SizeState>,
@@ -252,6 +270,8 @@ pub struct Workspace {
     pub(crate) all_sizes: Option<crate::ui::all_sizes::AllSizes>,
     pub preview: crate::ui::preview::PreviewState,
     pub search: crate::ui::search::SearchState,
+    /// RD-19: the Overview page's data while a pane shows it.
+    pub(crate) overview: crate::ui::overview::OverviewState,
     pub(crate) discovery: crate::ui::network::Discovery,
     /// Tabs whose location is being resolved (`resolve_visible_tabs`).
     pub(crate) resolving: HashSet<TabId>,
@@ -261,6 +281,8 @@ pub struct Workspace {
     pub(crate) icons_per_row: std::cell::Cell<usize>,
     /// FW-12: where the keyboard opens the context menu, from the last frame.
     pub(crate) menu_anchors: std::rc::Rc<std::cell::RefCell<crate::ui::keyboard_menu::MenuAnchors>>,
+    /// RD-17: the selection bar's Share button, from the last frame; the share picker opens beside it.
+    pub(crate) share_anchor: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     /// FW-11: ⌘ has been held long enough to show key badges on the buttons.
     pub(crate) key_badges: bool,
     pub(crate) key_badge_timer: Option<Task<()>>,
@@ -390,6 +412,9 @@ impl Workspace {
         let watch_task = Self::start_watcher(cx);
         let mut this = Self {
             pane_focus: panes.iter().map(|_| cx.focus_handle()).collect(),
+            selection_bar_focus: cx.focus_handle(),
+            selection_pill_focus: cx.focus_handle(),
+            overview_focus: [cx.focus_handle(), cx.focus_handle()],
             panes,
             active_pane,
             filters: session.filters,
@@ -402,6 +427,7 @@ impl Workspace {
             path_editing: false,
             prefs,
             volumes: vec![],
+            mount_free: vec![],
             clouds: vec![],
             tag_filter: None,
             standard_tags: theme::TAGS.iter().filter_map(|&(name, rgb)| Some((name, rgb, wfs::tags::standard(name)?))).collect(),
@@ -411,6 +437,7 @@ impl Workspace {
             pending_save: None,
             secondary,
             close_alert_open: false,
+            current_workspace: None,
             terminal_open: false,
             queue_open: false,
             terminal: None,
@@ -434,11 +461,13 @@ impl Workspace {
             all_sizes: None,
             preview: Default::default(),
             search: Default::default(),
+            overview: Default::default(),
             discovery: Default::default(),
             resolving: HashSet::new(),
             row_cache: Default::default(),
             icons_per_row: std::cell::Cell::new(1),
             menu_anchors: Default::default(),
+            share_anchor: Default::default(),
             key_badges: false,
             key_badge_timer: None,
             _tasks: vec![],
@@ -458,16 +487,18 @@ impl Workspace {
             if window.is_window_active() {
                 crate::ui::windows::remember_active(cx);
                 crate::ui::fda::recheck(cx);
+                crate::ui::theme::follow_system_accent(cx);
                 w.check_modified(true, cx);
                 cx.notify();
             }
         }));
-        subs.push(cx.observe_global::<Prefs>(|w, cx| {
+        subs.push(cx.observe_global_in::<Prefs>(window, |w, window, cx| {
             // Every save shares the prefs, mostly unchanged (navigation): skip the redraw then.
             if w.prefs == *cx.global::<Prefs>() {
                 return;
             }
             w.prefs = cx.global::<Prefs>().clone();
+            w.leave_hidden_sidebar(window, cx);
             w.sync_preview_window(cx);
             cx.notify();
         }));
@@ -523,6 +554,10 @@ impl Workspace {
     /// Visible rows of a tab with their tree depth: each expanded folder's children, sorted and
     /// filtered like the top level, follow its row (FW-13).
     pub fn tree_rows_for<'a>(&'a self, tab: &Tab) -> Vec<TreeRow<'a>> {
+        // The Overview shows no rows, so no selection, key or command reaches the folder behind it.
+        if tab.overview {
+            return Vec::new();
+        }
         if self.search.active_for(tab.id) {
             return self.search.results.iter().map(|entry| TreeRow { entry, depth: 0 }).collect();
         }
@@ -770,14 +805,17 @@ impl Workspace {
     /// False when the workspace or the worker pool is gone.
     async fn refresh_volumes(this: &WeakEntity<Self>, cx: &mut AsyncApp) -> bool {
         let Ok(home) = this.read_with(cx, |w, _| w.home.clone()) else { return false };
-        let Some((v, clouds)) = pool::local().run(move || (wfs::refresh_mounts(), wfs::cloud::cloud_drives(&home))).await else {
+        let read = move || (wfs::refresh_mounts(), wfs::free_spaces(), wfs::cloud::cloud_drives(&home));
+        let Some((v, free, clouds)) = pool::local().run(read).await else {
             return false;
         };
         let v = crate::ui::network::sidebar_mounts(v);
         this.update(cx, |w, cx| {
-            if w.volumes != v || w.clouds != clouds {
+            // The pane footers show the free space of hidden mounts too.
+            if w.volumes != v || w.clouds != clouds || w.mount_free != free {
                 w.volumes = v;
                 w.clouds = clouds;
+                w.mount_free = free;
                 cx.notify();
             }
         })
@@ -787,12 +825,14 @@ impl Workspace {
     // ----- navigation ------------------------------------------------------------------
 
     pub fn navigate(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.tag_filter = None;
-        if self.search.active_for(self.tab().id) {
-            self.search.clear();
-        }
+        self.navigate_pane(self.active_pane, path, cx);
+    }
+
+    /// Pane `ix`'s active tab goes to `path`, a new step in its history.
+    fn navigate_pane(&mut self, ix: usize, path: PathBuf, cx: &mut Context<Self>) {
+        self.end_search_of(ix);
         let pref = self.prefs.folder_views.iter().find(|f| f.path == path).cloned();
-        let t = self.tab_mut();
+        let t = self.panes[ix].tab_mut();
         if !t.navigate(path.clone()) {
             self.after_location_change(cx);
             return;
@@ -805,6 +845,15 @@ impl Workspace {
         // Saves the session too, so the location change only needs showing.
         self.update_prefs(cx, |p| p.push_recent(path));
         self.show_location(cx);
+    }
+
+    /// Ends the search of pane `ix`'s tab when it leaves its folder. The tag filter is a search of the
+    /// active tab: navigating the other pane keeps it.
+    pub(crate) fn end_search_of(&mut self, ix: usize) {
+        if self.search.active_for(self.panes[ix].tab().id) {
+            self.tag_filter = None;
+            self.search.clear();
+        }
     }
 
     /// Shows a folder, or a file selected in its folder. False when the path does not exist.
@@ -915,6 +964,7 @@ impl Workspace {
         }
         self.pick_terminal_pool(cx);
         self.sync_all_sizes(cx);
+        crate::ui::overview::sync(self, cx);
         cx.notify();
     }
 
@@ -923,10 +973,16 @@ impl Workspace {
     pub fn open_entry(&mut self, e: &Entry, window: &mut Window, cx: &mut Context<Self>) {
         if e.is_dir() {
             self.navigate(e.path.clone(), cx);
-        } else if wayfold_core::archive::ArchiveFormat::detect(&e.path).is_some() {
-            crate::ui::tools::open_extract_dialog(self, e.path.clone(), window, cx);
         } else {
-            let path = e.path.clone();
+            self.open_file(e.path.clone(), window, cx);
+        }
+    }
+
+    /// Opens a file with its default application; an archive opens the Extract dialog.
+    pub(crate) fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if wayfold_core::archive::ArchiveFormat::detect(&path).is_some() {
+            crate::ui::tools::open_extract_dialog(self, path, window, cx);
+        } else {
             self.pool_for(&path).execute(move || {
                 if let Err(err) = wayfold_core::platform::open_default(&path) {
                     tracing::warn!("open failed: {err}");
@@ -993,6 +1049,12 @@ impl Workspace {
             // Typing replaces the current path (like Finder's Go to Folder).
             s.select_all(window, cx);
         });
+        cx.notify();
+    }
+
+    pub fn cancel_path_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.path_editing = false;
+        self.focus_browser(window, cx);
         cx.notify();
     }
 
@@ -1112,9 +1174,13 @@ impl Workspace {
             }
         }))
         .on_action(cx.listener(|w, _: &GoHome, _, cx| w.navigate(w.home.clone(), cx)))
+        .on_action(cx.listener(|w, _: &GoToOverview, _, cx| w.show_overview(cx)))
         .on_action(cx.listener(|w, _: &GoToPath, window, cx| w.start_path_edit(window, cx)))
         .on_action(cx.listener(|w, _: &FocusPath, window, cx| w.start_path_edit(window, cx)))
         .on_action(cx.listener(|w, _: &Refresh, _, cx| {
+            if w.tab().overview {
+                return crate::ui::overview::reload(w, cx);
+            }
             for dir in w.tab().tree_dirs().cloned().collect::<Vec<_>>() {
                 w.load(dir, cx);
             }
@@ -1130,6 +1196,7 @@ impl Workspace {
             } else if w.panes.len() > 1 {
                 // Closing the last tab of the second pane closes the split.
                 w.close_pane(w.active_pane, cx);
+                w.focus_browser(window, cx);
             } else if w.may_close(window, cx) {
                 // The last tab of a single pane closes the window, asking like its close button.
                 window.remove_window();
@@ -1151,6 +1218,8 @@ impl Workspace {
                 w.activate_pane(1 - w.active_pane, window, cx);
             }
         }))
+        .on_action(cx.listener(|w, _: &SwapPanes, _, cx| w.swap_panes(cx)))
+        .on_action(cx.listener(|w, _: &SameFolderInOtherPane, _, cx| w.same_folder_in_other_pane(cx)))
         .on_action(cx.listener(|w, _: &ViewIcons, _, cx| w.set_view(ViewMode::Icons, cx)))
         .on_action(cx.listener(|w, _: &ViewList, _, cx| w.set_view(ViewMode::List, cx)))
         .on_action(cx.listener(|w, _: &ViewColumns, _, cx| w.set_view(ViewMode::Columns, cx)))
@@ -1171,6 +1240,12 @@ impl Workspace {
         .on_action(cx.listener(|w, _: &ToggleSystem, _, cx| {
             w.filters.show_system = !w.filters.show_system;
             w.save_session(cx);
+            cx.notify();
+        }))
+        .on_action(cx.listener(|w, _: &ToggleSidebar, window, cx| w.toggle_sidebar(window, cx)))
+        .on_action(cx.listener(|w, _: &ToggleActionsBar, _, cx| {
+            let minimized = !w.prefs.actions_bar_minimized;
+            w.update_prefs(cx, |p| p.actions_bar_minimized = minimized);
             cx.notify();
         }))
         .on_action(cx.listener(|w, _: &TogglePreview, _, cx| w.set_preview_open(!w.preview_open, cx)))
@@ -1220,6 +1295,7 @@ impl Workspace {
                 w.open_entry(&e, window, cx);
             }
         }))
+        .on_action(cx.listener(|w, _: &Share, window, cx| crate::ui::selection_bar::share(w, window, cx)))
         .on_action(cx.listener(|w, _: &OpenInNewTab, _, cx| w.open_in_new_tab(cx)))
         .on_action(cx.listener(|w, _: &OpenInNewWindow, window, cx| w.open_in_new_window(window, cx)))
         .on_action(cx.listener(|w, _: &OpenCommandPalette, window, cx| w.open_palette(window, cx)))
@@ -1275,6 +1351,28 @@ impl Workspace {
         }))
     }
 
+    /// RD-15: the panes change sides with their tabs and lists; the active tab stays active, now on the other side.
+    fn swap_panes(&mut self, cx: &mut Context<Self>) {
+        if self.panes.len() < 2 {
+            return;
+        }
+        self.panes.swap(0, 1);
+        self.pane_focus.swap(0, 1);
+        self.active_pane = 1 - self.active_pane;
+        if let Some(term) = &self.terminal {
+            term.update(cx, |t, cx| t.set_binding_label(format!("Pane {}", self.active_pane + 1).into(), cx));
+        }
+        self.after_location_change(cx);
+    }
+
+    /// RD-15: the other pane shows the active tab's folder; an Overview shows none.
+    fn same_folder_in_other_pane(&mut self, cx: &mut Context<Self>) {
+        if self.panes.len() < 2 || self.tab().overview {
+            return;
+        }
+        self.navigate_pane(1 - self.active_pane, self.tab().location.clone(), cx);
+    }
+
     fn close_pane(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.panes.remove(ix);
         self.pane_focus.remove(ix);
@@ -1310,6 +1408,21 @@ impl Workspace {
     pub(crate) fn pick_terminal_pool(&self, cx: &mut Context<Self>) {
         if let Some(term) = &self.terminal {
             term.update(cx, |t, _| t.pick_start_pool(|path| self.pool_for(path)));
+        }
+    }
+
+    /// Hides or shows the whole sidebar; a hidden sidebar hands its keyboard focus to the file list.
+    pub fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let hide = !self.prefs.sidebar_hidden;
+        self.update_prefs(cx, |p| p.sidebar_hidden = hide);
+        self.leave_hidden_sidebar(window, cx);
+        cx.notify();
+    }
+
+    /// A hidden sidebar must not keep the keyboard focus: it moves to the active pane.
+    fn leave_hidden_sidebar(&self, window: &mut Window, cx: &mut App) {
+        if self.prefs.sidebar_hidden && window.context_stack().iter().any(|c| c.contains(SIDEBAR)) {
+            self.focus_browser(window, cx);
         }
     }
 
@@ -1545,6 +1658,7 @@ impl Workspace {
 
     /// Sidebar tag filter (v0.3): Spotlight query scoped to home, scan fallback.
     pub fn toggle_tag_filter(&mut self, tag: &str, cx: &mut Context<Self>) {
+        self.leave_overview(cx);
         if self.tag_filter.as_deref() == Some(tag) {
             self.tag_filter = None;
             self.search.clear();

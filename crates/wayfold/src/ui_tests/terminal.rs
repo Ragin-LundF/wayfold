@@ -436,6 +436,8 @@ fn t20_a_failed_eject_says_when_a_terminal_session_is_in_the_share(cx: &mut Test
         local: false,
         user_visible: true,
         ejectable: true,
+        free: None,
+        total: None,
     };
     ws.update(cx, |w, cx| {
         w.volumes.push(share);
@@ -466,8 +468,16 @@ fn threads_a_new_shell_in_a_folder_linked_into_a_share_starts_on_the_network_poo
             use_fixed_mounts(None);
         }
     }
-    let mount =
-        |path: PathBuf, local| Mount { path, fs_type: "x".into(), source: String::new(), local, user_visible: true, ejectable: !local };
+    let mount = |path: PathBuf, local| Mount {
+        path,
+        fs_type: "x".into(),
+        source: String::new(),
+        local,
+        user_visible: true,
+        ejectable: !local,
+        free: None,
+        total: None,
+    };
     use_fixed_mounts(Some(vec![mount("/".into(), true), mount(share_dir.clone(), false)]));
     let _reset = KernelMounts;
     let (ws, panel, cx) = open_terminal(cx, &env, "Independent");

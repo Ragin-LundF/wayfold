@@ -20,11 +20,11 @@ regex = "1.13"
 globset = "0.4"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL", "NSArray", "NSDictionary", "NSValue", "NSObject", "NSEnumerator", "NSBundle", "NSData"] }
 objc2 = "0.6"
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFBase", "CFData", "CFDictionary", "CFNumber", "CFString", "CFURL", "CFCGTypes"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFBase", "CFData", "CFDictionary", "CFNumber", "CFPreferences", "CFString", "CFURL", "CFCGTypes"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGBitmapContext", "CGColor", "CGColorSpace", "CGContext", "CGImage"] }
 objc2-image-io = { version = "0.3.2", default-features = false, features = ["std", "CGImageSource", "CGImageProperties", "objc2-core-graphics"] }
 block2 = "0.6"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSApplication", "NSImage", "NSResponder", "NSColor", "NSView", "objc2-core-foundation", "objc2-quartz-core"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSApplication", "NSImage", "NSResponder", "NSColor", "NSEvent", "NSView", "NSSharingService", "objc2-core-foundation", "objc2-quartz-core"] }
 # PDF reading in the preview panel (T-244).
 objc2-pdf-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-app-kit", "PDFDocument", "PDFView"] }
 # Video and music in the preview (T-249): Apple's own player view.

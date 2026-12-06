@@ -20,6 +20,8 @@ actions!(
         Refresh,
         OpenCommandPalette,
         ClearFolderHistory,
+        // RD-19, no default key (RD-Q4)
+        GoToOverview,
         // Workspace (N03)
         NewTab,
         NewWindow,
@@ -28,6 +30,9 @@ actions!(
         PrevTab,
         ToggleSplit,
         FocusOtherPane,
+        // RD-15, no default keys (RD-Q4)
+        SwapPanes,
+        SameFolderInOtherPane,
         // Saved workspaces (FW-30)
         SaveWorkspace,
         SwitchWorkspace,
@@ -77,6 +82,7 @@ actions!(
         CopyToOtherPane,
         MoveToOtherPane,
         MoveOrCopyTo,
+        CopyTo,
         ClearClipboard,
         CopyPath,
         CopyQuotedPath,
@@ -87,6 +93,7 @@ actions!(
         OpenInNewTab,
         OpenInNewWindow,
         OpenWith,
+        Share,
         OpenInEditor,
         OpenInTerminal,
         RevealOriginal,
@@ -101,6 +108,8 @@ actions!(
         Undo,
         BatchRename,
         // Panels
+        ToggleSidebar,
+        ToggleActionsBar,
         TogglePreview,
         TogglePreviewMode,
         ClosePanels,
@@ -143,10 +152,11 @@ pub const BROWSER: &str = "FileBrowser";
 /// The file list's key context while split view is on (adds the `split` identifier).
 pub const BROWSER_SPLIT: &str = "FileBrowser split";
 pub const PATH_INPUT: &str = "PathInput";
+pub const SIDEBAR: &str = "Sidebar";
 pub const SIDEBAR_HEADING: &str = "SidebarHeading";
 /// The sidebar shelf while it has focus (Cmd+Z undoes its last remove or Clear).
 pub const SHELF: &str = "Shelf";
-/// The move/copy-to dialog (FW-19): ⌥Return copies instead of moving.
+/// The move/copy-to dialog (FW-19): ⌥Return runs the other mode.
 pub const MOVE_TO: &str = "MoveTo";
 
 /// The bindings gpui-kit's components made before [`bind_keys`] first ran; [`rebind_keys`] restores
@@ -187,6 +197,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-3", ViewColumns, w),
         KeyBinding::new("cmd-shift-.", ToggleHidden, w),
         KeyBinding::new("cmd-f", Search, w),
+        KeyBinding::new("cmd-ctrl-s", ToggleSidebar, w),
         KeyBinding::new("f4", ToggleTerminal, w),
         KeyBinding::new("cmd-alt-t", ToggleQueue, w),
         KeyBinding::new("cmd-shift-n", NewFolder, w),
@@ -223,8 +234,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-c", CopyItems, b),
         KeyBinding::new("cmd-x", CutItems, b),
         KeyBinding::new("cmd-v", PasteItems, b),
+        // ⌘O before and after ⌘↓: the native menu shows the first binding, hints (`key_for`) the last.
         KeyBinding::new("cmd-o", OpenItems, b),
         KeyBinding::new("cmd-down", OpenItems, b),
+        KeyBinding::new("cmd-o", OpenItems, b),
         KeyBinding::new("enter", RenameItem, b),
         KeyBinding::new("cmd-d", DuplicateItems, b),
         KeyBinding::new("cmd-backspace", TrashItems, b),
@@ -258,10 +271,12 @@ pub fn bind_keys(cx: &mut App) {
 fn preset_bindings(preset: KeyPreset) -> Vec<KeyBinding> {
     match preset {
         KeyPreset::Finder => Vec::new(),
-        // FW-Q1: F5/F6 only in split view, where an other pane exists.
+        // FW-Q1: F5/F6 copy/move to the other pane in split view; RD-Q5: in a single pane they open the dialogs.
         KeyPreset::Commander => vec![
             KeyBinding::new("f5", CopyToOtherPane, Some("FileBrowser && split")),
             KeyBinding::new("f6", MoveToOtherPane, Some("FileBrowser && split")),
+            KeyBinding::new("f5", CopyTo, Some("FileBrowser && !split")),
+            KeyBinding::new("f6", MoveOrCopyTo, Some("FileBrowser && !split")),
             KeyBinding::new("f7", NewFolder, Some(BROWSER)),
             KeyBinding::new("f8", TrashItems, Some(BROWSER)),
         ],
@@ -311,6 +326,7 @@ pub fn set_menus(cx: &mut App) {
                 MenuItem::separator(),
                 MenuItem::action("Open", OpenItems),
                 MenuItem::action("Open With…", OpenWith),
+                MenuItem::action("Share…", Share),
                 MenuItem::action("Show Original", RevealOriginal),
                 MenuItem::separator(),
                 MenuItem::action("Rename", RenameItem),
@@ -318,6 +334,7 @@ pub fn set_menus(cx: &mut App) {
                 MenuItem::action("Duplicate", DuplicateItems),
                 MenuItem::action("Make Alias", MakeAlias),
                 MenuItem::action("Move or Copy to…", MoveOrCopyTo),
+                MenuItem::action("Copy to…", CopyTo),
                 MenuItem::action("Move to Trash", TrashItems),
                 MenuItem::separator(),
                 MenuItem::action("Get Info", GetInfo),
@@ -369,11 +386,16 @@ pub fn set_menus(cx: &mut App) {
                 MenuItem::action("Show/Hide Modified Column", ToggleModifiedColumn),
                 MenuItem::action("Calculate All Sizes", ToggleAllSizes),
                 MenuItem::action("Flat View", ToggleFlatView),
+                MenuItem::action("Refresh", Refresh),
                 MenuItem::separator(),
                 MenuItem::action("Show/Hide Hidden Files", ToggleHidden),
                 MenuItem::action("Show/Hide System Files", ToggleSystem),
                 MenuItem::separator(),
+                MenuItem::action("Show/Hide Sidebar", ToggleSidebar),
+                MenuItem::action("Show/Hide Actions Bar", ToggleActionsBar),
                 MenuItem::action("Split View", ToggleSplit),
+                MenuItem::action("Swap Panes", SwapPanes),
+                MenuItem::action("Show This Folder in Other Pane", SameFolderInOtherPane),
                 MenuItem::action("Preview", TogglePreview),
                 MenuItem::action("Preview in Window / Side Pane", TogglePreviewMode),
                 MenuItem::action("Terminal", ToggleTerminal),
@@ -389,6 +411,7 @@ pub fn set_menus(cx: &mut App) {
                 MenuItem::action("Forward", GoForward),
                 MenuItem::action("Enclosing Folder", GoUp),
                 MenuItem::action("Home", GoHome),
+                MenuItem::action("Overview", GoToOverview),
                 MenuItem::action("Go to Folder…", GoToPath),
                 MenuItem::separator(),
                 MenuItem::action("Connect to Server…", ConnectToServer),
@@ -423,6 +446,8 @@ pub fn external_app_commands(settings: &Settings) -> Vec<(SharedString, &'static
 pub fn palette_commands() -> Vec<(&'static str, Box<dyn gpui_kit::Action>)> {
     vec![
         ("Go to Folder…", Box::new(GoToPath)),
+        ("Enclosing Folder", Box::new(GoUp)),
+        ("Go to Overview", Box::new(GoToOverview)),
         ("Clear Folder History", Box::new(ClearFolderHistory)),
         ("Search", Box::new(Search)),
         ("Select by Pattern…", Box::new(SelectByPattern)),
@@ -430,6 +455,8 @@ pub fn palette_commands() -> Vec<(&'static str, Box<dyn gpui_kit::Action>)> {
         ("New Window", Box::new(NewWindow)),
         ("Close Tab", Box::new(CloseTab)),
         ("Toggle Split View", Box::new(ToggleSplit)),
+        ("Swap Panes", Box::new(SwapPanes)),
+        ("Show This Folder in Other Pane", Box::new(SameFolderInOtherPane)),
         ("Save Workspace…", Box::new(SaveWorkspace)),
         ("Switch Workspace…", Box::new(SwitchWorkspace)),
         ("Rename Workspace…", Box::new(RenameWorkspace)),
@@ -458,6 +485,7 @@ pub fn palette_commands() -> Vec<(&'static str, Box<dyn gpui_kit::Action>)> {
         ("Copy to Other Pane…", Box::new(CopyToOtherPane)),
         ("Move to Other Pane…", Box::new(MoveToOtherPane)),
         ("Move or Copy to…", Box::new(MoveOrCopyTo)),
+        ("Copy to…", Box::new(CopyTo)),
         ("Clear Clipboard", Box::new(ClearClipboard)),
         ("Copy Path", Box::new(CopyPath)),
         ("Copy Quoted Path", Box::new(CopyQuotedPath)),
@@ -467,6 +495,7 @@ pub fn palette_commands() -> Vec<(&'static str, Box<dyn gpui_kit::Action>)> {
         ("Open", Box::new(OpenItems)),
         ("Open in New Window", Box::new(OpenInNewWindow)),
         ("Open With…", Box::new(OpenWith)),
+        ("Share…", Box::new(Share)),
         ("Show Original", Box::new(RevealOriginal)),
         ("Rename", Box::new(RenameItem)),
         ("Batch Rename…", Box::new(BatchRename)),
@@ -484,6 +513,8 @@ pub fn palette_commands() -> Vec<(&'static str, Box<dyn gpui_kit::Action>)> {
         ("Shelf: Move Here", Box::new(MoveShelfHere)),
         ("Clear Shelf", Box::new(ClearShelf)),
         ("Shelf: Undo", Box::new(UndoShelf)),
+        ("Toggle Sidebar", Box::new(ToggleSidebar)),
+        ("Toggle Actions Bar", Box::new(ToggleActionsBar)),
         ("Toggle Preview", Box::new(TogglePreview)),
         ("Preview: Switch Window / Side Pane", Box::new(TogglePreviewMode)),
         ("Toggle Terminal", Box::new(ToggleTerminal)),

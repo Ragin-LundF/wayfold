@@ -16,6 +16,10 @@ pub struct Mount {
     /// Offers Eject: network shares and external or removable local volumes, never the startup disk
     /// or an internal volume (T20).
     pub ejectable: bool,
+    /// Bytes available to the user, from the cached `statfs`; `None` when the filesystem reports no size.
+    pub free: Option<u64>,
+    /// The volume's size in bytes, like `free`.
+    pub total: Option<u64>,
 }
 
 impl Mount {
@@ -57,6 +61,23 @@ pub fn is_network_path(path: &Path) -> bool {
         refresh_mounts();
     }
     mount_of(&MOUNTS.read().unwrap(), path).is_some_and(|m| !m.local)
+}
+
+/// Free bytes on the mount holding `path`; `None` when that mount's free space is unknown.
+fn free_space_of(mounts: &[Mount], path: &Path) -> Option<u64> {
+    mount_of(mounts, path).and_then(|m| m.free)
+}
+
+/// Free bytes on the mount holding `path`, from the whole cached mount table, hidden mounts included; `None`
+/// when unknown or before the first read (it never reads the kernel, so it is safe on the UI thread).
+pub fn free_space_at(path: &Path) -> Option<u64> {
+    free_space_of(&MOUNTS.read().unwrap(), path)
+}
+
+/// The free space of every cached mount as shown ([`format_size`](super::format_size)), hidden ones included:
+/// two reads differ when a shown free space changed, not on every byte written.
+pub fn free_spaces() -> Vec<Option<String>> {
+    MOUNTS.read().unwrap().iter().map(|m| m.free.map(super::format_size)).collect()
 }
 
 /// The data volume's firmlink root: `/System/Volumes/Data/Volumes/x` is `/Volumes/x`.
@@ -111,7 +132,10 @@ fn read_mount_table() -> Vec<Mount> {
             let local = flags & libc::MNT_LOCAL != 0;
             let user_visible = path == Path::new("/") || (path.starts_with("/Volumes") && flags & libc::MNT_DONTBROWSE == 0);
             let ejectable = is_ejectable(&path, local, user_visible, crate::platform::local_volume_is_ejectable);
-            Mount { path, fs_type: cstr(&s.f_fstypename), source: cstr(&s.f_mntfromname), local, user_visible, ejectable }
+            // Pseudo filesystems (devfs, autofs) report no blocks: their space is unknown, not zero.
+            let bytes = |blocks: u64| (s.f_blocks > 0).then(|| blocks.saturating_mul(u64::from(s.f_bsize)));
+            let (free, total) = (bytes(s.f_bavail), bytes(s.f_blocks));
+            Mount { path, fs_type: cstr(&s.f_fstypename), source: cstr(&s.f_mntfromname), local, user_visible, ejectable, free, total }
         })
         .collect()
 }
@@ -162,6 +186,8 @@ mod tests {
             local,
             user_visible: true,
             ejectable: false,
+            free: None,
+            total: None,
         };
         let table = [mount("/", true), mount("/System/Volumes/Data", true), mount("/Volumes/NAS", false), mount("/Volumes/Ünï", false)];
         let network = |path: &str| mount_of(&table, Path::new(path)).is_some_and(|m| !m.local);
@@ -177,6 +203,26 @@ mod tests {
     }
 
     #[test]
+    fn free_space_comes_from_the_longest_mount_prefix() {
+        let mount = |path: &str, free: Option<u64>| Mount {
+            path: path.into(),
+            fs_type: String::new(),
+            source: String::new(),
+            local: true,
+            user_visible: true,
+            ejectable: false,
+            free,
+            total: free,
+        };
+        let table = [mount("/", Some(100)), mount("/Volumes/X", Some(5)), mount("/Volumes/Y", None)];
+
+        assert_eq!(free_space_of(&table, Path::new("/Users/a")), Some(100), "root");
+        assert_eq!(free_space_of(&table, Path::new("/Volumes/X/a/b")), Some(5), "the volume, not root");
+        assert_eq!(free_space_of(&table, Path::new("/Volumes/XY")), Some(100), "a longer name is not /Volumes/X");
+        assert_eq!(free_space_of(&table, Path::new("/Volumes/Y/a")), None, "unknown stays unknown, never root's");
+    }
+
+    #[test]
     fn fixed_mounts_replace_the_kernel_table_until_reset() {
         let _turn = TABLE.lock().unwrap_or_else(|e| e.into_inner());
         let mount = |path: &str, local: bool, user_visible: bool| Mount {
@@ -186,6 +232,8 @@ mod tests {
             local,
             user_visible,
             ejectable: false,
+            free: None,
+            total: None,
         };
         let fixed = vec![mount("/", true, true), mount("/demo/share", false, true), mount("/demo/hidden", true, false)];
 

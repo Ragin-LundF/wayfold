@@ -206,6 +206,7 @@ pub fn open_search_dialog(w: &mut Workspace, window: &mut Window, cx: &mut Conte
 }
 
 pub(crate) fn run_search(w: &mut Workspace, query: String, cx: &mut Context<Workspace>) {
+    w.leave_overview(cx);
     let scope = w.search.scope;
     w.tag_filter = None;
     if scope == Scope::Filter || query.is_empty() {
@@ -263,6 +264,7 @@ pub(crate) fn run_search(w: &mut Workspace, query: String, cx: &mut Context<Work
 
 /// FW-21: lists every file below the tab's folder as search results, or ends the flat view when it is shown.
 pub fn toggle_flat_view(w: &mut Workspace, cx: &mut Context<Workspace>) {
+    w.leave_overview(cx);
     if w.search.flat_view_for(w.tab().id) {
         w.search.clear();
         cx.notify();
@@ -473,7 +475,7 @@ fn start(
 }
 
 /// Results list for the tab that owns the search; shows each result's folder path.
-pub fn render_results(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> AnyElement {
+pub fn render_results(w: &Workspace, ix: usize, room: Pixels, cx: &mut Context<Workspace>) -> AnyElement {
     let p = palette(cx);
     let s = &w.search;
     let count = s.results.len();
@@ -559,7 +561,7 @@ pub fn render_results(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> 
                             if ev.click_count() == 2 {
                                 // Open reveals the item in its folder, or opens the file.
                                 if entry.is_dir() {
-                                    w.search.clear();
+                                    // Navigating the results' tab ends the search and its tag filter.
                                     w.navigate(entry.path.clone(), cx);
                                 } else {
                                     w.open_entry(&entry, window, cx);
@@ -578,6 +580,7 @@ pub fn render_results(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> 
                 .collect::<Vec<_>>()
         }),
     )
-    .flex_1();
+    .flex_1()
+    .pb(room);
     v_flex().size_full().child(header).child(list).into_any_element()
 }

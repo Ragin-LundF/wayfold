@@ -208,3 +208,13 @@ fn activating_the_window_reloads_only_changed_folders(cx: &mut TestAppContext) {
     cx.update(|window, _| window.activate_window());
     settle_until(&ws, cx, "new.txt listed", |cx| names(&ws, cx) == ["a.txt", "new.txt"]);
 }
+
+#[gpui_kit::test]
+fn refresh_lists_a_change_the_watcher_missed(cx: &mut TestAppContext) {
+    let (env, files) = (Env::new(&["a.txt"]), ["a.txt", "b.txt"]);
+    let (ws, cx, real, link) = open_link(cx, &env, &files[..1]);
+    std::fs::write(real.join("b.txt"), b"x").unwrap();
+    // RD-11: the toolbar button is gone; View > Refresh, ⌘R and the palette dispatch this action.
+    cx.dispatch_action(crate::app::actions::Refresh);
+    settle_until(&ws, cx, "b.txt listed", |cx| names_in(&ws, cx, &link) == files);
+}

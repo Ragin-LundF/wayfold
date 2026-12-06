@@ -1,7 +1,7 @@
 //! U13: transfer queue state through the handlers the queue buttons call. Timing is avoided: a
 //! name conflict holds the worker (WaitingConflict) until the test acts, so no copy needs slowing down.
 
-use super::harness::{Env, dialog_open, keys, open, settle, settle_until};
+use super::harness::{Env, dialog_open, keys, open, scroll_settings_to, settle, settle_until};
 use crate::app::settings_model::Settings;
 use crate::ui::clipboard::{ClipMode, FileClipboard};
 use crate::ui::tools_archive::{CreateArchiveView, JobView as _};
@@ -238,105 +238,207 @@ pub(super) fn paused_transfer(cx: &mut TestAppContext) -> (Env, PathBuf, Entity<
 }
 
 #[gpui_kit::test]
-fn t230_a_transfer_shows_the_toolbar_icon_and_keeps_the_pane_closed(cx: &mut TestAppContext) {
+fn rd10_a_transfer_shows_in_the_activity_card_and_keeps_the_pane_closed(cx: &mut TestAppContext) {
     let (env, out) = conflict_env(&["a.txt"]);
     let (ws, cx) = open(cx, &env);
-    assert!(try_find(cx, "transfers-status").is_none(), "no icon without transfers");
+    assert!(try_find(cx, "activity-card").is_none(), "no card without transfers");
 
     start(&ws, cx, TransferMode::Copy, vec![env.work().join("a.txt")], &out);
     wait_state(&ws, cx, 0, TransferState::WaitingConflict);
 
     assert!(dialog_open(cx), "the conflict dialog still opens at once");
-    let icon = try_find(cx, "transfers-status").expect("the toolbar shows the transfer icon");
-    let label = icon.label().map(|l| l.to_string()).unwrap_or_default();
-    assert!(label.starts_with("1 transfer, "), "label names count and progress: {label}");
-    assert!(label.ends_with("1 waiting for a conflict answer"), "the conflict is in the label: {label}");
+    let label = label_of(cx, "activity-card").expect("the sidebar shows the activity card");
+    assert_eq!(label, "1 transfer, 1 waiting for a conflict answer", "the live label has no percent to announce");
+    let id = ws.read_with(cx, |w, _| w.transfers[0].id.clone());
+    assert!(try_find(cx, format!("card-prog-{id}").leak()).is_some(), "the card shows the transfer's progress bar");
     assert!(!queue_open(&ws, cx), "the pane stays closed");
 }
 
 #[gpui_kit::test]
-fn t230_clicking_the_icon_opens_the_progress_popover(cx: &mut TestAppContext) {
+fn rd10_show_all_transfers_opens_the_queue_pane(cx: &mut TestAppContext) {
     let (_env, _out, ws, cx) = paused_transfer(cx);
-    assert!(try_find(cx, "transfers-details").is_none(), "the popover starts closed");
 
-    cx.update(|window, cx| window.click("transfers-status", cx));
+    cx.update(|window, cx| window.click("activity-show-all", cx));
     cx.run_until_parked();
 
-    assert!(try_find(cx, "transfers-details").is_some(), "the popover shows the Details button");
-    let id = ws.read_with(cx, |w, _| w.transfers[0].id.clone());
-    let prog: &'static str = format!("pop-prog-{id}").leak();
-    assert!(try_find(cx, prog).is_some(), "the popover shows the transfer's progress bar");
-    assert!(!queue_open(&ws, cx), "opening the popover does not open the pane");
+    assert!(queue_open(&ws, cx), "Show all transfers opens the queue pane");
+    assert!(try_find(cx, "queue-close").is_some(), "the pane is rendered");
+    cx.update(|window, cx| window.click("activity-show-all", cx));
+    cx.run_until_parked();
+    assert!(queue_open(&ws, cx), "a second click keeps the queue open");
 }
 
 #[gpui_kit::test]
-fn t230_enter_on_the_focused_icon_opens_the_popover(cx: &mut TestAppContext) {
-    let (_env, _out, _ws, cx) = paused_transfer(cx);
+fn rd10_the_card_lists_three_transfers_and_a_more_line_opens_the_queue(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, cx) = open(cx, &env);
+    let source = env.work().join("big.bin");
+    std::fs::write(&source, vec![7u8; 1 << 20]).unwrap();
+    wayfold_core::ops::slow_test_transfers(true);
+    for i in 0..5 {
+        let out = env.work().join(format!("out{i}"));
+        std::fs::create_dir(&out).unwrap();
+        start(&ws, cx, TransferMode::Copy, vec![source.clone()], &out);
+    }
+    wayfold_core::ops::slow_test_transfers(false);
+    settle(&ws, cx);
+    let ids: Vec<String> = ws.read_with(cx, |w, _| w.transfers.iter().map(|t| t.id.clone()).collect());
+    assert_eq!(ids.len(), 5, "precondition");
+
+    let rows: Vec<bool> = ids.iter().map(|id| try_find(cx, format!("card-prog-{id}").leak()).is_some()).collect();
+    assert_eq!(rows, [true, true, true, false, false], "three rows, the rest behind the more line");
+    assert_eq!(label_of(cx, "activity-more").as_deref(), Some("Show 2 more transfers"));
+
+    cx.update(|window, cx| window.click("activity-more", cx));
+    cx.run_until_parked();
+    assert!(queue_open(&ws, cx), "the more line opens the queue");
+    ws.read_with(cx, |w, _| w.transfers.iter().for_each(|t| t.handle.cancel()));
+    for ix in 0..5 {
+        wait_state(&ws, cx, ix, TransferState::Cancelled);
+    }
+}
+
+#[gpui_kit::test]
+fn rd10_pause_and_cancel_fit_in_the_card_at_the_narrowest_sidebar(cx: &mut TestAppContext) {
+    let (_env, _out, ws, cx) = paused_transfer(cx);
+    ws.update(cx, |w, cx| {
+        w.prefs.sidebar_width = crate::ui::pane_resize::SIDEBAR_MIN_W;
+        cx.notify();
+    });
+    let id = ws.read_with(cx, |w, _| w.transfers[0].id.clone());
+    let card = try_find(cx, "activity-card").expect("card").bounds();
+    let pause = try_find(cx, format!("card-pause-{id}").leak()).expect("Pause").bounds();
+    let cancel = try_find(cx, format!("card-cancel-{id}").leak()).expect("Cancel").bounds();
+    assert!(cancel.right() <= card.right(), "Cancel {cancel:?} sticks out of the card {card:?}");
+    // The state line ("Paused · 1 KB / 2 KB") shares the row with the buttons.
+    assert!(
+        cancel.right() - pause.left() <= card.size.width / 2.,
+        "the buttons leave the state text no room: {pause:?} {cancel:?} in {card:?}"
+    );
+    assert_eq!(label_of(cx, format!("card-pause-{id}").leak()).as_deref(), Some("Resume 2 items"), "icon buttons keep their names");
+    ws.read_with(cx, |w, _| w.transfers[0].handle.cancel());
+    wait_state(&ws, cx, 0, TransferState::Cancelled);
+}
+
+#[gpui_kit::test]
+fn rd10_pause_in_the_card_pauses_and_keeps_the_focus_while_progress_redraws(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, cx) = open(cx, &env);
+    super::windows::start_slow_copy(&env, &ws, cx);
+    let id = ws.read_with(cx, |w, _| w.transfers[0].id.clone());
+    let pause: &'static str = format!("card-pause-{id}").leak();
+    let focused = |cx: &mut VisualTestContext| try_find(cx, pause).and_then(|e| e.focused()) == Some(true);
     for _ in 0..80 {
-        if try_find(cx, "transfers-status").and_then(|e| e.focused()) == Some(true) {
+        if focused(cx) {
             break;
         }
         cx.update(|window, cx| window.press("tab", cx));
     }
-    assert_eq!(try_find(cx, "transfers-status").and_then(|e| e.focused()), Some(true), "Tab reaches the icon");
+    assert!(focused(cx), "Tab reaches Pause");
+    assert_eq!(label_of(cx, pause).as_deref(), Some("Pause big.bin"));
 
-    cx.update(|window, cx| window.press("enter", cx));
-    cx.run_until_parked();
+    // Progress events redraw the card many times a second.
+    let before = ws.read_with(cx, |w, _| w.transfers[0].bytes_done);
+    settle_until(&ws, cx, "progress", |cx| ws.read_with(cx, |w, _| w.transfers[0].bytes_done > before));
+    assert!(focused(cx), "a progress redraw took the focus from Pause");
 
-    assert!(try_find(cx, "transfers-details").is_some(), "Enter opens the popover");
+    cx.update(|window, cx| window.press("space", cx));
+    wait_state(&ws, cx, 0, TransferState::Paused);
+    assert_eq!(label_of(cx, pause).as_deref(), Some("Resume big.bin"), "Pause turned into Resume");
+    assert!(focused(cx), "the focus stays on the button");
+    ws.read_with(cx, |w, _| w.transfers[0].handle.cancel());
+    wait_state(&ws, cx, 0, TransferState::Cancelled);
 }
 
 #[gpui_kit::test]
-fn t230_details_opens_the_pane_and_closes_the_popover(cx: &mut TestAppContext) {
-    let (_env, _out, ws, cx) = paused_transfer(cx);
-    assert!(try_find(cx, "queue").is_none(), "no status-bar Transfers button while the pane is closed (Q-120)");
-    cx.update(|window, cx| window.click("transfers-status", cx));
-    cx.run_until_parked();
-
-    cx.update(|window, cx| window.click("transfers-details", cx));
-    cx.run_until_parked();
-
-    assert!(queue_open(&ws, cx), "Details opens the queue pane");
-    assert!(try_find(cx, "queue-close").is_some(), "the pane is rendered");
-    assert!(try_find(cx, "transfers-details").is_none(), "the popover closed");
-}
-
-#[gpui_kit::test]
-fn t230_icon_lingers_briefly_after_the_last_transfer_completes_then_hides(cx: &mut TestAppContext) {
+fn rd10_the_card_lingers_briefly_after_the_last_transfer_completes_then_hides(cx: &mut TestAppContext) {
     let (_env, out, ws, cx) = paused_transfer(cx);
-    ws.read_with(cx, |w, _| w.transfers[0].handle.resume());
+    let id = ws.read_with(cx, |w, _| w.transfers[0].id.clone());
+    cx.update(|window, cx| window.click(format!("card-pause-{id}").leak() as &'static str, cx));
     wait_state(&ws, cx, 0, TransferState::Completed);
-    assert_eq!(dir_names(&out), ["a.txt", "b.txt"]);
+    assert_eq!(dir_names(&out), ["a.txt", "b.txt"], "Resume in the card resumed the copy");
 
-    let icon = try_find(cx, "transfers-status").expect("the icon stays for a moment after finishing");
-    assert_eq!(icon.label().map(|l| l.to_string()).as_deref(), Some("No active transfers"));
+    assert_eq!(label_of(cx, "activity-card").as_deref(), Some("No active transfers"), "the card stays for a moment");
+    assert!(try_find(cx, format!("card-prog-{id}").leak()).is_none(), "the finished transfer left the card");
 
     cx.executor().advance_clock(Duration::from_secs(5));
     cx.run_until_parked();
-    assert!(try_find(cx, "transfers-status").is_none(), "the icon hides once the linger time is over");
+    assert!(try_find(cx, "activity-card").is_none(), "the card hides once the linger time is over");
 }
 
-#[gpui_kit::test]
-fn t230_a_failed_transfer_keeps_the_icon_until_cleared(cx: &mut TestAppContext) {
+/// Copies `a.txt` into a read-only folder, so transfer 0 fails; `None` when running as root.
+fn failed_transfer(cx: &mut TestAppContext) -> Option<(Env, Entity<Workspace>, &mut VisualTestContext)> {
     let env = Env::new(&["a.txt"]);
-    let out = env.work().join("out");
+    let out = env.work().join("read-only");
     std::fs::create_dir(&out).unwrap();
     std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o555)).unwrap();
     if std::fs::write(out.join("probe"), b"x").is_ok() {
         std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)).unwrap();
         eprintln!("skipped: running as root");
-        return;
+        return None;
     }
     let (ws, cx) = open(cx, &env);
     start(&ws, cx, TransferMode::Copy, vec![env.work().join("a.txt")], &out);
     settle_until(&ws, cx, "transfer 0 final", |cx| states(&ws, cx).first().is_some_and(|s| s.is_final()));
     std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(states(&ws, cx), [TransferState::Failed]);
+    Some((env, ws, cx))
+}
+
+/// Starts `count` slow copies of a 1 MB file after the transfers already queued, and waits until they run.
+fn start_slow_copies(env: &Env, ws: &Entity<Workspace>, cx: &mut VisualTestContext, count: usize) {
+    let source = env.work().join("big.bin");
+    std::fs::write(&source, vec![7u8; 1 << 20]).unwrap();
+    let first = ws.read_with(cx, |w, _| w.transfers.len());
+    wayfold_core::ops::slow_test_transfers(true);
+    for i in 0..count {
+        let out = env.work().join(format!("slow{i}"));
+        std::fs::create_dir(&out).unwrap();
+        start(ws, cx, TransferMode::Copy, vec![source.clone()], &out);
+    }
+    wayfold_core::ops::slow_test_transfers(false);
+    for ix in first..first + count {
+        wait_state(ws, cx, ix, TransferState::Running);
+    }
+}
+
+fn cancel_all(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    ws.read_with(cx, |w, _| w.transfers.iter().for_each(|t| t.handle.cancel()));
+    settle_until(ws, cx, "all final", |cx| states(ws, cx).iter().all(|s| s.is_final()));
+}
+
+#[gpui_kit::test]
+fn rd10_live_transfers_come_before_an_old_failure_in_the_card(cx: &mut TestAppContext) {
+    let Some((env, ws, cx)) = failed_transfer(cx) else { return };
+    start_slow_copies(&env, &ws, cx, 3);
+    let ids: Vec<String> = ws.read_with(cx, |w, _| w.transfers.iter().map(|t| t.id.clone()).collect());
+
+    let rows: Vec<bool> = ids.iter().map(|id| try_find(cx, format!("card-prog-{id}").leak()).is_some()).collect();
+    assert_eq!(rows, [false, true, true, true], "the three running transfers show, the failure is behind the more line");
+    assert_eq!(label_of(cx, "activity-more").as_deref(), Some("Show 1 more transfer"));
+    cancel_all(&ws, cx);
+}
+
+#[gpui_kit::test]
+fn rd10_the_chip_shows_the_running_transfer_and_an_alert_for_a_failed_one(cx: &mut TestAppContext) {
+    let Some((env, ws, cx)) = failed_transfer(cx) else { return };
+    start_slow_copies(&env, &ws, cx, 1);
+    ws.update_in(cx, |w, window, cx| w.toggle_sidebar(window, cx));
+    let running = ws.read_with(cx, |w, _| w.transfers[1].id.clone());
+
+    assert!(try_find(cx, "activity-chip").is_some(), "the key bar shows the chip");
+    assert!(cx.debug_bounds(format!("activity-chip-transfer-{running}").leak()).is_some(), "the chip names the running transfer");
+    assert!(cx.debug_bounds("activity-chip-alert").is_some(), "the alert icon tells about the failure");
+    cancel_all(&ws, cx);
+}
+
+#[gpui_kit::test]
+fn rd10_a_failed_transfer_keeps_the_card_until_cleared(cx: &mut TestAppContext) {
+    let Some((_env, ws, cx)) = failed_transfer(cx) else { return };
 
     cx.executor().advance_clock(Duration::from_secs(5));
     cx.run_until_parked();
-    let icon = try_find(cx, "transfers-status").expect("a failure keeps the icon");
-    assert_eq!(icon.label().map(|l| l.to_string()).as_deref(), Some("1 failed"));
+    assert_eq!(label_of(cx, "activity-card").as_deref(), Some("1 failed"), "a failure keeps the card");
 
     ws.update(cx, |w, cx| {
         w.queue_open = true;
@@ -345,7 +447,7 @@ fn t230_a_failed_transfer_keeps_the_icon_until_cleared(cx: &mut TestAppContext) 
     assert!(try_find(cx, "queue-clear").is_some(), "the pane shows Clear finished");
     cx.update(|window, cx| window.click("queue-clear", cx));
     cx.run_until_parked();
-    assert!(try_find(cx, "transfers-status").is_none(), "Clear finished hides it");
+    assert!(try_find(cx, "activity-card").is_none(), "Clear finished hides it");
 }
 
 fn label_of(cx: &mut VisualTestContext, id: &'static str) -> Option<String> {
@@ -353,27 +455,25 @@ fn label_of(cx: &mut VisualTestContext, id: &'static str) -> Option<String> {
 }
 
 #[gpui_kit::test]
-fn t230_cancel_in_the_popover_cancels_and_the_icon_lingers_neutrally(cx: &mut TestAppContext) {
+fn rd10_cancel_in_the_card_cancels_and_the_card_lingers_neutrally(cx: &mut TestAppContext) {
     let (_env, _out, ws, cx) = paused_transfer(cx);
-    cx.update(|window, cx| window.click("transfers-status", cx));
-    cx.run_until_parked();
     let id = ws.read_with(cx, |w, _| w.transfers[0].id.clone());
-    let cancel: &'static str = format!("pop-cancel-{id}").leak();
-    let pause: &'static str = format!("pop-pause-{id}").leak();
+    let cancel: &'static str = format!("card-cancel-{id}").leak();
+    let pause: &'static str = format!("card-pause-{id}").leak();
     assert_eq!(label_of(cx, cancel).as_deref(), Some("Cancel 2 items"), "screen readers hear which transfer");
     assert_eq!(label_of(cx, pause).as_deref(), Some("Resume 2 items"));
 
     cx.update(|window, cx| window.click(cancel, cx));
     wait_state(&ws, cx, 0, TransferState::Cancelled);
 
-    assert_eq!(label_of(cx, "transfers-status").as_deref(), Some("No active transfers"), "cancelled is not \"finished\"");
+    assert_eq!(label_of(cx, "activity-card").as_deref(), Some("No active transfers"), "cancelled is not \"finished\"");
     cx.executor().advance_clock(Duration::from_secs(5));
     cx.run_until_parked();
-    assert!(try_find(cx, "transfers-status").is_none(), "the icon hides once the linger time is over");
+    assert!(try_find(cx, "activity-card").is_none(), "the card hides once the linger time is over");
 }
 
 #[gpui_kit::test]
-fn t230_a_later_transfer_extends_the_linger_of_an_earlier_one(cx: &mut TestAppContext) {
+fn rd10_a_later_transfer_extends_the_linger_of_an_earlier_one(cx: &mut TestAppContext) {
     let (env, out, ws, cx) = paused_transfer(cx);
     ws.read_with(cx, |w, _| w.transfers[0].handle.resume());
     wait_state(&ws, cx, 0, TransferState::Completed);
@@ -388,11 +488,27 @@ fn t230_a_later_transfer_extends_the_linger_of_an_earlier_one(cx: &mut TestAppCo
 
     cx.executor().advance_clock(Duration::from_secs(2));
     cx.run_until_parked();
-    assert!(try_find(cx, "transfers-status").is_some(), "A's timer ran out, but B finished only 2 s ago");
+    assert!(try_find(cx, "activity-card").is_some(), "A's timer ran out, but B finished only 2 s ago");
 
     cx.executor().advance_clock(Duration::from_secs(3));
     cx.run_until_parked();
-    assert!(try_find(cx, "transfers-status").is_none(), "hidden 4 s after B");
+    assert!(try_find(cx, "activity-card").is_none(), "hidden 4 s after B");
+}
+
+#[gpui_kit::test]
+fn rd10_a_hidden_sidebar_shows_the_chip_and_clicking_it_shows_the_sidebar(cx: &mut TestAppContext) {
+    let (_env, _out, ws, cx) = paused_transfer(cx);
+    assert!(try_find(cx, "activity-chip").is_none(), "no chip while the sidebar shows the card");
+
+    ws.update_in(cx, |w, window, cx| w.toggle_sidebar(window, cx));
+    assert!(try_find(cx, "activity-card").is_none(), "the card went with the sidebar");
+    let label = label_of(cx, "activity-chip").expect("the key bar shows the chip");
+    assert!(label.starts_with("Show activity: 1 transfer"), "{label}");
+
+    cx.update(|window, cx| window.click("activity-chip", cx));
+    settle(&ws, cx);
+    assert!(!ws.read_with(cx, |w, _| w.prefs.sidebar_hidden), "the click showed the sidebar");
+    assert!(try_find(cx, "activity-card").is_some() && try_find(cx, "activity-chip").is_none());
 }
 
 /// The label of the verify report of transfer `ix`, or with `line` of its problem line.
@@ -415,6 +531,7 @@ fn fw24_settings_default_verifies_new_transfers_and_details_show_the_report(cx: 
     std::fs::create_dir(&out2).unwrap();
     let (ws, cx) = open(cx, &env);
     keys(&ws, cx, "cmd-, cmd-2");
+    scroll_settings_to(cx, "settings-verify-size");
     cx.update(|window, cx| window.click("settings-verify-size", cx));
     settle(&ws, cx);
     assert_eq!(cx.read(|cx| cx.global::<Settings>().transfer_verify), Verify::Size);

@@ -5,7 +5,7 @@ use super::harness::{Env, open, settle, settle_until};
 use crate::app::actions::{TogglePreview, ToggleQueue, ToggleSplit};
 use crate::terminal_view::TerminalPanel;
 use crate::ui::pane_resize::{BOTTOM_PANE_MIN_H, MIN_BROWSER_H, SIDEBAR_MAX_W, SIDEBAR_MIN_W};
-use crate::ui::theme::{MIN_LIST_W, PREVIEW_W, QUEUE_H, SIDEBAR_W, STATUS_BAR_H, TERMINAL_H, TOOLBAR_H};
+use crate::ui::theme::{MIN_LIST_W, PREVIEW_W, QUEUE_H, SIDEBAR_W, STATUS_BAR_H, STRIP_W, TERMINAL_H, TOOLBAR_H};
 use crate::ui::workspace::{LIST_COLUMN_MAX_W, LIST_COLUMN_MIN_W, Prefs, Workspace};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -114,6 +114,32 @@ fn a_dragged_list_column_width_survives_a_restart(cx: &mut TestAppContext) {
     assert_eq!(prefs(&reopened, cx).list_columns, widths);
 }
 
+/// RD-20: in a narrow pane Kind, then Modified, give way instead of being cut; every shown column fits the pane.
+#[gpui_kit::test]
+fn narrow_split_panes_hide_kind_then_modified_instead_of_cutting_them(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    cx.dispatch_action(ToggleSplit);
+    settle(&ws, cx);
+    // (window width, Kind shown, Modified shown) with the default column widths (750 pt in all).
+    for (width, kind, modified) in [(2400., true, true), (1600., false, true), (1100., false, false)] {
+        cx.simulate_resize(size(px(width), px(800.)));
+        cx.update(|window, cx| window.render_frame(cx));
+        for (ix, kind_id, modified_id, size_id) in
+            [(0, "th-resize-0-2", "th-resize-0-3", "th-resize-0-1"), (1, "th-resize-1-2", "th-resize-1-3", "th-resize-1-1")]
+        {
+            let shown = (bounds_of(cx, kind_id).is_some(), bounds_of(cx, modified_id).is_some());
+            assert_eq!(shown, (kind, modified), "pane {ix} at {width} pt: (Kind, Modified)");
+            let pane = bounds_of(cx, if ix == 0 { "pane-header-0" } else { "pane-header-1" }).expect("pane header");
+            let last = [modified_id, kind_id, size_id].into_iter().find_map(|id| bounds_of(cx, id)).expect("Size stays");
+            // Name and Size alone may still be wider than the narrowest pane: they never give way.
+            if modified {
+                assert!(last.right() <= pane.right(), "pane {ix} at {width} pt: the last column ends inside the pane");
+            }
+        }
+    }
+}
+
 #[gpui_kit::test]
 fn the_sidebar_handle_resizes_clamps_resets_and_persists(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt"]);
@@ -165,11 +191,14 @@ fn the_split_handle_resizes_both_panes_clamps_and_resets(cx: &mut TestAppContext
     cx.dispatch_action(ToggleSplit);
     settle(&ws, cx);
     let viewport_w = cx.update(|window, _| window.viewport_size().width.to_f64() as f32);
-    let area = viewport_w - SIDEBAR_W;
-    let middle = bounds_of(cx, "split-resize").expect("split handle").left();
+    // RD-16: the panes share the room beside the action strip; the handle is centred on its left edge.
+    let area = viewport_w - SIDEBAR_W - STRIP_W;
+    let middle = bounds_of(cx, "split-resize").expect("split handle").center().x;
     assert_eq!(middle, px(SIDEBAR_W + area / 2.), "panes start equal");
+    assert_eq!(cx.update(|window, _| window.find("pane-strip").bounds().left()), middle, "the handle is centred on the strip's left edge");
 
     drag(cx, "split-resize", |from| point(from.x + px(100.), from.y));
+    assert_eq!(bounds_of(cx, "split-resize").expect("split handle").center().x, middle + px(100.), "the handle follows the pointer");
     let ratio = prefs(&ws, cx).split_ratio;
     assert!(ratio > 0.55, "ratio after drag: {ratio}");
     let first = ws.read_with(cx, |w, _| w.pane_width(0, viewport_w));
@@ -274,10 +303,10 @@ fn terminal_and_queue_fit_together_in_the_smallest_window(cx: &mut TestAppContex
     cx.dispatch_action(ToggleQueue);
     cx.simulate_resize(size(px(760.), px(500.)));
 
-    let status = bounds_of(cx, "status-bar").expect("status bar is drawn");
+    let key_bar = bounds_of(cx, "key-bar").expect("key bar is drawn");
     let queue = bounds_of(cx, "queue").expect("queue is drawn");
-    assert_eq!(status.bottom(), px(500.), "the status bar stays inside the window");
-    assert!(queue.bottom() <= status.top(), "queue ends at {:?}, status bar starts at {:?}", queue.bottom(), status.top());
+    assert_eq!(key_bar.bottom(), px(500.), "the key bar stays inside the window");
+    assert!(queue.bottom() <= key_bar.top(), "queue ends at {:?}, key bar starts at {:?}", queue.bottom(), key_bar.top());
     assert!(queue.size.height > px(0.), "the queue keeps some height");
     let terminal_top = bounds_of(cx, "terminal-resize").expect("terminal handle").top();
     assert_eq!(terminal_top, px(TOOLBAR_H + MIN_BROWSER_H + BORDER), "the browser keeps its room");

@@ -191,7 +191,8 @@ impl Workspace {
             .on_action(cx.listener(|w, _: &PasteIntoFolder, window, cx| w.paste_into_folder(window, cx)))
             .on_action(cx.listener(|w, _: &CopyToOtherPane, window, cx| w.transfer_to_other_pane(TransferMode::Copy, window, cx)))
             .on_action(cx.listener(|w, _: &MoveToOtherPane, window, cx| w.transfer_to_other_pane(TransferMode::Move, window, cx)))
-            .on_action(cx.listener(|w, _: &MoveOrCopyTo, window, cx| w.move_to_dialog(window, cx)))
+            .on_action(cx.listener(|w, _: &MoveOrCopyTo, window, cx| w.move_to_dialog(TransferMode::Move, window, cx)))
+            .on_action(cx.listener(|w, _: &CopyTo, window, cx| w.move_to_dialog(TransferMode::Copy, window, cx)))
             .on_action(cx.listener(|w, _: &TrashItems, _, cx| w.trash_selected(cx)))
             .on_action(cx.listener(|w, _: &RenameItem, window, cx| w.rename_dialog(window, cx)))
             .on_action(cx.listener(|w, _: &NewFolder, window, cx| w.create(true, window, cx)))
@@ -259,6 +260,7 @@ impl Workspace {
             self.notify_status("Clipboard is empty", cx);
             return;
         };
+        self.leave_overview(cx);
         if self.refuse_into_itself(&sources, &dest, cx) {
             return;
         }
@@ -267,9 +269,9 @@ impl Workspace {
     }
 
     /// FW-02: copies or moves the selection into the other pane's folder after a confirm that names
-    /// it. Without a second pane or a selection nothing happens.
+    /// it. Without a second pane, a selection or a folder shown there (RD-19 Overview) nothing happens.
     fn transfer_to_other_pane(&mut self, mode: TransferMode, window: &mut Window, cx: &mut Context<Self>) {
-        if self.panes.len() < 2 {
+        if self.panes.len() < 2 || self.panes[1 - self.active_pane].tab().overview {
             return;
         }
         let sources: Vec<PathBuf> = self.selected_entries().into_iter().map(|e| e.path).collect();
@@ -433,6 +435,7 @@ impl Workspace {
     }
 
     fn create(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_overview(cx);
         let dir = self.tab().location.clone();
         let base = if folder { "untitled folder" } else { "untitled.txt" };
         let fut = self.pool_for(&dir).run(move || {

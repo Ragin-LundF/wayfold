@@ -1,16 +1,16 @@
 //! Spec 10 T4/T5/T7: the Appearance, Browser and Compression tabs, the archive dialogs' folder
 //! field, the folder menu item "Open in New Tab" and the "Could not save settings" notice.
 
-use super::harness::{Env, dialog_open, keys, menu_item, open, right_click_row, settle, settle_until};
+use super::harness::{Env, dialog_open, keys, menu_item, open, right_click_row, scroll_settings_to, set_ui_size, settle, settle_until};
 use crate::app::actions::{OpenInNewTab, TogglePreview, ToggleShellIntegration, ToggleTheme, ViewIcons, palette_commands, set_menus};
-use crate::app::settings_model::{Destination, FolderClick, SAVE_FAILURES_REPORTED, Settings, UiSize};
-use crate::ui::chrome::status_info;
+use crate::app::settings_model::{Accent, Destination, FolderClick, SAVE_FAILURES_REPORTED, Settings, UiSize};
+use crate::ui::chrome::{PaneCounts, status_info};
 use crate::ui::clipboard::{ClipMode, FileClipboard};
 use crate::ui::preview::preview_size;
 use crate::ui::settings::{SettingsTab, label_tab};
 use crate::ui::settings_tabs::{
     AUTOMATIC_SHELL, LABEL_FOLDER_CLICK, LABEL_SIZE_BASE, LABEL_TERMINAL_FONT, LABEL_TERMINAL_RESET, LABEL_THEME, LABEL_UI_SIZE,
-    chosen_shell_label, label_terminal_larger, label_terminal_smaller, size_example,
+    chosen_shell_label, label_accent, label_terminal_larger, label_terminal_smaller, size_example,
 };
 use crate::ui::theme::{self, BASE_FONT_SIZE, Palette, ROW_H, STATUS_H, palette, ui_scale};
 use crate::ui::tools_archive::{CANNOT_WRITE, CreateArchiveView, DestField, ExtractArchiveView, NO_FOLDER};
@@ -18,8 +18,8 @@ use crate::ui::workspace::Workspace;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    Action as _, AnyView, AppContext as _, Entity, Modifiers, OwnedMenuItem, ParentElement as _, Pixels, ScrollDelta, ScrollEvent,
-    TestAppContext, TextStyle, VisualTestContext, point, px, rems,
+    Action as _, AnyView, AppContext as _, Entity, Modifiers, OwnedMenuItem, ParentElement as _, Pixels, TestAppContext, TextStyle,
+    VisualTestContext, point, px, rems, rgb,
 };
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -80,15 +80,92 @@ fn t4_theme_segment_switches_the_palette_at_once_and_saves(cx: &mut TestAppConte
 
     click(&ws, cx, "settings-theme-light");
     assert!(settings(cx).light_theme);
-    assert_eq!(cx.read(|cx| palette(cx).canvas), Palette::light().canvas);
+    assert_eq!(cx.read(|cx| palette(cx).canvas), Palette::new(false, Accent::Blue).canvas);
     assert!(!cx.update(|_, cx| cx.theme().is_dark()));
     assert_eq!(checked(cx, "settings-theme-light"), Some(true));
     saved_settings_match(&ws, cx, |s| s.light_theme);
 
     click(&ws, cx, "settings-theme-dark");
-    assert_eq!(cx.read(|cx| palette(cx).canvas), Palette::dark().canvas);
+    assert_eq!(cx.read(|cx| palette(cx).canvas), Palette::new(true, Accent::Blue).canvas);
     saved_settings_match(&ws, cx, |s| !s.light_theme);
     assert!(dialog_open(cx), "a change keeps Settings open");
+}
+
+/// RD-03: a swatch click sets the highlight color at once, recolors the palette, saves it and marks the swatch.
+#[gpui_kit::test]
+fn rd03_highlight_swatch_click_recolors_and_saves(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    keys(&ws, cx, "cmd-, cmd-4");
+    assert_eq!(checked(cx, "settings-accent-blue"), Some(true), "Blue is the default");
+
+    click(&ws, cx, "settings-accent-purple");
+    assert_eq!(settings(cx).accent, Accent::Purple);
+    assert_eq!(cx.read(|cx| palette(cx).accent), rgb(theme::accent_rgb(Accent::Purple, true)).into());
+    assert_eq!(checked(cx, "settings-accent-purple"), Some(true));
+    assert_eq!(checked(cx, "settings-accent-blue"), Some(false));
+    let label = cx.update(|window, _| window.find("settings-accent-purple").label().map(str::to_owned));
+    assert_eq!(label.as_deref(), Some(label_accent("Purple", true).as_str()));
+    saved_settings_match(&ws, cx, |s| s.accent == Accent::Purple);
+
+    // The light theme keeps the choice and takes Purple's light shade.
+    click(&ws, cx, "settings-theme-light");
+    assert_eq!(cx.read(|cx| palette(cx).accent), rgb(theme::accent_rgb(Accent::Purple, false)).into());
+    assert!(dialog_open(cx), "a change keeps Settings open");
+}
+
+/// RD-20: the chosen color's name stands beside the swatches; System names the macOS color it follows.
+#[gpui_kit::test]
+fn rd20_the_chosen_highlight_color_is_named_beside_the_swatches(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    keys(&ws, cx, "cmd-, cmd-4");
+    let shown_name = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.find("settings-accent-name").label().map(str::to_owned)
+        })
+    };
+    assert_eq!(shown_name(cx).as_deref(), Some("Blue"));
+
+    click(&ws, cx, "settings-accent-purple");
+    assert_eq!(shown_name(cx).as_deref(), Some("Purple"));
+
+    theme::TEST_SYSTEM_ACCENT.set(Some(3));
+    click(&ws, cx, "settings-accent-system");
+    theme::TEST_SYSTEM_ACCENT.set(None);
+    assert_eq!(shown_name(cx).as_deref(), Some("System (Green)"));
+    let tip = cx.update(|window, _| window.find("settings-accent-system").label().map(str::to_owned));
+    assert_eq!(tip.as_deref(), Some(label_accent("System", true).as_str()), "the swatch keeps its accessible label");
+}
+
+#[gpui_kit::test]
+fn rd03_highlight_swatches_are_reachable_by_keyboard(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    keys(&ws, cx, "cmd-, cmd-4");
+    let mut presses = 0;
+    while cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.find("settings-accent-green").focused()
+    }) != Some(true)
+    {
+        assert!(presses < 40, "Tab never reached the Green swatch");
+        keys(&ws, cx, "tab");
+        presses += 1;
+    }
+    // Key down and up: a focused control is pressed on key up.
+    cx.update(|window, cx| window.press("space", cx));
+    settle(&ws, cx);
+    assert_eq!(settings(cx).accent, Accent::Green);
+    assert!(dialog_open(cx), "Space picks the color and keeps Settings open");
+
+    keys(&ws, cx, "tab");
+    assert_eq!(cx.update(|window, _| window.find("settings-accent-graphite").focused()), Some(true));
+    cx.update(|window, cx| window.press("enter", cx));
+    settle(&ws, cx);
+    assert!(!dialog_open(cx), "Return on a focused swatch is the dialog's Done");
+    assert_eq!(settings(cx).accent, Accent::Green, "Return does not pick the focused swatch");
 }
 
 /// The General tab is taller than its fixed-height body: Tab must bring the last control into view.
@@ -161,15 +238,6 @@ fn t4_each_text_size_scales_every_window_and_no_fixed_row_clips(cx: &mut TestApp
     assert_eq!(cx.update(|window, _| window.rem_size()), px(BASE_FONT_SIZE * ui_scale(UiSize::Large)));
 }
 
-/// Sets the text size as the Appearance segment does and draws a frame.
-fn set_ui_size(cx: &mut VisualTestContext, size: UiSize) {
-    cx.update(|window, cx| {
-        Settings::update(cx, |s| s.ui_size = size);
-        theme::apply(cx);
-        window.render_frame(cx);
-    });
-}
-
 fn px_f32(p: Pixels) -> f32 {
     p.to_f64() as f32
 }
@@ -210,7 +278,12 @@ fn t4_icon_tiles_do_not_clip_at_any_text_size(cx: &mut TestAppContext) {
         let tile = cx.debug_bounds("icon-tile-a rather long file name that wraps twice.txt").expect("tile is drawn");
         let marks = cx.debug_bounds("icon-marks-a rather long file name that wraps twice.txt").expect("mark row is drawn");
         let label = cx.debug_bounds("icon-name-a rather long file name that wraps twice.txt").expect("name is drawn");
-        let two_lines = px_f32(line_height(cx, 0.75)) * 2.;
+        // Built as GPUI lays out text: each line's unrounded height snapped to the device pixel grid.
+        let two_lines = cx.update(|window, _| {
+            let style = TextStyle { font_size: rems(0.75).into(), ..window.text_style() };
+            let font_size = style.font_size.to_pixels(window.rem_size());
+            px_f32(window.pixel_snap(style.line_height.to_pixels(font_size.into(), window.rem_size()))) * 2.
+        });
         assert!(
             (px_f32(label.size.height) - two_lines).abs() < 0.5,
             "{size:?}: the name is squeezed to {:?} of {two_lines}",
@@ -242,7 +315,9 @@ fn t4_terminal_grid_follows_the_font_size_live(cx: &mut TestAppContext) {
     let (rows, cols) = grid(cx).unwrap();
 
     keys(&ws, cx, "cmd-, cmd-4");
+    // The growing sample pushes the buttons below the fold.
     for _ in 0..6 {
+        scroll_settings_to(cx, "settings-terminal-larger");
         click(&ws, cx, "settings-terminal-larger");
     }
     assert_eq!(settings(cx).terminal_font_size, 18);
@@ -250,6 +325,7 @@ fn t4_terminal_grid_follows_the_font_size_live(cx: &mut TestAppContext) {
     assert!(big_rows < rows && big_cols < cols, "18 pt grid {big_rows}x{big_cols} is not smaller than 12 pt {rows}x{cols}");
     saved_settings_match(&ws, cx, |s| s.terminal_font_size == 18);
 
+    scroll_settings_to(cx, "settings-terminal-reset");
     click(&ws, cx, "settings-terminal-reset");
     assert_eq!(grid(cx), Some((rows, cols)), "Reset gives the 12 pt grid back");
     assert!(cx.update(|window, _| window.try_find("settings-terminal-reset")).is_none(), "Reset shows only off the default");
@@ -352,9 +428,11 @@ fn t5_size_units_switch_the_status_bar_and_preview_at_once(cx: &mut TestAppConte
     let (ws, cx) = open(cx, &env);
     keys(&ws, cx, "down");
     let shown = |cx: &mut VisualTestContext| {
-        ws.read_with(cx, |w, _| (status_info(w), preview_size(w, &w.focused_entry().expect("data.bin selected")).to_string()))
+        ws.read_with(cx, |w, _| {
+            (status_info(&PaneCounts::of(w, w.active_pane)), preview_size(w, &w.focused_entry().expect("data.bin selected")).to_string())
+        })
     };
-    assert_eq!(shown(cx), ("1 items · 1 selected · 1.5 KB".to_string(), "1.5 KB · 1536 bytes".to_string()));
+    assert_eq!(shown(cx), ("1 item · 1 selected · 1.5 KB".to_string(), "1.5 KB · 1536 bytes".to_string()));
 
     keys(&ws, cx, "cmd-, cmd-2");
     assert_eq!(checked(cx, "settings-folder-tab"), Some(true));
@@ -362,7 +440,7 @@ fn t5_size_units_switch_the_status_bar_and_preview_at_once(cx: &mut TestAppConte
     saved_settings_match(&ws, cx, |s| s.folder_click == FolderClick::NewWindow);
 
     click(&ws, cx, "settings-size-binary");
-    assert_eq!(shown(cx), ("1 items · 1 selected · 1.5 KiB".to_string(), "1.5 KiB · 1536 bytes".to_string()));
+    assert_eq!(shown(cx), ("1 item · 1 selected · 1.5 KiB".to_string(), "1.5 KiB · 1536 bytes".to_string()));
     saved_settings_match(&ws, cx, |s| s.size_base == SizeBase::Binary);
 
     // Not a click (a click redraws its window anyway): only `Settings::update` can bring this change
@@ -617,16 +695,8 @@ fn t203_shell_menu_saves_a_listed_shell_and_automatic_clears_it(cx: &mut TestApp
     let shell = wayfold_core::terminal::available_shells().into_iter().next().expect("/etc/shells lists a shell");
     let pick = |cx: &mut VisualTestContext, label: &str| {
         cx.dispatch_action(crate::app::actions::OpenSettings);
-        // The Terminal section sits below the fold of the General tab in the test window.
-        let over_general = cx.update(|window, cx| {
-            window.render_frame(cx);
-            window.find("settings-network-devices").bounds().center()
-        });
-        cx.simulate_event(ScrollEvent {
-            position: over_general,
-            delta: ScrollDelta::Pixels(point(px(0.), px(-1000.))),
-            ..Default::default()
-        });
+        // The Terminal section sits below the fold of the General tab.
+        scroll_settings_to(cx, "settings-terminal-shell");
         click(&ws, cx, "settings-terminal-shell");
         let item = menu_item(cx, label).unwrap_or_else(|| panic!("{label} is in the shell menu"));
         cx.simulate_click(item.bounds().center(), Modifiers::none());

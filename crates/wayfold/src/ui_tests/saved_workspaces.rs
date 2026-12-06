@@ -1,6 +1,6 @@
 //! FW-30 saved workspaces: save from the palette, switch back, rename, delete; transfers survive a switch.
 
-use super::harness::{Env, dialog_open, keys, open};
+use super::harness::{Env, dialog_open, keys, menu_item, open, settle};
 use super::terminal::open_terminal;
 use super::transfers::wait_state;
 use crate::app::actions::{DeleteWorkspace, RenameWorkspace, SaveWorkspace, SwitchWorkspace};
@@ -8,7 +8,7 @@ use crate::app::saved_workspace::{SavedWorkspace, load_all, update_all};
 use crate::app::state::{Session, ViewMode};
 use crate::ui::workspace::Workspace;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{Action, Entity, TestAppContext, VisualTestContext};
+use gpui_kit::{Action, Entity, Modifiers, TestAppContext, VisualTestContext};
 use std::path::PathBuf;
 use wayfold_core::ops::{TransferMode, TransferState};
 
@@ -145,4 +145,76 @@ fn fw30_the_terminal_folder_comes_from_the_shell_and_its_visibility_is_restored(
     run(&ws, cx, SwitchWorkspace, "shell");
     assert!(ws.read_with(cx, |w, _| w.terminal_open), "the terminal shows again");
     assert_eq!(ws.read_with(cx, |w, _| w.tab().location.clone()), sub);
+}
+
+/// The title bar switcher's accessible name, which carries the shown workspace name.
+fn switcher_label(cx: &mut VisualTestContext) -> Option<String> {
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.find("workspace-switcher").label().map(str::to_owned)
+    })
+}
+
+fn open_switcher(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("workspace-switcher", cx);
+    });
+    settle(ws, cx);
+}
+
+#[gpui_kit::test]
+fn rd11_the_switcher_names_the_last_saved_or_switched_workspace_and_switches_from_its_menu(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    assert_eq!(switcher_label(cx).as_deref(), Some("Workspaces"), "nothing saved or switched to in this window");
+
+    run(&ws, cx, SaveWorkspace, "Photos");
+    assert_eq!(switcher_label(cx).as_deref(), Some("Workspace Photos"));
+    let photos = tabs(&ws, cx);
+    keys(&ws, cx, "cmd-t");
+    run(&ws, cx, SaveWorkspace, "Music");
+    assert_eq!(switcher_label(cx).as_deref(), Some("Workspace Music"));
+
+    open_switcher(&ws, cx);
+    assert!(menu_item(cx, "Music").is_some() && menu_item(cx, "Save Workspace…").is_some(), "the saved list, then the commands");
+    let item = menu_item(cx, "Photos").expect("Photos is in the menu");
+    cx.simulate_click(item.bounds().center(), Modifiers::none());
+    settle(&ws, cx);
+    assert_eq!(tabs(&ws, cx), photos, "the click switched to Photos");
+    assert_eq!(switcher_label(cx).as_deref(), Some("Workspace Photos"));
+
+    run(&ws, cx, RenameWorkspace, "mus");
+    cx.simulate_input("Songs");
+    keys(&ws, cx, "enter");
+    assert_eq!(switcher_label(cx).as_deref(), Some("Workspace Photos"), "renaming another workspace keeps the label");
+    run(&ws, cx, RenameWorkspace, "pho");
+    cx.simulate_input("Pictures");
+    keys(&ws, cx, "enter");
+    assert_eq!(switcher_label(cx).as_deref(), Some("Workspace Pictures"), "renaming the current one follows");
+
+    run(&ws, cx, DeleteWorkspace, "son");
+    assert_eq!(switcher_label(cx).as_deref(), Some("Workspace Pictures"), "deleting another workspace keeps the label");
+    run(&ws, cx, DeleteWorkspace, "pic");
+    assert_eq!(switcher_label(cx).as_deref(), Some("Workspaces"), "deleting the current one clears it");
+}
+
+#[gpui_kit::test]
+fn rd11_opening_the_switcher_forgets_a_name_another_window_renamed_or_deleted(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    run(&ws, cx, SaveWorkspace, "Photos");
+    run(&ws, cx, SaveWorkspace, "Music");
+    assert_eq!(switcher_label(cx).as_deref(), Some("Workspace Music"));
+
+    open_switcher(&ws, cx);
+    assert_eq!(switcher_label(cx).as_deref(), Some("Workspace Music"), "a name that is still saved stays");
+    keys(&ws, cx, "escape");
+
+    // Another window renames it: this window learns it only from the file.
+    update_all(|list| list.iter_mut().filter(|s| s.name == "Music").for_each(|s| s.name = "Songs".into())).unwrap();
+    assert_eq!(switcher_label(cx).as_deref(), Some("Workspace Music"), "precondition: nothing told this window");
+    open_switcher(&ws, cx);
+    assert_eq!(switcher_label(cx).as_deref(), Some("Workspaces"), "the renamed name is no longer shown");
+    assert!(menu_item(cx, "Songs").is_some(), "the menu lists the new name");
 }

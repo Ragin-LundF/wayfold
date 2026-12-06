@@ -130,6 +130,7 @@ impl Workspace {
     pub fn transfer_shelf_here(&mut self, mode: TransferMode, window: &mut Window, cx: &mut Context<Self>) {
         // The shelf buttons focus the shelf; back in the list, Cmd+Z undoes this transfer.
         self.focus_browser(window, cx);
+        self.leave_overview(cx);
         let dest = self.tab().location.clone();
         // Items already in this folder would only meet themselves in a name conflict.
         let candidates = existing_items_now(cx).into_iter().filter(|p| p.parent() != Some(dest.as_path()));
@@ -207,7 +208,7 @@ pub fn render_shelf(window: &mut Window, p: &Palette, cx: &mut Context<Workspace
 }
 
 /// SHELF with Clear on the heading line, Copy/Move here on a second line: one line is too narrow
-/// for all three in the default sidebar width.
+/// for all three in the default sidebar width. Large text in the slim sidebar wraps Move here once more.
 fn shelf_heading(empty: bool, p: &Palette) -> impl IntoElement {
     let action_button =
         |id: &'static str, label: &'static str, tip: &'static str| Button::new(id).ghost().xsmall().label(label).tooltip(tip);
@@ -218,6 +219,7 @@ fn shelf_heading(empty: bool, p: &Palette) -> impl IntoElement {
         )
     });
     let actions = h_flex()
+        .flex_wrap()
         .px_1()
         .gap_1()
         .child(

@@ -92,6 +92,9 @@ pub struct Tab {
     /// not persisted; every expanded folder's ancestors up to `location` are expanded too (`expand`
     /// and `collapse` keep this rule).
     pub expanded: HashSet<PathBuf>,
+    /// RD-19: the tab shows the Overview page instead of `location`, which stays its real folder for
+    /// everything that reads it. Any navigation clears it; it is neither a history step nor saved.
+    pub overview: bool,
 }
 
 impl Tab {
@@ -111,6 +114,7 @@ impl Tab {
             generation: next_id(),
             resolved_location: None,
             expanded: HashSet::new(),
+            overview: false,
         }
     }
 
@@ -120,11 +124,21 @@ impl Tab {
     }
 
     pub fn title(&self) -> String {
-        display_name(&self.location)
+        if self.overview { "Overview".into() } else { display_name(&self.location) }
     }
 
-    /// Navigate to `path`, pushing history. Returns false when already there.
+    /// RD-19: shows the Overview; nothing of the folder stays selected or filtered.
+    pub fn show_overview(&mut self) {
+        self.overview = true;
+        self.filter.clear();
+        self.selection_mut().clear();
+        self.anchor = None;
+        self.cursor = None;
+    }
+
+    /// Navigate to `path`, pushing history. Returns false when already there (an Overview of it closes).
     pub fn navigate(&mut self, path: PathBuf) -> bool {
+        self.overview = false;
         if path == self.location {
             return false;
         }
@@ -137,7 +151,12 @@ impl Tab {
         true
     }
 
+    /// Back from an Overview shows the folder behind it again (the Overview is no history step).
     pub fn go_back(&mut self) -> bool {
+        if self.overview {
+            self.overview = false;
+            return true;
+        }
         let Some(p) = self.back.pop() else { return false };
         let prev = std::mem::replace(&mut self.location, p);
         self.forward.push(prev.clone());
@@ -154,6 +173,7 @@ impl Tab {
     }
 
     fn reset_for_location(&mut self, select: Option<PathBuf>) {
+        self.overview = false;
         self.selection_mut().clear();
         self.filter.clear();
         self.anchor = select.clone();
@@ -397,10 +417,12 @@ impl Pane {
         &mut self.tabs[self.active]
     }
 
+    /// A new tab after the active one, on the Overview (RD-19) over the active tab's folder.
     pub fn new_tab(&mut self) {
         let mut t = Tab::new(self.tab().location.clone());
         t.view = self.tab().view;
         t.sort = self.tab().sort;
+        t.overview = true;
         self.tabs.insert(self.active + 1, t);
         self.active += 1;
     }
@@ -640,6 +662,30 @@ mod tests {
         assert_eq!(t.selection.len(), 2);
         assert!(t.type_select(&rows, "GA"));
         assert_eq!(t.cursor.as_deref(), Some(Path::new("/t/gamma")));
+    }
+
+    #[test]
+    fn rd19_a_new_tab_is_an_overview_any_navigation_ends_and_neither_is_a_history_step() {
+        let (a, b) = (PathBuf::from("/a"), PathBuf::from("/b"));
+        let mut pane = Pane::new(a.clone());
+        pane.tab_mut().select_only(Path::new("/a/x"));
+        pane.new_tab();
+        let t = pane.tab_mut();
+        assert!(t.overview && t.selection.is_empty() && t.location == a, "an Overview over the folder it came from");
+
+        assert!(!t.navigate(a.clone()), "its own folder is no new history step");
+        assert!(!t.overview && t.back.is_empty());
+
+        t.navigate(b.clone());
+        t.select_only(Path::new("/b/y"));
+        t.show_overview();
+        assert!(t.selection.is_empty() && t.cursor.is_none());
+        assert!(t.go_back());
+        assert_eq!(
+            (t.overview, &t.location, &t.back, t.forward.is_empty()),
+            (false, &b, &vec![a], true),
+            "Back shows the folder behind the Overview"
+        );
     }
 
     #[test]

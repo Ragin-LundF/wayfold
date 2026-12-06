@@ -3,11 +3,11 @@
 
 use super::folders_first::env_with_dirs;
 use super::harness::{keys, names, open, settle, settle_until};
-use crate::app::actions::{AddFavorite, SortBySize, ToggleSystem};
+use crate::app::actions::{AddFavorite, SortBySize, ToggleSplit, ToggleSystem};
 use crate::app::state::{Session, SortKey, ViewMode};
 use crate::ui::workspace::{Prefs, Start, Workspace};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext};
+use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext, point, px};
 use std::path::{Path, PathBuf};
 use wayfold_core::storage;
 
@@ -57,6 +57,7 @@ fn u20_history_up_home_path_entry_breadcrumb_and_selection_across_sorting(cx: &m
     // Crumbs run from "/" (index 0) to the location; the one before the last is the parent.
     click(&ws, cx, &format!("crumb-0-{}", sub.ancestors().count() - 2));
     assert_eq!(path(&ws, cx), work);
+    assert!(!ws.read_with(cx, |w, _| w.path_editing), "a crumb click navigates without starting path editing");
 
     keys(&ws, cx, "end");
     let file = work.join("b.txt");
@@ -67,6 +68,81 @@ fn u20_history_up_home_path_entry_breadcrumb_and_selection_across_sorting(cx: &m
     assert_eq!(ws.read_with(cx, |w, _| w.tab().sort.key), SortKey::Size);
     assert_eq!(row(cx), Some(1), "sorting by size did not move the bigger file");
     assert_eq!(selected(&ws, cx), std::slice::from_ref(&file), "sorting dropped the selection");
+}
+
+fn painted(cx: &mut VisualTestContext, selector: &str) -> bool {
+    cx.update(|window, cx| window.render_frame(cx));
+    cx.debug_bounds(selector.to_owned().leak()).is_some()
+}
+
+fn locations(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<PathBuf> {
+    ws.read_with(cx, |w, _| w.panes.iter().map(|p| p.tab().location.clone()).collect())
+}
+
+#[gpui_kit::test]
+fn rd06_cmd_l_in_split_edits_only_the_active_panes_breadcrumb(cx: &mut TestAppContext) {
+    let env = env_with_dirs(&["a.txt"], &["sub"]);
+    let (work, sub) = (env.work(), env.work().join("sub"));
+    let (ws, cx) = open(cx, &env);
+    cx.dispatch_action(ToggleSplit);
+    settle(&ws, cx);
+    let (active, other) = ws.read_with(cx, |w, _| (w.active_pane, 1 - w.active_pane));
+
+    keys(&ws, cx, "cmd-l");
+    assert!(painted(cx, &format!("path-field-{active}")), "no path field in the active pane");
+    assert!(!painted(cx, &format!("crumbs-{active}")), "the active pane still shows its crumbs");
+    assert!(!painted(cx, &format!("path-field-{other}")), "the other pane got a path field");
+    assert!(painted(cx, &format!("crumbs-{other}")), "the other pane lost its crumbs");
+
+    cx.simulate_input(&sub.display().to_string());
+    keys(&ws, cx, "enter");
+    let mut want = vec![work.clone(), work];
+    want[active] = sub;
+    assert_eq!(locations(&ws, cx), want, "Return navigates the active pane only");
+    assert!(painted(cx, &format!("crumbs-{active}")), "the crumbs are back after Return");
+}
+
+#[gpui_kit::test]
+fn rd06_escape_cancels_path_editing_and_restores_the_crumbs(cx: &mut TestAppContext) {
+    let env = env_with_dirs(&["a.txt"], &["sub"]);
+    let (ws, cx) = open(cx, &env);
+
+    keys(&ws, cx, "cmd-shift-g");
+    assert!(painted(cx, "path-field-0"), "Go to Folder did not show the path field");
+    cx.simulate_input("su");
+    keys(&ws, cx, "escape");
+    assert!(!ws.read_with(cx, |w, _| w.path_editing), "Escape did not end path editing");
+    assert!(painted(cx, "crumbs-0") && !painted(cx, "path-field-0"));
+    let label = cx.update(|window, _| window.find(("crumbs", 0usize)).label().map(str::to_owned));
+    assert_eq!(label, Some(format!("Path {}, ⌘L to edit", env.work().display())), "the crumb row names its edit key");
+    assert_eq!(path(&ws, cx), env.work(), "Escape navigated");
+    let focus = ws.read_with(cx, |w, _| w.pane_focus[0].clone());
+    assert!(cx.update(|window, _| focus.is_focused(window)), "the list does not have the focus back");
+}
+
+#[gpui_kit::test]
+fn rd06_click_on_the_empty_breadcrumb_area_edits_that_pane(cx: &mut TestAppContext) {
+    let env = env_with_dirs(&["a.txt"], &["sub"]);
+    let sub = env.work().join("sub");
+    let (ws, cx) = open(cx, &env);
+    cx.dispatch_action(ToggleSplit);
+    ws.update_in(cx, |w, window, cx| {
+        w.navigate(sub.clone(), cx);
+        w.activate_pane(0, window, cx);
+    });
+    settle(&ws, cx);
+    let other = ws.read_with(cx, |w, _| 1 - w.active_pane);
+
+    cx.update(|window, cx| window.render_frame(cx));
+    let row = cx.debug_bounds(format!("crumbs-{other}").leak()).expect("crumbs not painted");
+    // The row's 12-pt left padding, right of the split handle and before the first crumb.
+    cx.simulate_click(point(row.left() + px(8.), row.center().y), Modifiers::none());
+    settle(&ws, cx);
+    let (active, editing) = ws.read_with(cx, |w, _| (w.active_pane, w.path_editing));
+    assert_eq!((active, editing), (other, true), "the click did not start editing in the clicked pane");
+    assert!(painted(cx, &format!("path-field-{other}")));
+    let text = ws.read_with(cx, |w, cx| w.path_input.read(cx).value().to_string());
+    assert_eq!(text, locations(&ws, cx)[other].display().to_string(), "the field holds the clicked pane's path");
 }
 
 #[gpui_kit::test]
@@ -116,7 +192,9 @@ fn u21_tabs_and_split_panes_keep_their_own_path_and_sort(cx: &mut TestAppContext
     let (work, sub) = (env.work(), env.work().join("sub"));
     let (ws, cx) = open(cx, &env);
 
-    keys(&ws, cx, "cmd-t down cmd-down");
+    // ⌘T opens the Overview (RD-19); the new tab then goes to sub.
+    keys(&ws, cx, "cmd-t");
+    ws.update(cx, |w, cx| w.navigate(sub.clone(), cx));
     assert_eq!(path(&ws, cx), sub);
     keys(&ws, cx, "ctrl-shift-tab");
     assert_eq!(path(&ws, cx), work, "the first tab kept its own folder");
@@ -197,7 +275,9 @@ fn u28_tabs_paths_and_views_are_restored_on_the_next_open(cx: &mut TestAppContex
     let (work, sub) = (env.work(), env.work().join("sub"));
     let (ws, cx) = open(cx, &env);
 
-    keys(&ws, cx, "cmd-t down cmd-down cmd-1");
+    keys(&ws, cx, "cmd-t");
+    ws.update(cx, |w, cx| w.navigate(sub.clone(), cx));
+    keys(&ws, cx, "cmd-1");
     let expected = vec![(work.clone(), ViewMode::List), (sub.clone(), ViewMode::Icons)];
     settle_until(&ws, cx, "session saved", |_| saved_tabs() == expected);
 

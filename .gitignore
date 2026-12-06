@@ -22,3 +22,4 @@ node_modules
 
 # specifications
 spec_impl
+/design

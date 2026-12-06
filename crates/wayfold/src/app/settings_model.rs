@@ -22,6 +22,9 @@ pub const SAVE_FAILED: &str = "Could not save settings";
 #[serde(default)]
 pub struct Settings {
     pub light_theme: bool,
+    /// RD-02: the highlight color; an unknown stored name (a newer version may add one) means Blue.
+    #[serde(deserialize_with = "known_or_default")]
+    pub accent: Accent,
     /// T02 opt-in: shell integration scripts enable terminal follow modes.
     pub shell_integration: bool,
     pub start: StartMode,
@@ -47,7 +50,7 @@ pub struct Settings {
     /// T-240: an always-visible vertical bar in browser views and the sidebar, the hint that more follows.
     pub show_scrollbars: bool,
     /// FW-24: how new copies and moves check their targets; opt-in (FW-Q4).
-    #[serde(deserialize_with = "known_verify")]
+    #[serde(deserialize_with = "known_or_default")]
     pub transfer_verify: Verify,
     /// Stored order of the sidebar sections; read it through [`Settings::sidebar_order`].
     #[serde(deserialize_with = "known_sections")]
@@ -64,6 +67,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             light_theme: false,
+            accent: Accent::default(),
             shell_integration: false,
             start: StartMode::default(),
             start_folder: String::new(),
@@ -119,6 +123,7 @@ pub enum Destination {
     Ask,
 }
 
+/// Interface text size; `theme::ui_scale` maps it. The stored names predate RD-23, which moved every step up.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiSize {
@@ -128,13 +133,30 @@ pub enum UiSize {
     Large,
 }
 
+/// The highlight color (RD-02): a preset, or `System` to follow the macOS accent (RD-04).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Accent {
+    System,
+    #[default]
+    Blue,
+    Purple,
+    Pink,
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Graphite,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyPreset {
     /// Today's keys.
     #[default]
     Finder,
-    /// F5 copy and F6 move to the other pane, F7 new folder, F8 move to trash.
+    /// F5 copies and F6 moves (to the other pane in split view, else Copy to…/Move to…), F7 makes a new
+    /// folder, F8 moves to the Trash.
     Commander,
 }
 
@@ -179,8 +201,8 @@ fn known_sections<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<SidebarS
     Ok(names.into_iter().filter_map(|n| serde_json::from_value(n).ok()).collect())
 }
 
-/// An unknown mode (a newer version may add one) means no verify, instead of failing the whole file.
-fn known_verify<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Verify, D::Error> {
+/// An unknown value (a newer version may add one) means the default, instead of failing the whole file.
+fn known_or_default<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(d: D) -> Result<T, D::Error> {
     Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
 }
 

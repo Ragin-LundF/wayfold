@@ -1,11 +1,14 @@
 //! FW-19: ⌘⇧M moves (Return) or copies (⌥Return) the selection to a visited folder picked by frecency.
+//! RD-13: "Copy to…" opens the same dialog with Copy on Return and Move on ⌥Return.
 
 use super::harness::{Env, dialog_open, keys, open, settle_until};
-use crate::ui::move_to::confirm_line;
+use crate::app::actions::CopyTo;
+use crate::ui::move_to::{confirm_line, dialog_title};
 use crate::ui::workspace::Workspace;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 use std::path::{Path, PathBuf};
 use wayfold_core::frecency::Frecency;
+use wayfold_core::ops::TransferMode;
 
 /// `work` with a.txt and b.txt selected, after visiting `<root>/<name>` for each of `folders`, `visits` times each.
 fn visited<'a>(
@@ -124,9 +127,45 @@ fn fw19_a_selected_folder_and_folders_inside_it_are_no_targets(cx: &mut TestAppC
 fn fw19_confirm_line_names_what_goes_where_and_both_keys() {
     let two = [PathBuf::from("/w/a.txt"), PathBuf::from("/w/b.txt")];
     let dest = Path::new("/x/Backup");
-    assert_eq!(confirm_line(&two, Some(dest)), "2 items → “Backup”  ·  ↩ Move  ⌥↩ Copy");
-    assert_eq!(confirm_line(&two[..1], Some(dest)), "“a.txt” → “Backup”  ·  ↩ Move  ⌥↩ Copy");
-    assert_eq!(confirm_line(&two, None), "No visited folder matches");
+    assert_eq!(confirm_line(&two, Some(dest), TransferMode::Move), "2 items → “Backup”  ·  ↩ Move  ⌥↩ Copy");
+    assert_eq!(confirm_line(&two[..1], Some(dest), TransferMode::Move), "“a.txt” → “Backup”  ·  ↩ Move  ⌥↩ Copy");
+    assert_eq!(confirm_line(&two, None, TransferMode::Move), "No visited folder matches");
+}
+
+#[test]
+fn rd13_copy_mode_names_copy_first_in_the_title_and_the_keys() {
+    let two = [PathBuf::from("/w/a.txt"), PathBuf::from("/w/b.txt")];
+    assert_eq!(confirm_line(&two, Some(Path::new("/x/Backup")), TransferMode::Copy), "2 items → “Backup”  ·  ↩ Copy  ⌥↩ Move");
+    assert_eq!(dialog_title(TransferMode::Copy, &two), "Copy 2 items to…");
+    assert_eq!(dialog_title(TransferMode::Move, &two[..1]), "Move “a.txt” to…");
+}
+
+#[gpui_kit::test]
+fn rd13_copy_to_return_copies_and_keeps_the_sources(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt", "b.txt", "c.txt"]);
+    let (ws, cx, dirs) = visited(cx, &env, &[("copy-dest", 1)]);
+
+    cx.dispatch_action(CopyTo);
+    assert!(dialog_open(cx), "dialog did not open");
+    keys(&ws, cx, "enter");
+
+    assert!(!dialog_open(cx), "dialog still open");
+    settle_until(&ws, cx, "files copied", |_| exist(&dirs[0], &["a.txt", "b.txt"]));
+    assert!(exist(&env.work(), &["a.txt", "b.txt"]), "copy keeps the sources");
+}
+
+#[gpui_kit::test]
+fn rd13_copy_to_option_return_moves(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt", "b.txt", "c.txt"]);
+    let (ws, cx, dirs) = visited(cx, &env, &[("move-dest", 1)]);
+
+    cx.dispatch_action(CopyTo);
+    keys(&ws, cx, "alt-enter");
+
+    assert!(!dialog_open(cx), "dialog still open");
+    settle_until(&ws, cx, "files moved", |_| exist(&dirs[0], &["a.txt", "b.txt"]) && !env.work().join("a.txt").exists());
+    assert!(!env.work().join("b.txt").exists());
+    assert!(env.work().join("c.txt").exists(), "only the selection moves");
 }
 
 #[gpui_kit::test]

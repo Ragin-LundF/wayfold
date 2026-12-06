@@ -1,6 +1,7 @@
 //! macOS services behind one module (03-architecture "Native and terminal services").
 //! External programs are started with argument vectors, never through a shell.
 
+mod accent;
 pub mod app_icon;
 pub mod bonjour;
 pub mod clipboard;
@@ -11,8 +12,10 @@ mod netfs;
 mod pdf;
 mod quicklook;
 mod scene;
+pub mod share;
 pub mod spotlight;
 
+pub use accent::accent_color;
 pub use file_viewer::{app_for_bundle_id, file_viewer, own_bundle_id, set_file_viewer};
 pub use image_io::{DecodedImage, decode_image, decode_image_data};
 pub use media::{MediaAsset, MediaPlayerView};
@@ -21,7 +24,7 @@ pub use quicklook::{close_quick_look, quick_look, quick_look_thumbnail};
 pub use scene::{MAX_MODEL_BYTES, ModelScene, ModelView};
 
 use objc2::rc::autoreleasepool;
-use objc2_app_kit::NSWorkspace;
+use objc2_app_kit::{NSEvent, NSWorkspace};
 use objc2_foundation::{
     NSNumber, NSString, NSURL, NSURLBookmarkResolutionOptions, NSURLResourceKey, NSURLVolumeIsEjectableKey, NSURLVolumeIsInternalKey,
     NSURLVolumeIsRemovableKey,
@@ -30,6 +33,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// Local UTC offset in seconds at the given Unix time (per timestamp, so DST is right).
 pub fn utc_offset(unix_secs: i64) -> i64 {
@@ -86,6 +90,11 @@ pub fn list_open_with(path: &Path) -> Vec<PathBuf> {
         apps.insert(0, d);
     }
     apps
+}
+
+/// The double-click time set in System Settings; `None` when AppKit reports no usable time.
+pub fn double_click_interval() -> Option<Duration> {
+    Duration::try_from_secs_f64(NSEvent::doubleClickInterval()).ok().filter(|d| !d.is_zero())
 }
 
 /// Resolve a symlink or Finder alias to its original (F05 "reveal original").
@@ -369,6 +378,12 @@ pub fn local_volume_is_ejectable(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Read-only: exercises the AppKit call and the conversion on the real setting.
+    #[test]
+    fn double_click_interval_is_unknown_or_a_plausible_time() {
+        assert!(double_click_interval().is_none_or(|d| d <= Duration::from_secs(10)));
+    }
 
     #[test]
     fn f05_resolves_symlink_original() {
