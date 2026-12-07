@@ -5,6 +5,7 @@
 //! panel entity, so hiding the panel never kills a shell.
 
 use std::borrow::Cow;
+use std::ffi::OsString;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -15,13 +16,16 @@ use crate::ui::theme::{PANE_HEADER_H, palette};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
-use gpui_kit::component::{Disableable as _, IndexPath, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, IndexPath, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use wayfold_core::changes::AgentSession;
+use wayfold_core::fs::split_virtual;
 use wayfold_core::pool::{self, Pool};
+use wayfold_core::sftp::ssh_command::ssh_argv;
 use wayfold_core::terminal::{
-    AgentTracker, CellStyle, FollowController, FollowMode, INTEGRATION_OFF, Integration, KeyMods, PromptState, Session, SessionConfig,
-    SnapshotCell, TerminalSnapshot, encode_key,
+    AgentTracker, CdWatch, CellStyle, FollowController, FollowMode, INTEGRATION_OFF, Integration, KeyMods, PromptState, Session,
+    SessionConfig, SnapshotCell, TerminalSnapshot, encode_key,
 };
 
 mod agent;
@@ -57,19 +61,37 @@ pub enum TerminalPanelEvent {
     CwdChanged(PathBuf),
     /// The agent folder chip: show this folder in the bound pane (an ordinary navigation).
     ShowFolder(PathBuf),
+    /// NW-42: the agent row's "Changes…" button.
+    ShowAgentChanges,
     /// R4: a new agent's folder, opened once unless the bound pane is busy (e.g. a search).
     AgentFolder(PathBuf),
+    /// T-369: the shell left the browser's folder in Independent mode; the one-time tip may show.
+    /// `integration_on` picks the text: the mode menu when sync is on, else the header chip.
+    SyncTip {
+        integration_on: bool,
+    },
     /// The key-bar badge for the hidden panel changed.
     AgentBadge(Option<StatusBadge>),
+    /// NW-39: a session's agent started, became active or inactive, moved, or went (`None`).
+    AgentSession {
+        session: u64,
+        agent: Option<AgentSession>,
+    },
 }
 
 struct TerminalTab {
     id: u64,
     session: Rc<Session>,
+    /// T-390: the server an ssh session goes to, as the tab names it ("ssh {name}").
+    ssh_to: Option<SharedString>,
     follow: FollowController,
     agent: AgentTracker,
+    /// The shell's folder as of the last poll that saw it in front (T-369 tip).
+    cd_watch: CdWatch,
     /// The agent row as of the last sample; a change redraws the row and the tab badge.
     agent_row: Option<agent::AgentRow>,
+    /// The last `AgentSession` event sent for this session.
+    agent_session: Option<AgentSession>,
     /// "New output": wakes the agent poll early; full means a wake-up is already pending.
     agent_kick: async_channel::Sender<()>,
     /// Only a shell the user typed into closes on exit. An untyped exit (a broken shell in Settings,
@@ -82,6 +104,9 @@ struct TerminalTab {
     _agent_poll: Task<()>,
 }
 
+/// An ssh session to start: argv, the server's name, a note for the header.
+type SshStart = (Vec<OsString>, SharedString, Option<&'static str>);
+
 impl TerminalTab {
     /// Every byte the panel sends to the shell goes through here, so tests can see it.
     fn write(&self, bytes: Vec<u8>) {
@@ -92,7 +117,7 @@ impl TerminalTab {
 
     fn write_typed(&mut self, bytes: Vec<u8>) {
         self.typed = true;
-        self.follow.on_user_input(&bytes);
+        self.follow.on_user_input(&bytes, self.session.program_reads_keys());
         self.write(bytes);
     }
 }
@@ -144,8 +169,13 @@ impl TerminalPanel {
                 this.set_mode(*mode, cx);
             }
         });
-        // Deferred so a `set_shell_integration` right after construction applies to the first shell.
-        cx.defer_in(window, |this, window, cx| this.add_session(true, window, cx));
+        // Deferred so a `set_shell_integration` right after construction applies to the first shell;
+        // skipped when a session was opened meanwhile (an ssh session from Open in Terminal).
+        cx.defer_in(window, |this, window, cx| {
+            if this.tabs.is_empty() && this.pending_spawns == 0 {
+                this.add_session(true, window, cx);
+            }
+        });
         Self {
             tabs: Vec::new(),
             active: 0,
@@ -248,27 +278,65 @@ impl TerminalPanel {
     /// `focus`: move keyboard focus to the new session (not when it replaces a closed last tab
     /// while the panel hides).
     fn add_session(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.spawn_session(None, focus, window, cx);
+    }
+
+    /// T-390: a new session that runs the system ssh to the server the bound pane shows, in its
+    /// folder. ssh checks the host key and asks for a password itself; the folder sync stays off.
+    pub(crate) fn open_ssh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((id, folder)) = split_virtual(&self.browser_path) else { return };
+        let host = crate::ui::remote::known(&id, cx).host;
+        match ssh_argv(&id, &host, &folder) {
+            Ok((argv, note)) => {
+                let name = crate::ui::remote::connection_label(&id, cx).into();
+                self.spawn_session(Some((argv, name, note)), true, window, cx);
+            }
+            Err(error) => {
+                self.error = Some(error.into());
+                cx.notify();
+            }
+        }
+    }
+
+    /// `ssh`: the program's argv, the server's name and a note for the header once it runs, else
+    /// the user's shell.
+    fn spawn_session(&mut self, ssh: Option<SshStart>, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_spawns += 1;
+        #[cfg(test)]
+        let ssh = ssh.map(|(argv, name, note)| (test_pty::stand_in(argv), name, note));
+        let (program, ssh_to, note) = match ssh {
+            Some((argv, name, note)) => (Some(argv), Some(name), note),
+            None => (None, None, None),
+        };
         let config = SessionConfig {
             cwd: self.browser_path.clone(),
             shell: cx.global::<Settings>().terminal_shell.clone(),
             shell_integration: self.shell_integration,
+            program,
             rows: 12,
             cols: 100,
         };
         let spawned = self.start_pool.run(move || Session::spawn(config));
         cx.spawn_in(window, async move |this, cx| {
             let result = spawned.await.unwrap_or_else(|| Err(std::io::Error::other("worker stopped")));
-            this.update_in(cx, |panel, window, cx| panel.session_spawned(result, focus, window, cx)).ok();
+            this.update_in(cx, |panel, window, cx| panel.session_spawned(result, ssh_to, note, focus, window, cx)).ok();
         })
         .detach();
     }
 
-    fn session_spawned(&mut self, result: std::io::Result<Session>, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn session_spawned(
+        &mut self,
+        result: std::io::Result<Session>,
+        ssh_to: Option<SharedString>,
+        note: Option<&'static str>,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.pending_spawns -= 1;
         let session = match result {
             Ok(session) => {
-                self.error = None;
+                self.error = note.map(SharedString::from);
                 Rc::new(session)
             }
             Err(error) => {
@@ -293,9 +361,12 @@ impl TerminalPanel {
         self.tabs.push(TerminalTab {
             id,
             session,
+            ssh_to,
             follow,
             agent: AgentTracker::default(),
+            cd_watch: CdWatch::default(),
             agent_row: None,
+            agent_session: None,
             agent_kick,
             typed: false,
             exit_seen: false,
@@ -312,7 +383,8 @@ impl TerminalPanel {
         if index >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(index);
+        let tab = self.tabs.remove(index);
+        Self::end_agent_session(&tab, cx);
         self.update_status_badge(cx);
         if self.tabs.is_empty() {
             cx.emit(TerminalPanelEvent::Hide);
@@ -420,6 +492,7 @@ impl TerminalPanel {
         // Q-156: the prompt is busy while an agent runs, so follow and "Sync now" would do nothing.
         let agent_runs = self.agent_runs();
         let follow_off = unsupported.is_some() || agent_runs;
+        let server = split_virtual(&self.browser_path).map(|(id, _)| crate::ui::remote::connection_label(&id, cx));
 
         h_flex()
             .flex_none()
@@ -435,15 +508,41 @@ impl TerminalPanel {
             .child(self.render_session_tabs(cx))
             .child(div().min_w_0().truncate().text_color(p.muted).child(cwd))
             .child(div().flex_1())
+            .when_some(server, |row, name| {
+                row.child(
+                    Button::new("terminal-ssh")
+                        .outline()
+                        .small()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .label(format!("SSH to {name}"))
+                        .tooltip("New session with ssh to this server, in the folder the pane shows")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_ssh(window, cx))),
+                )
+            })
             .when_some(self.error.clone(), |row, error| row.child(div().text_color(p.muted).child(error)))
             .when_some(unsupported.clone(), |row, reason| {
                 if reason == INTEGRATION_OFF {
                     // Follow and Sync need the shell hooks; offer them here instead of a cut-off reason.
+                    // Once the opt-in is on (e.g. from the menu), only a new session is left to do.
+                    let (action, shown, tip) = if self.shell_integration {
+                        ("New synced session", "New synced session", FOLDER_SYNC_NEW_SESSION)
+                    } else {
+                        ("Turn on folder sync", "Turn on", FOLDER_SYNC_ABOUT)
+                    };
+                    // T-369 chip: says sync is off and what a click does; the click stays the only consent.
                     row.child(
                         Button::new("terminal-enable-sync")
-                            // Once the opt-in is on (e.g. from the menu), only a new session is left to do.
-                            .label(if self.shell_integration { "New synced session" } else { "Turn on folder sync" })
-                            .tooltip("Starts a new shell session that can follow the browser (shell integration)")
+                            .outline()
+                            .small()
+                            // T369-D1: one line; the cwd before it truncates instead.
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .accessibility_label(action)
+                            .tooltip(tip)
+                            .child(div().size(px(6.)).rounded_full().bg(p.muted))
+                            .child(div().text_color(p.muted).child("Folder sync off ·"))
+                            .child(shown)
                             .on_click(cx.listener(|this, _, window, cx| this.enable_folder_sync(window, cx))),
                     )
                 } else {
@@ -500,13 +599,17 @@ impl TerminalPanel {
                 let active = index == self.active;
                 let state = tab.agent.state();
                 let mut label = agent::session_label(index + 1, state, now, false);
+                let shown = tab.ssh_to.as_ref().map_or_else(|| (index + 1).to_string(), |name| format!("ssh {name}"));
+                if let Some(name) = &tab.ssh_to {
+                    label.push_str(&format!(", ssh {name}"));
+                }
                 if exited {
                     label.push_str(", exited");
                 }
                 h_flex()
                     .child(
                         Button::new(("terminal-tab", tab.id))
-                            .label(format!("{}{}", index + 1, if exited { " (exited)" } else { "" }))
+                            .label(format!("{shown}{}", if exited { " (exited)" } else { "" }))
                             .accessibility_label(label)
                             .when(active, |button| button.primary())
                             .when_some(state, |button, state| {
@@ -601,11 +704,19 @@ impl Render for TerminalPanel {
     }
 }
 
+/// Says why a queued cd waits and what ends the wait, so "Sync now" never seems to do nothing.
 fn prompt_status(follow: &FollowController) -> String {
-    let busy = if follow.prompt_state() == PromptState::Busy { "Busy" } else { "" };
-    match follow.queued() {
-        Some(path) => format!("{busy} Waiting to cd {}", display_path(path)).trim().to_owned(),
-        None => busy.to_owned(),
+    let busy = follow.prompt_state() == PromptState::Busy;
+    let Some(path) = follow.queued().map(display_path) else {
+        return if busy { "Busy".into() } else { String::new() };
+    };
+    // Typed text first: it holds the cd back even after the program ends.
+    if follow.line_dirty() {
+        format!("Waiting to cd {path}: run or clear the typed command (Ctrl-C)")
+    } else if busy {
+        format!("Shell is busy: cd {path} runs when the program ends")
+    } else {
+        format!("Waiting for the shell prompt to cd {path}")
     }
 }
 
@@ -644,6 +755,26 @@ pub(crate) fn terminal_font(installed: &[String], fallback: SharedString) -> Fon
         .map_or(fallback, |family| SharedString::from(*family));
     Font { features: FontFeatures::disable_ligatures(), ..font(family) }
 }
+
+/// What folder sync does and what turning it on changes; shared by every place that offers it.
+pub(crate) const FOLDER_SYNC_ABOUT: &str = "Folder sync lets the terminal follow the folder you browse (shell integration). \
+     It is off by default. Turning it on starts a new shell session; sessions already running stay as they are.";
+
+/// The header chip's tooltip once folder sync is on but the session started without it (T369-D2).
+pub(crate) const FOLDER_SYNC_NEW_SESSION: &str = "This session started before folder sync was on. \
+     Start a new session so the terminal can follow the folder you browse; the current one stays as it is.";
+
+/// What the folder sync setting (a checkbox, not the header chip) does: it only changes the opt-in.
+pub(crate) const FOLDER_SYNC_SETTING: &str =
+    "Folder sync lets the terminal follow the folder you browse (shell integration); it applies to new terminal sessions.";
+
+/// T-369: the one-time tip after the first `cd` that leaves the browser behind while folder sync is off.
+pub(crate) const SYNC_TIP: &str =
+    "The terminal moved but the browser did not. Turn on folder sync with the chip in the terminal header to keep them together.";
+
+/// T-369 R5: the same tip when folder sync is on but the terminal is in Independent mode.
+pub(crate) const SYNC_TIP_INDEPENDENT: &str =
+    "The terminal moved but the browser did not. Pick Follow browser in the terminal's mode menu to keep them together.";
 
 /// The notice shown when the shell-integration opt-in changes.
 pub fn shell_integration_notice(on: bool) -> &'static str {
@@ -797,6 +928,16 @@ impl TerminalPanel {
         self.tabs.get(self.active).map(|tab| &tab.follow)
     }
 
+    /// The note or error the header shows.
+    pub(crate) fn header_note(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// The follow status the header shows for the active session.
+    pub(crate) fn header_status(&self) -> String {
+        self.tabs.get(self.active).map(|tab| prompt_status(&tab.follow)).unwrap_or_default()
+    }
+
     /// The active session's text, scrollback included. The session only shows one screen, so this
     /// scrolls to the top and back down a line at a time; the live screen is reached when the view,
     /// cursor included, equals the one taken at the bottom.
@@ -839,7 +980,9 @@ impl TerminalPanel {
 
     /// Drops every session (killing its shell) without spawning a new one, unlike closing the last tab.
     pub(crate) fn close_all_sessions(&mut self, cx: &mut Context<Self>) {
-        self.tabs.clear();
+        for tab in std::mem::take(&mut self.tabs) {
+            Self::end_agent_session(&tab, cx);
+        }
         cx.notify();
     }
 }
@@ -847,5 +990,43 @@ impl TerminalPanel {
 /// Test seam: what the panel wrote to any PTY, keys included.
 #[cfg(test)]
 pub(crate) mod test_pty {
+    use std::ffi::OsString;
+
     pub(crate) static WRITES: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+    /// argv of every program session (ssh) the panel opened; each runs `cat` instead, so no test
+    /// reaches a server.
+    pub(crate) static PROGRAMS: std::sync::Mutex<Vec<Vec<OsString>>> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn stand_in(argv: Vec<OsString>) -> Vec<OsString> {
+        PROGRAMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(argv);
+        vec!["/bin/cat".into()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prompt_status;
+    use wayfold_core::terminal::{FollowController, Integration, ShellEvent, ShellKind};
+
+    fn zsh_follow() -> FollowController {
+        let mut follow = FollowController::new(&Integration::Supported(ShellKind::Zsh));
+        follow.on_shell_event(ShellEvent::PromptStart);
+        follow
+    }
+
+    #[test]
+    fn prompt_status_names_what_holds_the_cd_back() {
+        let mut follow = zsh_follow();
+        follow.on_user_input(b"make\r", false);
+        follow.on_shell_event(ShellEvent::CommandStart);
+        follow.request_cd("/x".into());
+        assert_eq!(prompt_status(&follow), "Shell is busy: cd /x runs when the program ends");
+        follow.on_user_input(b"ls", false);
+        assert_eq!(prompt_status(&follow), "Waiting to cd /x: run or clear the typed command (Ctrl-C)", "busy with typed text");
+
+        let mut after_command = zsh_follow();
+        after_command.on_user_input(b"true\r", false);
+        after_command.request_cd("/x".into());
+        assert_eq!(prompt_status(&after_command), "Waiting for the shell prompt to cd /x");
+    }
 }

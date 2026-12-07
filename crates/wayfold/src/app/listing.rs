@@ -138,6 +138,11 @@ impl ListingCache {
         }
     }
 
+    /// Drops the listings of `root` and every folder below it, so they are listed again when shown.
+    pub fn forget_below(&mut self, root: &Path) {
+        self.map.retain(|path, _| !path.starts_with(root));
+    }
+
     /// Evict least recently used listings outside `keep` until under the entry bound. `keep` must
     /// hold every folder whose load is still running; a loading listing outside it was cancelled
     /// and is evicted like any other.

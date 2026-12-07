@@ -1,14 +1,16 @@
 //! U13: transfer queue state through the handlers the queue buttons call. Timing is avoided: a
 //! name conflict holds the worker (WaitingConflict) until the test acts, so no copy needs slowing down.
 
-use super::harness::{Env, dialog_open, keys, open, scroll_settings_to, settle, settle_until};
+use super::harness::{Env, dialog_open, keys, open, redraws_over_frames, scroll_settings_to, settle, settle_until};
 use crate::app::settings_model::Settings;
+use crate::ui::browser::LABEL_CALCULATING;
 use crate::ui::clipboard::{ClipMode, FileClipboard};
 use crate::ui::tools_archive::{CreateArchiveView, JobView as _};
 use crate::ui::workspace::Workspace;
+use gpui_kit::base::test_support::snapshots;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
-use gpui_kit::{AppContext as _, Entity, ParentElement as _, SharedString, TestAppContext, VisualTestContext};
+use gpui_kit::{AppContext as _, Entity, ParentElement as _, Role, SharedString, TestAppContext, VisualTestContext};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -252,6 +254,52 @@ fn rd10_a_transfer_shows_in_the_activity_card_and_keeps_the_pane_closed(cx: &mut
     let id = ws.read_with(cx, |w, _| w.transfers[0].id.clone());
     assert!(try_find(cx, format!("card-prog-{id}").leak()).is_some(), "the card shows the transfer's progress bar");
     assert!(!queue_open(&ws, cx), "the pane stays closed");
+}
+
+/// A transfer in the card whose totals are still counted; returns its id.
+fn counting_transfer(ws: &Entity<Workspace>, cx: &mut VisualTestContext, env: &Env, out: &Path) -> String {
+    start(ws, cx, TransferMode::Copy, vec![env.work().join("a.txt")], out);
+    wait_state(ws, cx, 0, TransferState::WaitingConflict);
+    // The worker is held by the conflict, so no event overwrites the counting state set here.
+    ws.update(cx, |w, cx| {
+        w.transfers[0].state = TransferState::Running;
+        w.transfers[0].totals = None;
+        cx.notify();
+    });
+    ws.read_with(cx, |w, _| w.transfers[0].id.clone())
+}
+
+/// T-379: while a transfer's totals are still counted, the card shows one loading indicator: its bar, no spinner.
+#[gpui_kit::test]
+fn t379_the_card_shows_only_its_loading_bar_while_the_totals_are_counted(cx: &mut TestAppContext) {
+    let (env, out) = conflict_env(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    let id = counting_transfer(&ws, cx, &env, &out);
+    assert!(try_find(cx, format!("card-prog-{id}").leak()).is_some(), "the loading bar stays");
+    let spinners = cx.update(|window, cx| {
+        window.render_frame(cx);
+        snapshots(window).iter().filter(|e| e.label() == Some(LABEL_CALCULATING)).count()
+    });
+    assert_eq!(spinners, 0, "no second indicator beside the bar");
+}
+
+/// T-385: the counting bar moves without re-rendering the Workspace each frame, in the card and in the queue.
+/// The test platform keeps no sprites to inspect, so this proves "no redraws" and "role kept", not the paint.
+#[gpui_kit::test]
+fn t385_the_counting_bar_moves_without_redrawing_the_workspace(cx: &mut TestAppContext) {
+    let (env, out) = conflict_env(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    let id = counting_transfer(&ws, cx, &env, &out);
+    ws.update(cx, |w, cx| {
+        w.queue_open = true;
+        cx.notify();
+    });
+    redraws_over_frames(&ws, cx, 2);
+
+    assert_eq!(redraws_over_frames(&ws, cx, 10), 0, "the bars move in the scene, not by re-rendering");
+    for bar in [format!("card-prog-{id}"), format!("prog-{id}")] {
+        assert_eq!(cx.update(|window, _| window.find(bar.clone()).role()), Some(Role::ProgressIndicator), "{bar} keeps its role");
+    }
 }
 
 #[gpui_kit::test]
@@ -592,7 +640,7 @@ fn t290_paste_and_verify_checks_one_transfer_while_paste_keeps_the_default_off(c
     assert_eq!(ws.read_with(cx, |w, _| w.transfers[2].verify.clone()), None, "plain Paste sends no verify report");
 }
 
-fn click(ws: &Entity<Workspace>, cx: &mut VisualTestContext, id: &'static str) {
+pub(super) fn click(ws: &Entity<Workspace>, cx: &mut VisualTestContext, id: &'static str) {
     cx.update(|window, cx| {
         window.render_frame(cx);
         window.click(SharedString::from(id), cx);

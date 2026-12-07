@@ -11,7 +11,7 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use wayfold_core::fs::{Mount, kind_for_extension};
+use wayfold_core::fs::{Mount, display_path, is_virtual, kind_for_extension, parent_dir};
 use wayfold_core::overview::{self as data, RecentFile};
 use wayfold_core::pool::{self, CancelToken};
 
@@ -100,6 +100,29 @@ fn recent_files_job(_: PathBuf, _: CancelToken) -> impl FnOnce() -> Vec<RecentFi
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_RECENT_FILES: std::cell::RefCell<Vec<RecentFile>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The hour and first name the greeting uses; unset: the clock's hour and no name.
+    pub(crate) static TEST_GREETING: std::cell::Cell<Option<(u32, Option<&'static str>)>> = const { std::cell::Cell::new(None) };
+}
+
+/// NW-03: the hour comes from the clock at each render; the name is read once, it hardly ever changes.
+#[cfg(not(test))]
+fn greeting() -> String {
+    // shortcut: first render does a blocking account lookup, warm it on pool::local if AD accounts lag.
+    static FIRST_NAME: std::sync::LazyLock<Option<String>> =
+        std::sync::LazyLock::new(|| wayfold_core::platform::full_user_name().as_deref().and_then(data::first_name));
+    data::greeting(local_hour(), FIRST_NAME.as_deref())
+}
+
+/// Tests never read the user's account: they get `TEST_GREETING`.
+#[cfg(test)]
+fn greeting() -> String {
+    let (hour, name) = TEST_GREETING.get().unwrap_or_else(|| (local_hour(), None));
+    data::greeting(hour, name)
+}
+
+fn local_hour() -> u32 {
+    let utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    ((utc + wayfold_core::platform::utc_offset(utc)).rem_euclid(86_400) / 3600) as u32
 }
 
 impl Workspace {
@@ -125,7 +148,7 @@ pub(crate) fn hand_back_focus(w: &Workspace, ix: usize, window: &Window, cx: &mu
     }
 }
 
-/// Pane `ix`'s Overview: each section hidden while empty; "Recent files" says so while Spotlight runs.
+/// Pane `ix`'s Overview: a greeting, then the sections, each hidden while empty; "Recent files" says so while Spotlight runs.
 pub(crate) fn render(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> AnyElement {
     let p = palette(cx);
     let o = &w.overview;
@@ -144,6 +167,7 @@ pub(crate) fn render(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> A
                 .pt(px(24.))
                 .pb(px(40.))
                 .gap(px(24.))
+                .child(heading(ix))
                 .children(section("overview-folders", "Jump back in", ix, folders, &p))
                 .children(match files {
                     None => section("overview-files", "Recent files", ix, vec![loading], &p),
@@ -152,6 +176,19 @@ pub(crate) fn render(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> A
                 .children(section("overview-volumes", "Locations", ix, volumes, &p)),
         )
         .into_any_element()
+}
+
+fn heading(ix: usize) -> impl IntoElement {
+    let text = greeting();
+    div()
+        .id(("overview-greeting", ix))
+        .test_support()
+        .role(Role::Heading)
+        .aria_level(1)
+        .aria_label(text.clone())
+        .text_2xl()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text)
 }
 
 fn section(id: &'static str, title: &'static str, ix: usize, cards: Vec<AnyElement>, p: &Palette) -> Option<impl IntoElement> {
@@ -201,13 +238,14 @@ fn home_relative(dir: &Path, home: &Path) -> String {
     match dir.strip_prefix(home) {
         Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
         Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) if is_virtual(dir) => display_path(dir),
         Err(_) => crate::demo::shown_path(dir),
     }
 }
 
 fn folder_card(dir: &Path, home: &Path, ix: usize, p: &Palette, cx: &mut Context<Workspace>) -> AnyElement {
     let name = display_name(dir);
-    let parent = dir.parent().map(|parent| home_relative(parent, home)).unwrap_or_default();
+    let parent = parent_dir(dir).map(|parent| home_relative(parent, home)).unwrap_or_default();
     let dir = dir.to_path_buf();
     card(
         format!("jump-{}", dir.display()).into(),

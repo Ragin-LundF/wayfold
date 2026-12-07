@@ -2,7 +2,7 @@
 
 use super::harness::{Env, dialog_open, keys, names, open, settle, settle_until};
 use crate::app::actions::{CopyShelfHere, CopyToOtherPane, NewFolder, OpenInNewTab, PasteItems, Refresh, ToggleSplit};
-use crate::ui::overview::TEST_RECENT_FILES;
+use crate::ui::overview::{TEST_GREETING, TEST_RECENT_FILES};
 use crate::ui::workspace::Workspace;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
 use gpui_kit::{ElementId, Entity, SharedString, TestAppContext, VisualTestContext};
@@ -222,7 +222,7 @@ fn searching(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
 }
 
 #[gpui_kit::test]
-fn rd19_a_filter_search_tag_filter_or_flat_view_started_on_the_overview_shows_its_folder(cx: &mut TestAppContext) {
+fn rd19_a_filter_search_tag_filter_or_folder_search_started_on_the_overview_shows_its_folder(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt", "b.txt"]);
     let (ws, cx) = open(cx, &env);
 
@@ -235,9 +235,14 @@ fn rd19_a_filter_search_tag_filter_or_flat_view_started_on_the_overview_shows_it
     assert!(!on_overview(&ws, cx), "the filter shows its folder");
     assert_eq!(names(&ws, cx), ["a.txt"], "filtered");
 
-    for start in
-        [|w: &mut Workspace, cx: &mut gpui_kit::Context<Workspace>| w.toggle_tag_filter("Blue", cx), crate::ui::search::toggle_flat_view]
-    {
+    let starts: [fn(&mut Workspace, &mut gpui_kit::Context<Workspace>); 2] = [
+        |w, cx| w.toggle_tag_filter("Blue", cx),
+        |w, cx| {
+            w.search.scope = crate::ui::search::Scope::Recursive;
+            crate::ui::search::run_search(w, "a".into(), cx);
+        },
+    ];
+    for start in starts {
         ws.update(cx, |w, cx| w.show_overview(cx));
         ws.update(cx, start);
         settle(&ws, cx);
@@ -296,10 +301,11 @@ fn rd19_new_folder_paste_and_shelf_copy_show_the_folder_behind_the_overview(cx: 
 
     keys(&ws, cx, "cmd-t");
     cx.dispatch_action(NewFolder);
-    settle_until(&ws, cx, "rename dialog", dialog_open);
-    assert!(!on_overview(&ws, cx) && env.work().join("untitled folder").is_dir(), "the new folder is made in view");
-    keys(&ws, cx, "escape");
-    settle(&ws, cx);
+    settle_until(&ws, cx, "New Folder dialog", dialog_open);
+    assert!(!on_overview(&ws, cx), "the folder behind the overview shows");
+    keys(&ws, cx, "enter");
+    settle_until(&ws, cx, "the new folder is made in view", |_| env.work().join("untitled folder").is_dir());
+    super::file_commands::finish_dialog_exit(cx);
 
     wayfold_core::platform::clipboard::write_file_urls(std::slice::from_ref(&pasted));
     ws.update(cx, |w, cx| w.show_overview(cx));
@@ -372,4 +378,24 @@ fn rd19_a_folder_on_a_network_share_is_shown_unchecked(cx: &mut TestAppContext) 
     keys(&ws, cx, "cmd-t");
     wait_for_card(&ws, cx, card_id("jump", &gone));
     assert!(find(cx, card_id("jump", &local_gone)).is_none(), "a gone local folder is left out");
+}
+
+#[gpui_kit::test]
+fn nw03_the_overview_greets_by_time_of_day_and_first_name(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, cx) = open(cx, &env);
+    keys(&ws, cx, "cmd-t");
+    let greeting = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
+        ws.update(cx, |_, cx| cx.notify());
+        let heading = find(cx, ("overview-greeting", 0usize)).expect("the Overview has a greeting");
+        assert_eq!(heading.role(), Some(gpui_kit::Role::Heading));
+        heading.label().map(str::to_owned).unwrap_or_default()
+    };
+    let shown = greeting(&ws, cx);
+    assert!(shown.starts_with("Good "), "the clock's hour: {shown}");
+
+    TEST_GREETING.set(Some((9, Some("Ada"))));
+    assert_eq!(greeting(&ws, cx), "Good morning, Ada");
+    TEST_GREETING.set(Some((20, None)));
+    assert_eq!(greeting(&ws, cx), "Good evening", "the hour is read at each render; no name, no comma");
 }

@@ -1,89 +1,180 @@
+use super::vfs::{FileSystem, Meta, NewFile, fs_for};
 use super::{Entry, Kind, Visibility};
 use crate::pool::CancelToken;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
 use std::os::macos::fs::MetadataExt;
-use std::path::Path;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// Entries per progressive batch sent to the UI.
 pub const BATCH: usize = 256;
 
 const UF_HIDDEN: u32 = 0x8000;
 
-/// Stat one path without following a final symlink. Never fails: errors go into `Entry::error`.
+/// `FileSystem::stat` of the file system that serves `path` (dispatches to `fs_for(path)`).
 pub fn stat_entry(path: &Path) -> Entry {
-    let name = path.file_name().map(|n| n.to_os_string()).unwrap_or_else(|| path.as_os_str().to_os_string());
-    let dot = name.as_encoded_bytes().first() == Some(&b'.');
-    match fs::symlink_metadata(path) {
-        Ok(md) => {
-            let ft = md.file_type();
-            let kind = if ft.is_symlink() {
-                match fs::metadata(path) {
-                    Ok(t) => Kind::Symlink { to_dir: t.is_dir(), broken: false },
-                    Err(_) => Kind::Symlink { to_dir: false, broken: true },
+    fs_for(path).stat(path)
+}
+
+/// `FileSystem::list_dir` of the file system that serves `dir` (dispatches to `fs_for(dir)`).
+pub fn list_dir(dir: &Path, cancel: &CancelToken, mut on_batch: impl FnMut(Vec<Entry>) -> bool) -> io::Result<()> {
+    fs_for(dir).list_dir(dir, cancel, &mut on_batch)
+}
+
+/// The Mac's own disk.
+pub(super) struct LocalFs;
+
+impl FileSystem for LocalFs {
+    fn stat(&self, path: &Path) -> Entry {
+        let name = path.file_name().map(|n| n.to_os_string()).unwrap_or_else(|| path.as_os_str().to_os_string());
+        let dot = name.as_encoded_bytes().first() == Some(&b'.');
+        match fs::symlink_metadata(path) {
+            Ok(md) => {
+                let ft = md.file_type();
+                let kind = if ft.is_symlink() {
+                    match fs::metadata(path) {
+                        Ok(t) => Kind::Symlink { to_dir: t.is_dir(), broken: false },
+                        Err(_) => Kind::Symlink { to_dir: false, broken: true },
+                    }
+                } else if ft.is_dir() {
+                    Kind::Dir
+                } else if ft.is_file() {
+                    Kind::File
+                } else {
+                    Kind::Other
+                };
+                let visibility = if dot {
+                    Visibility::Hidden
+                } else if md.st_flags() & UF_HIDDEN != 0 {
+                    Visibility::System
+                } else {
+                    Visibility::Normal
+                };
+                Entry {
+                    path: path.to_path_buf(),
+                    name,
+                    kind,
+                    size: (!ft.is_dir()).then_some(md.len()),
+                    modified: md.modified().ok(),
+                    visibility,
+                    error: None,
+                    tags: super::tags::read(path),
                 }
-            } else if ft.is_dir() {
-                Kind::Dir
-            } else if ft.is_file() {
-                Kind::File
-            } else {
-                Kind::Other
-            };
-            let visibility = if dot {
-                Visibility::Hidden
-            } else if md.st_flags() & UF_HIDDEN != 0 {
-                Visibility::System
-            } else {
-                Visibility::Normal
-            };
-            Entry {
+            }
+            Err(e) => Entry {
                 path: path.to_path_buf(),
                 name,
-                kind,
-                size: (!ft.is_dir()).then_some(md.len()),
-                modified: md.modified().ok(),
-                visibility,
-                error: None,
-                tags: super::tags::read(path),
+                kind: Kind::Other,
+                size: None,
+                modified: None,
+                visibility: if dot { Visibility::Hidden } else { Visibility::Normal },
+                error: Some(e.to_string()),
+                tags: vec![],
+            },
+        }
+    }
+
+    fn list_dir(&self, dir: &Path, cancel: &CancelToken, on_batch: &mut dyn FnMut(Vec<Entry>) -> bool) -> io::Result<()> {
+        let mut batch = Vec::with_capacity(BATCH);
+        for item in fs::read_dir(dir)? {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let path = match item {
+                Ok(d) => d.path(),
+                Err(e) => {
+                    tracing::debug!("readdir entry error in {}: {e}", dir.display());
+                    continue;
+                }
+            };
+            batch.push(self.stat(&path));
+            if batch.len() == BATCH && !on_batch(std::mem::replace(&mut batch, Vec::with_capacity(BATCH))) {
+                return Ok(());
             }
         }
-        Err(e) => Entry {
-            path: path.to_path_buf(),
-            name,
-            kind: Kind::Other,
-            size: None,
-            modified: None,
-            visibility: if dot { Visibility::Hidden } else { Visibility::Normal },
-            error: Some(e.to_string()),
-            tags: vec![],
-        },
+        if !batch.is_empty() && !cancel.is_cancelled() {
+            on_batch(batch);
+        }
+        Ok(())
+    }
+
+    fn metadata(&self, path: &Path) -> io::Result<Meta> {
+        let md = fs::symlink_metadata(path)?;
+        let ft = md.file_type();
+        let kind = if ft.is_symlink() {
+            Kind::Symlink { to_dir: false, broken: false }
+        } else if ft.is_dir() {
+            Kind::Dir
+        } else if ft.is_file() {
+            Kind::File
+        } else {
+            Kind::Other
+        };
+        Ok(Meta { kind, len: md.len(), modified: md.modified().ok(), mode: Some(md.permissions().mode() & 0o7777) })
+    }
+
+    fn open_file(&self, path: &Path) -> io::Result<Box<dyn Read + Send>> {
+        Ok(Box::new(OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)?))
+    }
+
+    fn create_file(&self, path: &Path) -> io::Result<Box<dyn NewFile>> {
+        Ok(Box::new(LocalNewFile(OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?)))
+    }
+
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        fs::create_dir(path)
+    }
+
+    fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()> {
+        crate::ops::rename_excl(from, to)
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        fs::remove_file(path)
+    }
+
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        fs::remove_dir(path)
+    }
+
+    fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+        fs::read_link(path)
+    }
+
+    fn symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    /// Follows a final symlink: call it on files and folders only.
+    fn set_times_and_mode(&self, path: &Path, modified: Option<SystemTime>, mode: Option<u32>) -> io::Result<()> {
+        if let Some(time) = modified {
+            fs::File::open(path)?.set_modified(time)?;
+        }
+        if let Some(mode) = mode {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        }
+        Ok(())
     }
 }
 
-/// List `dir` progressively. `on_batch` receives up to `BATCH` entries at a time; it returns
-/// `false` to stop early. Cancellation is checked between batches.
-pub fn list_dir(dir: &Path, cancel: &CancelToken, mut on_batch: impl FnMut(Vec<Entry>) -> bool) -> io::Result<()> {
-    let mut batch = Vec::with_capacity(BATCH);
-    for item in fs::read_dir(dir)? {
-        if cancel.is_cancelled() {
-            return Ok(());
-        }
-        let path = match item {
-            Ok(d) => d.path(),
-            Err(e) => {
-                tracing::debug!("readdir entry error in {}: {e}", dir.display());
-                continue;
-            }
-        };
-        batch.push(stat_entry(&path));
-        if batch.len() == BATCH && !on_batch(std::mem::replace(&mut batch, Vec::with_capacity(BATCH))) {
-            return Ok(());
-        }
+struct LocalNewFile(fs::File);
+
+impl Write for LocalNewFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
     }
-    if !batch.is_empty() && !cancel.is_cancelled() {
-        on_batch(batch);
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
     }
-    Ok(())
+}
+
+impl NewFile for LocalNewFile {
+    fn commit(self: Box<Self>) -> io::Result<()> {
+        self.0.sync_all()
+    }
 }
 
 #[cfg(test)]

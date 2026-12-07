@@ -18,6 +18,9 @@ pub(crate) fn toast_text(action: &UndoAction) -> String {
             let moved = items.iter().any(|i| i.from.parent() != i.to.parent());
             (items.len(), if moved { "moved" } else { "renamed" })
         }
+        UndoAction::Permissions(items) => (items.len(), "changed permissions"),
+        UndoAction::Copied(items) => (items.len(), "copied"),
+        UndoAction::MovedAcross(items) => (items.len(), "moved"),
     };
     format!("{n} {} {verb}", if n == 1 { "item" } else { "items" })
 }
@@ -43,7 +46,7 @@ impl Workspace {
                     let this = this.clone();
                     Button::new("undo-toast").label("Undo ⌘Z").accessibility_label(label.clone()).on_click(cx.listener(
                         move |note, _, window, cx| {
-                            this.update(cx, |w, cx| w.undo(cx)).ok();
+                            this.update(cx, |w, cx| w.undo(window, cx)).ok();
                             note.dismiss(window, cx);
                         },
                     ))
@@ -71,7 +74,7 @@ impl Workspace {
 mod tests {
     use super::toast_text;
     use std::path::PathBuf;
-    use wayfold_core::ops::{FileIdentity, RenamedItem, UndoAction};
+    use wayfold_core::ops::{CopiedItem, FileIdentity, RenamedItem, UndoAction};
 
     fn renamed(from: &str, to: &str) -> RenamedItem {
         RenamedItem { from: PathBuf::from(from), to: PathBuf::from(to), identity: FileIdentity { dev: 0, ino: 0 } }
@@ -82,5 +85,13 @@ mod tests {
         assert_eq!(toast_text(&UndoAction::Renamed(vec![renamed("/d/a", "/d/b")])), "1 item renamed");
         let moved = UndoAction::Renamed(vec![renamed("/d/a", "/d/b"), renamed("/d/c", "/e/c")]);
         assert_eq!(toast_text(&moved), "2 items moved");
+    }
+
+    #[test]
+    fn copies_say_copied() {
+        let copied =
+            |path: &str| CopiedItem { path: PathBuf::from(path), identity: FileIdentity { dev: 0, ino: 0 }, stamp: Default::default() };
+        assert_eq!(toast_text(&UndoAction::Copied(vec![copied("/d/a")])), "1 item copied");
+        assert_eq!(toast_text(&UndoAction::Copied(vec![copied("/d/a"), copied("/d/b")])), "2 items copied");
     }
 }

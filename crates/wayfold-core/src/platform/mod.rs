@@ -2,13 +2,16 @@
 //! External programs are started with argument vectors, never through a shell.
 
 mod accent;
+pub mod admin;
 pub mod app_icon;
 pub mod bonjour;
 pub mod clipboard;
 mod file_viewer;
 mod image_io;
+pub mod keychain;
 mod media;
 mod netfs;
+pub mod open_panel;
 mod pdf;
 mod quicklook;
 mod scene;
@@ -20,6 +23,7 @@ pub use file_viewer::{app_for_bundle_id, file_viewer, own_bundle_id, set_file_vi
 pub use image_io::{DecodedImage, decode_image, decode_image_data};
 pub use media::{MediaAsset, MediaPlayerView};
 pub use pdf::{PdfDocument, PdfView};
+pub(crate) use quicklook::wait_or_kill;
 pub use quicklook::{close_quick_look, quick_look, quick_look_thumbnail};
 pub use scene::{MAX_MODEL_BYTES, ModelScene, ModelView};
 
@@ -41,6 +45,48 @@ pub fn utc_offset(unix_secs: i64) -> i64 {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: both pointers are valid for the call; localtime_r is the thread-safe variant.
     if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() { 0 } else { tm.tm_gmtoff as i64 }
+}
+
+/// The account's full name ("Ada Lovelace"): the GECOS field up to its first comma, trimmed; `None`
+/// when the account has none.
+pub fn full_user_name() -> Option<String> {
+    gecos_name(&account_field(AccountField::Gecos)?)
+}
+
+fn gecos_name(gecos: &[u8]) -> Option<String> {
+    let name = String::from_utf8_lossy(gecos.split(|&b| b == b',').next().unwrap_or_default()).trim().to_owned();
+    (!name.is_empty()).then_some(name)
+}
+
+/// A string field of the account entry; an enum, so callers can never pick a pointer outside it.
+pub(crate) enum AccountField {
+    Gecos,
+    Shell,
+}
+
+/// A non-empty string field of this process's account entry (`getpwuid_r`), as bytes.
+pub(crate) fn account_field(field: AccountField) -> Option<Vec<u8>> {
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result = std::ptr::null_mut();
+    let mut buf = vec![0 as libc::c_char; 4096];
+    loop {
+        // SAFETY: all pointers are valid; on success the strings point into `buf`.
+        let rc = unsafe { libc::getpwuid_r(libc::getuid(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result) };
+        if rc != libc::ERANGE || buf.len() >= 1 << 20 {
+            break;
+        }
+        buf.resize(buf.len() * 2, 0);
+    }
+    let ptr = match field {
+        AccountField::Gecos => pwd.pw_gecos,
+        AccountField::Shell => pwd.pw_shell,
+    };
+    if result.is_null() || ptr.is_null() {
+        return None;
+    }
+    // SAFETY: the field is a NUL-terminated string inside `buf`, which is still alive.
+    let bytes = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_bytes();
+    (!bytes.is_empty()).then(|| bytes.to_vec())
 }
 
 /// Open with the default application (F05) via LaunchServices.
@@ -119,7 +165,7 @@ pub fn resolve_original(path: &Path) -> Option<PathBuf> {
 pub fn check_server_address(address: &str) -> Result<&str, String> {
     let address = address.trim();
     let scheme = address.split("://").next().unwrap_or_default().to_ascii_lowercase();
-    if !address.contains("://") || !["smb", "nfs", "afp", "ftp", "http", "https", "webdav", "davs"].contains(&scheme.as_str()) {
+    if !address.contains("://") || !["smb", "nfs", "afp", "ftp", "http", "https", "webdav", "davs", "sftp"].contains(&scheme.as_str()) {
         return Err("Use a server address like smb://host/share, nfs://host/path or https://host/webdav".into());
     }
     Ok(address)
@@ -296,14 +342,17 @@ pub fn test_fda_opened() -> Vec<String> {
 /// Privacy & Security > Full Disk Access in System Settings.
 pub const FULL_DISK_ACCESS_URL: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
 
-/// True when this process has Full Disk Access: only then may it open the user's TCC database. One
-/// `open` (closed at once, nothing read), no prompt; any failure reads as not granted.
+/// True when this process has Full Disk Access: only then may it open a TCC database. The system one
+/// comes first because macOS 27 has no per-user TCC folder. One `open` each (closed at once, nothing
+/// read), no prompt; any failure reads as not granted.
 pub fn has_full_disk_access() -> bool {
     if let Some(fda) = test_fda().as_ref() {
         return fda.granted;
     }
-    let Some(home) = std::env::var_os("HOME") else { return false };
-    std::fs::File::open(Path::new(&home).join("Library/Application Support/com.apple.TCC/TCC.db")).is_ok()
+    let user_db = std::env::var_os("HOME").map(|home| Path::new(&home).join("Library/Application Support/com.apple.TCC/TCC.db"));
+    std::iter::once(PathBuf::from("/Library/Application Support/com.apple.TCC/TCC.db"))
+        .chain(user_db)
+        .any(|db| std::fs::File::open(db).is_ok())
 }
 
 /// True for errors macOS gives when privacy protection or file permissions block access (EPERM, EACCES).
@@ -383,6 +432,14 @@ mod tests {
     #[test]
     fn double_click_interval_is_unknown_or_a_plausible_time() {
         assert!(double_click_interval().is_none_or(|d| d <= Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn nw03_gecos_name_is_the_text_before_the_first_comma() {
+        assert_eq!(gecos_name(b"Ada Lovelace,Room 1,,").as_deref(), Some("Ada Lovelace"));
+        assert_eq!(gecos_name(b",x"), None);
+        assert_eq!(gecos_name(b"  "), None);
+        assert_eq!(gecos_name(b"\xffAda").as_deref(), Some("\u{fffd}Ada"), "invalid UTF-8 is replaced, never a panic");
     }
 
     #[test]

@@ -1,16 +1,20 @@
 //! Tools dialogs: shared segmented mode control (T-210) and aligned result tables (T-207).
 
-use super::harness::{Env, dialog_open, menu_item, open, settle, settle_until};
+use super::harness::{Env, dialog_open, menu_item, open, redraws_over_frames, settle, settle_until};
+use super::transfers::wait_state;
 use crate::ui::tools_compare::CompareView;
 use crate::ui::tools_diskusage::DiskUsageView;
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
 use gpui_kit::{
-    AppContext as _, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Render, TestAppContext,
-    VisualTestContext, px,
+    AppContext as _, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Render, Role, SharedString,
+    TestAppContext, VisualTestContext, px,
 };
-use wayfold_core::compare::CompareMode;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use wayfold_core::compare::{CompareMode, DiffStatus, Direction};
+use wayfold_core::ops::TransferState;
 
 /// A name long enough to overflow the flexible column at any dialog width.
 const LONG_NAME: &str = "a-very-long-file-name-that-would-push-the-other-columns-out-of-line-if-it-could.txt";
@@ -161,6 +165,34 @@ fn compare_mode_is_locked_while_a_scan_runs(cx: &mut TestAppContext) {
     assert_active_segment(cx, "mode-st", "mode-cs");
 }
 
+/// T-386: a scan's indeterminate bar moves without re-rendering its panel each frame.
+#[gpui_kit::test]
+fn t386_the_scan_bars_move_without_redrawing_their_panels(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    let disk_usage = disk_usage_view(&ws, cx, &env);
+    // Stands in for a running scan: the view draws its bar from this flag alone.
+    disk_usage.update(cx, |v, cx| {
+        v.running = true;
+        cx.notify();
+    });
+    show(cx, &disk_usage, 760.);
+    assert_eq!(find(cx, "du-progress").role(), Some(Role::ProgressIndicator));
+    redraws_over_frames(&disk_usage, cx, 2);
+    assert_eq!(redraws_over_frames(&disk_usage, cx, 10), 0, "the disk usage bar moves in the scene");
+    cx.update(|window, cx| window.close_dialog(cx));
+
+    let compare = compare_view(&ws, cx, &env);
+    show(cx, &compare, 980.);
+    compare.update(cx, |v, cx| {
+        v.running = true;
+        cx.notify();
+    });
+    assert_eq!(find(cx, "cmp-progress").role(), Some(Role::ProgressIndicator));
+    redraws_over_frames(&compare, cx, 2);
+    assert_eq!(redraws_over_frames(&compare, cx, 10), 0, "the compare bar moves in the scene");
+}
+
 /// Opening (double-click, Cmd-O) an archive shows the Extract dialog instead of handing it to
 /// Archive Utility, which would unpack it and reveal the result in Finder.
 #[gpui_kit::test]
@@ -227,4 +259,146 @@ fn disk_usage_shows_a_folder_in_the_browser(cx: &mut TestAppContext) {
 
     assert!(!dialog_open(cx), "the dialog closes");
     assert_eq!(ws.read_with(cx, |w, _| w.tab().location.clone()), sub);
+}
+
+/// `work/` (left) and `right/`: new.txt only left, newer.txt newer left, older.txt newer right, tie.txt
+/// same time but other size, extra.txt only right.
+fn sync_tree(env: &Env) -> PathBuf {
+    let (left, right) = (env.work(), env.root.join("right"));
+    std::fs::create_dir(&right).unwrap();
+    let write = |path: PathBuf, text: &str, secs: u64| {
+        std::fs::write(&path, text).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+    };
+    write(left.join("new.txt"), "new", 1_000_000);
+    write(left.join("newer.txt"), "left side", 2_000_000);
+    write(right.join("newer.txt"), "right", 1_000_000);
+    write(left.join("older.txt"), "left side", 1_000_000);
+    write(right.join("older.txt"), "right", 2_000_000);
+    write(left.join("tie.txt"), "longer on the left", 1_000_000);
+    write(right.join("tie.txt"), "short", 1_000_000);
+    write(right.join("extra.txt"), "only right", 1_000_000);
+    right
+}
+
+fn sync_view(ws: &Entity<Workspace>, cx: &mut VisualTestContext, env: &Env, right: PathBuf) -> Entity<CompareView> {
+    let (left, workspace) = (env.work(), ws.downgrade());
+    let view = cx.update(|window, cx| cx.new(|cx| CompareView::new(left, right, workspace, window, cx)));
+    show(cx, &view, 980.);
+    compare(ws, cx, &view);
+    view
+}
+
+fn compare(ws: &Entity<Workspace>, cx: &mut VisualTestContext, view: &Entity<CompareView>) {
+    press(ws, cx, "cmp-start");
+    settle_until(ws, cx, "the compare finished", |cx| view.read_with(cx, |v, _| !v.running && !v.rows.is_empty()));
+}
+
+fn press(ws: &Entity<Workspace>, cx: &mut VisualTestContext, id: &'static str) {
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click(SharedString::from(id), cx);
+    });
+    settle(ws, cx);
+}
+
+/// The relative paths directed to `dir`; every other row must be Skip.
+fn directed(view: &Entity<CompareView>, cx: &mut VisualTestContext, dir: Direction) -> Vec<String> {
+    view.read_with(cx, |v, _| {
+        assert!(v.rows.iter().all(|(_, d)| *d == dir || *d == Direction::Skip), "a row points the other way");
+        v.rows.iter().filter(|(_, d)| *d == dir).map(|(row, _)| row.rel.to_string_lossy().into_owned()).collect()
+    })
+}
+
+/// Every file in `dir` with its bytes and modification time.
+fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| {
+            let path = e.unwrap().path();
+            let (bytes, modified) = (std::fs::read(&path).unwrap(), std::fs::metadata(&path).unwrap().modified().unwrap());
+            (path, bytes, modified)
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+#[gpui_kit::test]
+fn t362_sync_buttons_only_set_directions_and_show_the_plan_and_counts(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let right = sync_tree(&env);
+    let (ws, cx) = open(cx, &env);
+    let view = sync_view(&ws, cx, &env, right.clone());
+    let before = (tree(&env.work()), tree(&right));
+    let extra = view.read_with(cx, |v, _| v.rows.iter().find(|(row, _)| row.rel == Path::new("extra.txt")).map(|(_, d)| *d));
+    assert_eq!(extra, Some(Direction::RightToLeft), "the default before any sync copies extra.txt to the left");
+
+    assert_eq!(find(cx, "cmp-apply").disabled(), Some(true), "no Apply before a plan is shown");
+
+    press(&ws, cx, "cmp-sync-right");
+    assert_eq!(directed(&view, cx, Direction::LeftToRight), ["new.txt", "newer.txt"], "earlier choices replaced");
+    assert!(view.read_with(cx, |v, _| v.show_plan), "the plan preview shows what Apply does");
+    assert_ne!(find(cx, "cmp-apply").disabled(), Some(true), "Apply is ready");
+    assert_eq!(
+        find(cx, "cmp-sync-status").label(),
+        Some("2 to copy, 1 skipped: target newer, 1 skipped: unclear, 1 only on target (kept)")
+    );
+
+    press(&ws, cx, "cmp-sync-left");
+    assert_eq!(directed(&view, cx, Direction::RightToLeft), ["extra.txt", "older.txt"]);
+    assert_eq!(
+        find(cx, "cmp-sync-status").label(),
+        Some("2 to copy, 1 skipped: target newer, 1 skipped: unclear, 1 only on target (kept)")
+    );
+
+    let tie = view.read_with(cx, |v, _| v.rows.iter().position(|(row, _)| row.rel == Path::new("tie.txt")).unwrap());
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click(("to-left", tie), cx);
+    });
+    settle(&ws, cx);
+    assert_eq!(directed(&view, cx, Direction::RightToLeft), ["extra.txt", "older.txt", "tie.txt"]);
+    let status = cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.try_find("cmp-sync-status")
+    });
+    assert!(status.is_none(), "a hand-made change clears the sync counts");
+
+    cx.update(|window, cx| window.close_dialog(cx));
+    settle(&ws, cx);
+    assert_eq!((tree(&env.work()), tree(&right)), before, "nothing changes on disk before Apply");
+}
+
+#[gpui_kit::test]
+fn t362_applying_a_sync_asks_before_replacing_and_a_second_compare_shows_same(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let right = env.root.join("right");
+    std::fs::create_dir(&right).unwrap();
+    for (path, text, secs) in [(env.work().join("newer.txt"), "left side", 2_000_000), (right.join("newer.txt"), "right", 1_000_000)] {
+        std::fs::write(&path, text).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+    }
+    let (ws, cx) = open(cx, &env);
+    let view = sync_view(&ws, cx, &env, right.clone());
+
+    press(&ws, cx, "cmp-sync-right");
+    press(&ws, cx, "cmp-apply");
+    wait_state(&ws, cx, 0, TransferState::WaitingConflict);
+    assert_eq!(std::fs::read(right.join("newer.txt")).unwrap(), b"right", "nothing replaced before the answer");
+    assert!(find(cx, "replace").label().is_some(), "the conflict dialog asks");
+
+    press(&ws, cx, "replace");
+    wait_state(&ws, cx, 0, TransferState::Completed);
+    assert_eq!(std::fs::read(right.join("newer.txt")).unwrap(), b"left side");
+    let trashed =
+        env.root.join("data/test-trash").read_dir().unwrap().map(|e| std::fs::read(e.unwrap().path()).unwrap()).collect::<Vec<_>>();
+    assert_eq!(trashed, [b"right".to_vec()], "the old copy went to the trash");
+    assert_eq!(find(cx, "cmp-sync-status").label(), Some("Queued 1 item(s) for copying. Compare again when the copies are done."));
+    assert_eq!(find(cx, "cmp-start").label(), Some("Compare again"));
+
+    compare(&ws, cx, &view);
+    let statuses = view.read_with(cx, |v, _| v.rows.iter().map(|(row, _)| row.status.clone()).collect::<Vec<_>>());
+    assert_eq!(statuses, [DiffStatus::Same], "the copy kept its time, so the sync converged");
 }

@@ -13,10 +13,13 @@ use wayfold_core::ops::{self, UndoAction};
 
 /// Bound actions that are checked for reachability but not run: they leave the test sandbox.
 /// Handled by an app-level listener (`windows::init`), so it runs with any focus, even no window.
-const APP_LEVEL: [&str; 1] = ["wayfold::NewWindow"];
+const APP_LEVEL: [&str; 3] = ["wayfold::NewWindow", "wayfold::MinimizeWindow", "wayfold::ToggleFullScreen"];
 
-const NOT_RUN: [(&str, &str); 2] =
-    [("wayfold::OpenItems", "opens files with their default macOS app"), ("wayfold::Quit", "quits the test app")];
+const NOT_RUN: [(&str, &str); 3] = [
+    ("wayfold::OpenItems", "opens files with their default macOS app"),
+    ("wayfold::Quit", "quits the test app"),
+    ("wayfold::MinimizeWindow", "the test platform's minimize is unimplemented"),
+];
 
 #[gpui_kit::test]
 fn u29_every_bound_action_is_reachable_and_runs_without_a_panic(cx: &mut TestAppContext) {
@@ -93,8 +96,8 @@ fn u29_every_bound_action_is_reachable_and_runs_without_a_panic(cx: &mut TestApp
         cx.update(|window, cx| window.dispatch_action(action, cx));
         settle(&ws, cx);
         match name {
-            // Created on a worker; the Rename dialog opens afterwards.
-            "wayfold::NewFolder" | "wayfold::NewFile" => settle_until(&ws, cx, &format!("{name} rename dialog"), dialog_open),
+            // T-383: the name dialog opens first; closing it creates nothing.
+            "wayfold::NewFolder" | "wayfold::NewFile" => assert!(dialog_open(cx), "{name} opened no name dialog"),
             "wayfold::TrashItems" => settle_until(&ws, cx, "first row in the test trash", |_| trashed() == 2),
             _ => {}
         }

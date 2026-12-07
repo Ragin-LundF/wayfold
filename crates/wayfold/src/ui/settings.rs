@@ -34,6 +34,11 @@ const HELP_BODY: &str = "macOS 27 does not let apps change which app opens folde
 const NO_BUNDLE_REASON: &str = "Only the installed WayFold.app can become the default; this copy does not run from an app bundle.";
 pub(crate) const LABEL_COPY: &str = "Copy the Terminal command to go back to Finder";
 
+/// The macOS 27 limit in one sentence: the first one of `HELP_BODY`.
+pub(crate) fn macos_limit() -> &'static str {
+    HELP_BODY.split_inclusive(". ").next().map_or(HELP_BODY, str::trim_end)
+}
+
 type WriteViewer = dyn Fn(Option<&str>) -> bool;
 type AppPath = dyn Fn(&str) -> Option<PathBuf> + Send + Sync;
 
@@ -52,7 +57,7 @@ pub struct HandlerIo {
 }
 
 #[cfg(not(test))]
-fn handler_io() -> HandlerIo {
+pub(crate) fn handler_io() -> HandlerIo {
     use wayfold_core::platform;
     HandlerIo {
         read: Rc::new(platform::file_viewer),
@@ -69,7 +74,7 @@ thread_local! {
 
 /// Test builds never reach the platform: without an installed fake, the key is unset (Finder) and writes fail.
 #[cfg(test)]
-fn handler_io() -> HandlerIo {
+pub(crate) fn handler_io() -> HandlerIo {
     TEST_IO.with(|io| io.borrow().clone()).unwrap_or_else(|| HandlerIo {
         read: Rc::new(|| None),
         write: Rc::new(|_| false),
@@ -98,8 +103,34 @@ pub(crate) fn viewer_name(bundle_id: Option<&str>, app_path: &dyn Fn(&str) -> Op
 
 /// Bundle ids compare without case, as LaunchServices does. Copies such as "WayFold 2.app" share the
 /// id, so Restore never stores WayFold as the app to go back to (self-loop rule).
-fn is_wayfold(bundle_id: Option<&str>) -> bool {
+pub(crate) fn is_wayfold(bundle_id: Option<&str>) -> bool {
     bundle_id.is_some_and(|id| id.eq_ignore_ascii_case(&OWN_BUNDLE_ID))
+}
+
+/// `NSFileViewer` after a change of the default file manager.
+pub(crate) struct ViewerChange {
+    pub handler: Option<String>,
+    /// The write failed or did not read back as the target.
+    pub failed: bool,
+}
+
+/// Makes WayFold the default file manager (Settings and the welcome sheet). Stores `current`, the exact
+/// value before, unset included, in the window's prefs, so Restore puts back just that.
+pub(crate) fn make_default_viewer(
+    io: &HandlerIo,
+    current: Option<String>,
+    workspace: &WeakEntity<Workspace>,
+    cx: &mut App,
+) -> ViewerChange {
+    let _ = workspace.update(cx, |w, cx| w.update_prefs(cx, |p| p.previous_file_viewer = current));
+    write_viewer(io, Some(OWN_BUNDLE_ID.clone()))
+}
+
+/// The write is synchronous; success means it reached disk and reads back as the target.
+fn write_viewer(io: &HandlerIo, target: Option<String>) -> ViewerChange {
+    let written = (io.write)(target.as_deref());
+    let handler = (io.read)();
+    ViewerChange { failed: !written || handler != target, handler }
 }
 
 pub(crate) fn label_make(current: &str) -> String {
@@ -136,8 +167,7 @@ pub(crate) fn handler_row(current: String, restoring: bool, previous: &str, fail
     } else {
         ("Make WayFold the default".to_string(), label_make(&current))
     };
-    let failure =
-        failed.then(|| format!("Could not change the setting. \"Show in Finder\" still opens {current}. See \"About this setting\"."));
+    let failure = failed.then(|| format!("Could not change the setting. \"Show in Finder\" still opens {current}."));
     let blocked = !restoring && !can_make;
     HandlerRow {
         current,
@@ -148,6 +178,19 @@ pub(crate) fn handler_row(current: String, restoring: bool, previous: &str, fail
         failure,
         reason: blocked.then_some(NO_BUNDLE_REASON),
     }
+}
+
+/// Scrolls the item of `items` (the scroll container's children, in order) that holds focus into view when
+/// focus moves into another item; `focused` keeps the last answer. Call at render: every focus change redraws.
+pub(crate) fn follow_focus(items: &[FocusHandle], scroll: &ScrollHandle, focused: &mut Option<usize>, window: &Window, cx: &App) {
+    let now = items.iter().position(|h| h.contains_focused(window, cx));
+    if now != *focused
+        && let Some(ix) = now
+    {
+        // shortcut: an item taller than the body shows its top, not the focused control; fine while controls lead their items.
+        scroll.scroll_to_item(ix);
+    }
+    *focused = now;
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -324,14 +367,7 @@ impl SettingsView {
         while self.section_focus.len() < sections {
             self.section_focus.push(cx.focus_handle());
         }
-        let focused = self.section_focus[..sections].iter().position(|h| h.contains_focused(window, cx));
-        if focused != self.focused_section
-            && let Some(ix) = focused
-        {
-            // shortcut: a section taller than the body shows its top, not the focused control; fine while controls lead their sections.
-            self.body_scroll.scroll_to_item(ix);
-        }
-        self.focused_section = focused;
+        follow_focus(&self.section_focus[..sections], &self.body_scroll, &mut self.focused_section, window, cx);
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -420,32 +456,21 @@ impl SettingsView {
         handler_row(current, is_wayfold(self.handler.as_deref()), &previous, self.failed, self.io.own_bundle.is_some())
     }
 
-    /// The write is synchronous; success means it reached disk and reads back as the target.
     fn apply(&mut self, cx: &mut Context<Self>) {
         if !self.row().enabled {
             return;
         }
-        let target = if is_wayfold(self.handler.as_deref()) {
-            self.previous.clone()
+        let change = if is_wayfold(self.handler.as_deref()) {
+            write_viewer(&self.io, self.previous.clone())
         } else {
-            self.remember_previous(cx);
-            Some(OWN_BUNDLE_ID.clone())
+            self.previous = self.handler.clone();
+            make_default_viewer(&self.io, self.handler.clone(), &self.workspace, cx)
         };
-        let written = (self.io.write)(target.as_deref());
-        self.handler = (self.io.read)();
-        self.failed = !written || self.handler != target;
+        self.handler = change.handler;
+        self.failed = change.failed;
         self.help_open |= self.failed;
         self.load_app_paths(cx);
         cx.notify();
-    }
-
-    /// Stores the exact current value, unset included, so Restore puts back just that.
-    fn remember_previous(&mut self, cx: &mut Context<Self>) {
-        let current = self.handler.clone();
-        self.previous = current.clone();
-        let _ = self.workspace.update(cx, |w, cx| {
-            w.update_prefs(cx, |p| p.previous_file_viewer = current);
-        });
     }
 
     fn copy_command(&mut self, cx: &mut Context<Self>) {
@@ -617,7 +642,9 @@ impl SettingsView {
                 ),
             )
             .when_some(row.reason, |d, r| d.child(div().text_sm().text_color(p.muted).child(r)))
-            .when_some(row.failure, |d, f| d.child(div().text_sm().text_color(p.warning).child(format!("⚠ {f}"))))
+            .when_some(row.failure, |d, f| {
+                d.child(div().text_sm().text_color(p.warning).child(format!("⚠ {f} See \"About this setting\".")))
+            })
             .child(
                 h_flex().mt_2().child(
                     Button::new("settings-help")

@@ -22,7 +22,8 @@ fn u40_icon_tile_label_reads_name_kind_size_tags_and_cut_state(cx: &mut TestAppC
         w.clipboard = Some(FileClipboard { mode: ClipMode::Cut, sources: [cut].into(), revision: 1, pasteboard_change: None })
     });
 
-    let labels: Vec<String> = ws.read_with(cx, |w, _| w.rows().iter().map(|e| a11y_label(w, e).to_string()).collect());
+    let labels: Vec<String> =
+        ws.read_with(cx, |w, _| w.rows().iter().map(|e| a11y_label(w, e, w.git_status.badge(&e.path), false, false).to_string()).collect());
 
     assert_eq!(labels, ["a.txt, Text, 1 B, tags Rot, cut", "notes.md, Markdown, 1 B"]);
 }

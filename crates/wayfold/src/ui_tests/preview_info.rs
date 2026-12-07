@@ -3,7 +3,7 @@
 use super::harness::{Env, keys, open, settle_until};
 use crate::app::actions::TogglePreview;
 use crate::ui::fileops::SizeState;
-use crate::ui::preview::{info_details, selection_summary};
+use crate::ui::preview::{info_details, permissions_text, selection_summary};
 use crate::ui::workspace::Workspace;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Entity, VisualTestContext};
@@ -40,6 +40,12 @@ fn selecting_a_file_shows_its_size_dates_and_permissions(cx: &mut gpui_kit::Test
     assert!(lines[2].ends_with(" · rw-r-----"), "permissions shown: {lines:?}");
     assert!(info_painted(cx, "preview-info"));
     assert_eq!(summary(&ws, cx), None, "one item has no multi-selection summary");
+}
+
+#[test]
+fn special_bits_take_the_execute_spot_like_ls() {
+    let shown = [0o4755, 0o2750, 0o1777, 0o7644].map(permissions_text);
+    assert_eq!(shown, ["rwsr-xr-x", "rwxr-s---", "rwxrwxrwt", "rwSr-Sr-T"]);
 }
 
 #[gpui_kit::test]

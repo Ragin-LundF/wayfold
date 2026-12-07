@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use wayfold_core::fs::{Entry, Visibility};
+use wayfold_core::fs::{Entry, Visibility, is_virtual};
 use wayfold_core::storage::path_bytes;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -324,11 +324,12 @@ pub struct TreeRow<'a> {
 /// Filter and sort `entries` for display. Sorting is stable and selection is by path, so a
 /// re-sort never loses the selection (N02/N05 acceptance).
 pub fn visible_rows<'a>(entries: &'a [Entry], filters: Filters, filter: &str, sort: Sort) -> Vec<&'a Entry> {
-    visible_indices(entries, filters, filter, sort).into_iter().map(|i| &entries[i]).collect()
+    visible_indices(entries, filters, filter, sort, |_| true).into_iter().map(|i| &entries[i]).collect()
 }
 
-/// Indices into `entries` in display order (the cacheable form of `visible_rows`).
-pub fn visible_indices(entries: &[Entry], filters: Filters, filter: &str, sort: Sort) -> Vec<usize> {
+/// Indices into `entries` in display order (the cacheable form of `visible_rows`). Only entries `keep`
+/// accepts are sorted.
+pub fn visible_indices(entries: &[Entry], filters: Filters, filter: &str, sort: Sort, keep: impl Fn(&Entry) -> bool) -> Vec<usize> {
     let needle = filter.to_lowercase();
     // Names computed once: building them per comparison dominated sorting 100k rows.
     let names: Vec<std::borrow::Cow<str>> = entries.iter().map(|e| e.name.to_string_lossy()).collect();
@@ -336,6 +337,7 @@ pub fn visible_indices(entries: &[Entry], filters: Filters, filter: &str, sort: 
     let mut rows: Vec<usize> = (0..entries.len())
         .filter(|&i| filters.allows(&entries[i]))
         .filter(|&i| needle.is_empty() || names[i].to_lowercase().contains(&needle))
+        .filter(|&i| keep(&entries[i]))
         .collect();
     rows.sort_by(|&x, &y| {
         let (a, b) = (&entries[x], &entries[y]);
@@ -496,7 +498,7 @@ pub struct SessionTab {
     pub sort: Sort,
 }
 
-/// Panes and tabs of a saved session (at most two panes); a missing folder falls back to home.
+/// Panes and tabs of a saved session (at most two panes); a missing local folder falls back to home.
 pub fn restore_panes(session: &Session, home: &Path) -> (Vec<Pane>, usize) {
     let mut panes: Vec<Pane> = session
         .panes
@@ -507,7 +509,9 @@ pub fn restore_panes(session: &Session, home: &Path) -> (Vec<Pane>, usize) {
                 .tabs
                 .iter()
                 .map(|st| {
-                    let mut t = Tab::new(existing_or_home(&st.location, home));
+                    // A server folder cannot be checked before a connect: its tab offers Reconnect.
+                    let location = if is_virtual(&st.location) { st.location.clone() } else { existing_or_home(&st.location, home) };
+                    let mut t = Tab::new(location);
                     t.view = st.view;
                     t.sort = st.sort;
                     t
@@ -737,10 +741,10 @@ mod bench {
         .unwrap();
         let total = start.elapsed();
         let s = Instant::now();
-        let rows = visible_indices(&all, Filters::default(), "", Sort::default());
+        let rows = visible_indices(&all, Filters::default(), "", Sort::default(), |_| true);
         let sort_name = s.elapsed();
         let s = Instant::now();
-        let _ = visible_indices(&all, Filters::default(), "", Sort { key: SortKey::Size, ..Sort::default() });
+        let _ = visible_indices(&all, Filters::default(), "", Sort { key: SortKey::Size, ..Sort::default() }, |_| true);
         let sort_size = s.elapsed();
         assert_eq!(rows.len(), 100_000);
         println!("100k: first batch {first:?}, full listing {total:?}, sort by name {sort_name:?}, by size {sort_size:?}");

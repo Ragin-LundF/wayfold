@@ -31,6 +31,19 @@ impl FolderWatch {
         Self { watcher: Some(watcher), ..Self::default() }
     }
 
+    /// `path` spelled as FSEvents reports it, through the deepest watched folder it lies in.
+    // shortcut: only watched (shown) folders are known resolved; a path elsewhere keeps its spelling, so an own
+    // operation there through a symlink or `/var` is not matched. Resolve on a pool thread if that is reported.
+    pub(crate) fn canonical_form(&self, path: &Path) -> PathBuf {
+        let deepest =
+            self.canonical.iter().filter(|(shown, _)| path.starts_with(shown)).max_by_key(|(shown, _)| shown.components().count());
+        let Some((shown, canonical)) = deepest else { return path.to_path_buf() };
+        match path.strip_prefix(shown) {
+            Ok(rest) if !rest.as_os_str().is_empty() => canonical.join(rest),
+            _ => canonical.clone(),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn is_idle(&self) -> bool {
         self.patching.is_empty() && self.checking.is_empty()
@@ -40,6 +53,9 @@ impl FolderWatch {
 impl Workspace {
     pub(crate) fn update_watches(&mut self, dirs: &HashSet<PathBuf>) {
         use notify::Watcher as _;
+        self.git.retain(|d, _| dirs.contains(d));
+        let git_dirs = self.git_dirs();
+        self.git_status.retain_visible(&git_dirs);
         let new = dirs.iter().filter(|d| !self.watched.contains(*d) && self.may_watch(d)).cloned().collect::<Vec<_>>();
         let Some(w) = self.folder_watch.watcher.as_mut() else { return };
         for gone in self.watched.difference(dirs).cloned().collect::<Vec<_>>() {
@@ -108,6 +124,7 @@ impl Workspace {
         if rescan {
             reload.clone_from(&visible);
         }
+        self.request_git_status_after_events(&changed, cx);
         for (dir, children) in changed {
             if !reload.contains(&dir) && (children.len() > MAX_PATCH_PATHS || !self.patch_listing(dir.clone(), children, cx)) {
                 reload.insert(dir);
@@ -168,12 +185,16 @@ impl Workspace {
     }
 
     /// Unwatched visible folders (network mounts, not yet resolved, `watch` failed) are checked every
-    /// `POLL_INTERVAL`; one stat each.
+    /// `POLL_INTERVAL`; one stat each. The same tick expires "changed recently" marks (NW-37).
     pub(crate) fn poll_unwatched(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(POLL_INTERVAL).await;
-                if this.update(cx, |w, cx| w.check_modified(false, cx)).is_err() {
+                let checked = this.update(cx, |w, cx| {
+                    w.check_modified(false, cx);
+                    w.recheck_recent_marks(cx);
+                });
+                if checked.is_err() {
                     return;
                 }
             }
@@ -185,7 +206,9 @@ impl Workspace {
     /// With `watched` it is the safety net for missed events when the window becomes active again.
     pub(crate) fn check_modified(&mut self, watched: bool, cx: &mut Context<Self>) {
         for dir in self.visible_dirs() {
-            if (!watched && self.watched.contains(&dir)) || self.folder_watch.checking.contains(&dir) {
+            // A remote folder has no local modification time: it is listed again on demand (⌘R).
+            if (!watched && self.watched.contains(&dir)) || self.folder_watch.checking.contains(&dir) || wayfold_core::fs::is_virtual(&dir)
+            {
                 continue;
             }
             let Some((generation, listed)) = self.cache.get(&dir).filter(|l| !l.loading).map(|l| (l.generation, l.modified)) else {

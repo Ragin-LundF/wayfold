@@ -96,10 +96,12 @@ pub(crate) fn render(w: &Workspace, counts: &PaneCounts, window: &Window, cx: &A
         .child(transfer("strip-copy", if to_right { "→" } else { "←" }, "Copy", Box::new(CopyToOtherPane)))
         .child(transfer("strip-move", if to_right { "⇒" } else { "⇐" }, "Move", Box::new(MoveToOtherPane)))
         .child(div().h(px(10.)))
-        .child(
+        .child(crate::ui::remote::off_if_refused(
             plain("strip-compare", "⇄", "Compare", "Compare both folders", Box::new(CompareFolders))
                 .disabled(w.tab().overview || other.overview),
-        )
+            w,
+            &CompareFolders,
+        ))
         .child(plain("strip-swap", "↹", "Swap", "Swap the two panes", Box::new(SwapPanes)))
         .child(
             plain("strip-same", "=", "Same", "Show this folder in the other pane", Box::new(SameFolderInOtherPane))

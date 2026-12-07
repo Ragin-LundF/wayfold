@@ -38,6 +38,10 @@ actions!(
         SwitchWorkspace,
         RenameWorkspace,
         DeleteWorkspace,
+        // Window menu (T-382), handled app-wide in `windows::init`
+        MinimizeWindow,
+        ZoomWindow,
+        ToggleFullScreen,
         // Views (N02/N04)
         ViewIcons,
         ViewList,
@@ -55,7 +59,9 @@ actions!(
         ToggleKindColumn,
         ToggleModifiedColumn,
         ToggleAllSizes,
-        ToggleFlatView,
+        // NW-41/42 (T-364), no default keys
+        ToggleAgentFilter,
+        ShowAgentChanges,
         // Selection (N05)
         SelectAll,
         SelectNext,
@@ -137,12 +143,15 @@ actions!(
         AnalyzeDiskUsage,
         CreateArchive,
         ExtractArchive,
+        Checksum,
+        EditPermissions,
         // App
         ToggleTheme,
         ToggleShellIntegration,
         About,
         OpenSettings,
         ShowShortcuts,
+        ShowWelcome,
         Quit,
     ]
 );
@@ -259,6 +268,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-z", Undo, Some(SHELF)),
         KeyBinding::new("alt-enter", gpui_kit::base::actions::Confirm { secondary: true }, Some(MOVE_TO)),
         KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-m", MinimizeWindow, None),
+        KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
     ];
     let preset = cx.try_global::<Settings>().map_or_else(KeyPreset::default, |s| s.key_preset);
     defaults.extend(preset_bindings(preset));
@@ -385,7 +396,7 @@ pub fn set_menus(cx: &mut App) {
                 MenuItem::action("Show/Hide Kind Column", ToggleKindColumn),
                 MenuItem::action("Show/Hide Modified Column", ToggleModifiedColumn),
                 MenuItem::action("Calculate All Sizes", ToggleAllSizes),
-                MenuItem::action("Flat View", ToggleFlatView),
+                MenuItem::action("Changed While an Agent Ran", ToggleAgentFilter),
                 MenuItem::action("Refresh", Refresh),
                 MenuItem::separator(),
                 MenuItem::action("Show/Hide Hidden Files", ToggleHidden),
@@ -420,26 +431,50 @@ pub fn set_menus(cx: &mut App) {
         },
         Menu {
             name: "Tools".into(),
-            items: vec![MenuItem::action("Compare Folders…", CompareFolders), MenuItem::action("Analyze Disk Usage…", AnalyzeDiskUsage)],
+            items: vec![
+                MenuItem::action("Compare Folders…", CompareFolders),
+                MenuItem::action("Analyze Disk Usage…", AnalyzeDiskUsage),
+                MenuItem::action("Checksum…", Checksum),
+                MenuItem::action("Permissions…", EditPermissions),
+                MenuItem::action("Agent Changes…", ShowAgentChanges),
+            ],
             disabled: false,
         },
-        Menu { name: "Help".into(), items: vec![MenuItem::action("Keyboard Shortcuts", ShowShortcuts)], disabled: false },
+        // gpui makes the menu named "Window" the app's windows menu: macOS adds the window list itself.
+        Menu {
+            name: "Window".into(),
+            items: vec![
+                MenuItem::action("Minimize", MinimizeWindow),
+                MenuItem::action("Zoom", ZoomWindow),
+                MenuItem::separator(),
+                MenuItem::action("Enter Full Screen", ToggleFullScreen),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "Help".into(),
+            items: vec![MenuItem::action("Welcome…", ShowWelcome), MenuItem::action("Keyboard Shortcuts", ShowShortcuts)],
+            disabled: false,
+        },
     ]);
 }
 
 /// FW-09: `Open in <Editor>` and `Open in <Terminal>` for the apps set in Settings, with their
 /// context-menu icon; an unset app has no entry. Shared by the palette and the context menus.
-pub fn external_app_commands(settings: &Settings) -> Vec<(SharedString, &'static str, Box<dyn gpui_kit::Action>)> {
+/// `ssh_label` (T-390, a remote tab): the terminal entry opens WayFold's own ssh session instead,
+/// so it carries that label and shows without a terminal app.
+pub fn external_app_commands(
+    settings: &Settings,
+    ssh_label: Option<String>,
+) -> Vec<(SharedString, &'static str, Box<dyn gpui_kit::Action>)> {
     let entry = |app: &Option<PathBuf>, icon: &'static str, action: Box<dyn gpui_kit::Action>| {
         app.as_deref().map(|app| (SharedString::from(format!("Open in {}", app_display_name(app))), icon, action))
     };
-    [
-        entry(&settings.external_editor, "code-xml", Box::new(OpenInEditor)),
-        entry(&settings.external_terminal, "square-terminal", Box::new(OpenInTerminal)),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
+    let terminal = match ssh_label {
+        Some(label) => Some((label.into(), "square-terminal", Box::new(OpenInTerminal) as Box<dyn gpui_kit::Action>)),
+        None => entry(&settings.external_terminal, "square-terminal", Box::new(OpenInTerminal)),
+    };
+    [entry(&settings.external_editor, "code-xml", Box::new(OpenInEditor)), terminal].into_iter().flatten().collect()
 }
 
 /// Palette entries: label and action, in display order.
@@ -454,6 +489,9 @@ pub fn palette_commands() -> Vec<(&'static str, Box<dyn gpui_kit::Action>)> {
         ("New Tab", Box::new(NewTab)),
         ("New Window", Box::new(NewWindow)),
         ("Close Tab", Box::new(CloseTab)),
+        ("Minimize Window", Box::new(MinimizeWindow)),
+        ("Zoom Window", Box::new(ZoomWindow)),
+        ("Toggle Full Screen", Box::new(ToggleFullScreen)),
         ("Toggle Split View", Box::new(ToggleSplit)),
         ("Swap Panes", Box::new(SwapPanes)),
         ("Show This Folder in Other Pane", Box::new(SameFolderInOtherPane)),
@@ -477,7 +515,8 @@ pub fn palette_commands() -> Vec<(&'static str, Box<dyn gpui_kit::Action>)> {
         ("Show/Hide Kind Column", Box::new(ToggleKindColumn)),
         ("Show/Hide Modified Column", Box::new(ToggleModifiedColumn)),
         ("Calculate All Sizes", Box::new(ToggleAllSizes)),
-        ("Toggle Flat View", Box::new(ToggleFlatView)),
+        ("Filter: Changed While an Agent Ran", Box::new(ToggleAgentFilter)),
+        ("Agent Changes…", Box::new(ShowAgentChanges)),
         ("Copy", Box::new(CopyItems)),
         ("Cut", Box::new(CutItems)),
         ("Paste", Box::new(PasteItems)),
@@ -525,10 +564,13 @@ pub fn palette_commands() -> Vec<(&'static str, Box<dyn gpui_kit::Action>)> {
         ("Analyze Disk Usage…", Box::new(AnalyzeDiskUsage)),
         ("Create Archive…", Box::new(CreateArchive)),
         ("Extract Archive…", Box::new(ExtractArchive)),
+        ("Checksum…", Box::new(Checksum)),
+        ("Permissions…", Box::new(EditPermissions)),
         ("Refresh", Box::new(Refresh)),
         ("About WayFold", Box::new(About)),
         ("Settings…", Box::new(OpenSettings)),
         ("Keyboard Shortcuts", Box::new(ShowShortcuts)),
+        ("Welcome…", Box::new(ShowWelcome)),
         ("Toggle Light/Dark Theme", Box::new(ToggleTheme)),
         ("Terminal: Enable/Disable Shell Integration (folder sync)", Box::new(ToggleShellIntegration)),
     ]
@@ -539,18 +581,29 @@ mod tests {
     use super::*;
     use gpui_kit::Action as _;
 
-    fn labels(settings: &Settings) -> Vec<(String, &'static str)> {
-        external_app_commands(settings).into_iter().map(|(label, _, action)| (label.to_string(), action.name())).collect()
+    fn labels(settings: &Settings, ssh_label: Option<&str>) -> Vec<(String, &'static str)> {
+        external_app_commands(settings, ssh_label.map(String::from))
+            .into_iter()
+            .map(|(label, _, action)| (label.to_string(), action.name()))
+            .collect()
     }
 
     #[test]
     fn fw09_external_app_commands_are_hidden_until_an_app_is_set() {
-        assert!(labels(&Settings::default()).is_empty());
+        assert!(labels(&Settings::default(), None).is_empty());
 
         let editor_only = Settings { external_editor: Some("/Applications/Visual Studio Code.app".into()), ..Settings::default() };
-        assert_eq!(labels(&editor_only), [("Open in Visual Studio Code".to_string(), OpenInEditor.name())]);
+        assert_eq!(labels(&editor_only, None), [("Open in Visual Studio Code".to_string(), OpenInEditor.name())]);
 
         let both = Settings { external_terminal: Some("/Applications/Utilities/Terminal.app".into()), ..editor_only };
-        assert_eq!(labels(&both)[1], ("Open in Terminal".to_string(), OpenInTerminal.name()));
+        assert_eq!(labels(&both, None)[1], ("Open in Terminal".to_string(), OpenInTerminal.name()));
+    }
+
+    #[test]
+    fn t390_a_remote_tab_offers_its_ssh_session_with_or_without_a_terminal_app() {
+        let ssh = [("SSH to NAS".to_string(), OpenInTerminal.name())];
+        assert_eq!(labels(&Settings::default(), Some("SSH to NAS")), ssh);
+        let terminal = Settings { external_terminal: Some("/Applications/iTerm.app".into()), ..Settings::default() };
+        assert_eq!(labels(&terminal, Some("SSH to NAS")), ssh);
     }
 }

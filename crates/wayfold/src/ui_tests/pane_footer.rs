@@ -1,6 +1,7 @@
 //! RD-08: each pane's footer shows its own item count and selection, and the free space of its volume.
+//! NW-02: and the git branch of the shown folder's repository.
 
-use super::harness::{Env, keys, open, settle_until};
+use super::harness::{Env, activate, keys, open, settle_until};
 use crate::app::actions::ToggleSplit;
 use crate::ui::workspace::Workspace;
 use gpui_kit::test::TestWindowExt as _;
@@ -98,4 +99,71 @@ fn rd08_a_folder_on_a_hidden_mount_shows_that_mounts_space_never_the_startup_dis
 
     let _reset = set_mounts(&ws, cx, vec![mount("/", true, Some(5_000_000_000)), mount(&share, false, None)]);
     assert_eq!(footer(cx, "pane-free", 0), None, "unknown stays unknown, never root's");
+}
+
+/// A fake repository: `<dir>/.git/HEAD` with `head`, as git writes it.
+fn write_head(dir: &std::path::Path, head: &str) {
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::write(dir.join(".git/HEAD"), head).unwrap();
+}
+
+#[gpui_kit::test]
+fn nw02_footer_shows_the_branch_and_follows_head_on_window_activation(cx: &mut gpui_kit::TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    write_head(&env.work(), "ref: refs/heads/main\n");
+    let (ws, cx) = open(cx, &env);
+    settle_until(&ws, cx, "the branch read", |cx| footer(cx, "pane-branch", 0).is_some());
+    assert_eq!(footer(cx, "pane-branch", 0).as_deref(), Some("Git branch main"));
+
+    write_head(&env.work(), "ref: refs/heads/feature/login\n");
+    activate(&ws, cx);
+    settle_until(&ws, cx, "the new branch read", |cx| footer(cx, "pane-branch", 0).as_deref() == Some("Git branch feature/login"));
+
+    write_head(&env.work(), "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678\n");
+    activate(&ws, cx);
+    settle_until(&ws, cx, "the detached head read", |cx| footer(cx, "pane-branch", 0).as_deref() == Some("Git, detached at a1b2c3d"));
+}
+
+#[gpui_kit::test]
+fn nw02_split_panes_each_show_their_own_repository_and_none_outside_one(cx: &mut gpui_kit::TestAppContext) {
+    let env = Env::new(&[]);
+    let (work, other, plain) = (env.work(), env.root.join("other"), env.root.join("plain"));
+    write_head(&work, "ref: refs/heads/main\n");
+    write_head(&other, "ref: refs/heads/dev\n");
+    std::fs::create_dir(&plain).unwrap();
+    std::fs::write(plain.join("p.txt"), b"x").unwrap();
+    let (ws, cx) = open(cx, &env);
+    cx.dispatch_action(ToggleSplit);
+    ws.update(cx, |w, cx| w.navigate(other.clone(), cx));
+    settle_until(&ws, cx, "both branches read", |cx| footer(cx, "pane-branch", 1).as_deref() == Some("Git branch dev"));
+    assert_eq!(footer(cx, "pane-branch", 0).as_deref(), Some("Git branch main"));
+
+    ws.update(cx, |w, cx| w.navigate(plain.clone(), cx));
+    settle_until(&ws, cx, "the plain folder listed", |cx| footer(cx, "pane-items", 1).as_deref() == Some("1 item"));
+    settle_until(&ws, cx, "plain's head read", |cx| ws.read_with(cx, |w, _| w.git.contains_key(&plain)));
+    assert_eq!(footer(cx, "pane-branch", 1), None, "no branch outside a repository");
+    assert_eq!(footer(cx, "pane-branch", 0).as_deref(), Some("Git branch main"), "the other pane keeps its branch");
+}
+
+#[gpui_kit::test]
+fn nw02_a_long_branch_truncates_and_the_free_space_stays_inside_a_narrow_footer(cx: &mut gpui_kit::TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let branch = format!("feature/{}", "x".repeat(72));
+    write_head(&env.work(), &format!("ref: refs/heads/{branch}\n"));
+    let (ws, cx) = open(cx, &env);
+    let _reset = set_mounts(&ws, cx, vec![mount("/", true, Some(5_000_000_000))]);
+    cx.dispatch_action(ToggleSplit);
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(900.), gpui_kit::px(600.)));
+    settle_until(&ws, cx, "the long branch read", |cx| footer(cx, "pane-branch", 0).is_some_and(|l| l.ends_with(&branch)));
+
+    let (free, branch_box) = cx.update(|window, cx| {
+        window.render_frame(cx);
+        (window.find(("pane-free", 0usize)).bounds(), window.find(("pane-branch", 0usize)).bounds())
+    });
+    let footer_box = cx.debug_bounds("pane-footer-0").expect("the footer is drawn");
+    assert!(
+        free.left() >= footer_box.left() && free.right() <= footer_box.right(),
+        "free space {free:?} stays inside the footer {footer_box:?}"
+    );
+    assert!(branch_box.right() <= free.left(), "the branch {branch_box:?} truncates before the free space {free:?}");
 }

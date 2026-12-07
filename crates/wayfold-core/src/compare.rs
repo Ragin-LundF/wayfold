@@ -1,15 +1,16 @@
-//! Folder compare (F07): recursive diff of two roots by relative path, streamed in batches,
-//! plus a copy plan built from per-row directions. Symlinks are compared as links (target
-//! text), never followed. Missing metadata never counts as equal. Nothing here deletes;
-//! applying a plan goes through `ops` transfers, which revalidate and resolve conflicts.
+//! Folder compare (F07): recursive diff of two roots by relative path, streamed in batches, plus a
+//! copy plan built from per-row directions and a one-way sync plan (new and newer only). Symlinks are
+//! compared as links (target text), never followed. Missing metadata never counts as equal. Nothing
+//! here deletes; applying a plan goes through `ops` transfers, which revalidate and resolve conflicts.
 
+use crate::fs::open_regular;
 use crate::pool::{self, CancelToken};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const BATCH: usize = 256;
 const HASH_CHUNK: usize = 1 << 20;
@@ -35,6 +36,7 @@ pub enum DiffStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Side {
     pub is_dir: bool,
+    pub is_link: bool,
     pub size: Option<u64>,
     pub modified: Option<SystemTime>,
 }
@@ -138,12 +140,25 @@ impl Walk<'_> {
     }
 }
 
+/// Leaves out the temp files of running copies, so "Compare again" mid-copy does not list them.
 fn names(dir: &Path) -> io::Result<Vec<OsString>> {
-    fs::read_dir(dir)?.map(|e| e.map(|e| e.file_name())).collect()
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        if !name.as_encoded_bytes().starts_with(crate::ops::journal::TEMP_PREFIX.as_bytes()) {
+            names.push(name);
+        }
+    }
+    Ok(names)
 }
 
 fn side(md: &Metadata) -> Side {
-    Side { is_dir: md.is_dir(), size: (!md.is_dir()).then_some(md.len()), modified: md.modified().ok() }
+    Side {
+        is_dir: md.is_dir(),
+        is_link: md.file_type().is_symlink(),
+        size: (!md.is_dir()).then_some(md.len()),
+        modified: md.modified().ok(),
+    }
 }
 
 /// Compare two non-directory paths (or a file against a folder).
@@ -199,19 +214,49 @@ fn secs(md: &Metadata) -> Option<u64> {
 
 /// Streamed BLAKE3 of a regular file; checks `cancel` between 1 MiB chunks.
 pub fn hash_file(path: &Path, cancel: &CancelToken) -> io::Result<blake3::Hash> {
-    let mut f = fs::File::open(path)?;
     let mut hasher = blake3::Hasher::new();
+    read_chunks(
+        path,
+        cancel,
+        |_| {},
+        |chunk| {
+            hasher.update(chunk);
+        },
+    )?;
+    Ok(hasher.finalize())
+}
+
+/// Reads `path` in 1 MiB chunks into `each`, telling `progress` the bytes read so far after each
+/// chunk. A cancel before the open or between chunks ends it with `Interrupted`; anything but a
+/// regular file is `InvalidInput`.
+pub(crate) fn read_chunks(path: &Path, cancel: &CancelToken, mut progress: impl FnMut(u64), mut each: impl FnMut(&[u8])) -> io::Result<()> {
+    let cancelled = || io::Error::new(io::ErrorKind::Interrupted, "cancelled");
+    if cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    let mut f = open_regular(path)?;
     let mut buf = vec![0u8; HASH_CHUNK];
+    let mut read = 0u64;
     loop {
-        if cancel.is_cancelled() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-        }
         let n = f.read(&mut buf)?;
         if n == 0 {
-            return Ok(hasher.finalize());
+            return Ok(());
         }
-        hasher.update(&buf[..n]);
+        each(&buf[..n]);
+        read += n as u64;
+        progress(read);
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
     }
+}
+
+/// BLAKE3 of the first `len` bytes of a regular file: the duplicate finder's cheap first pass.
+pub fn hash_prefix(path: &Path, len: u64, cancel: &CancelToken) -> io::Result<blake3::Hash> {
+    if cancel.is_cancelled() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+    }
+    Ok(blake3::Hasher::new().update_reader(open_regular(path)?.take(len))?.finalize())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,11 +309,82 @@ pub fn copy_plan(left: &Path, right: &Path, rows: &[(DiffRow, Direction)]) -> Ve
     by_dest.into_iter().map(|(dest_dir, sources)| CopyStep { dest_dir, sources }).collect()
 }
 
+/// A source this much newer than the target counts as newer (T362-Q3): FAT and many NAS store
+/// modification times in 2 s steps.
+const NEWER_BY_MORE_THAN: Duration = Duration::from_secs(2);
+
+/// A one-way sync (T-362): which rows copy towards the target, and what it leaves alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncPlan {
+    /// Indices of the rows that copy: new on the source side, or a file whose source is newer.
+    pub copy: Vec<usize>,
+    /// Different, and the target's copy is newer.
+    pub target_newer: usize,
+    /// Different without a clear newer side (equal or unknown times, file against folder), unreadable or
+    /// changed during the scan.
+    pub undecided: usize,
+    /// Only on the target side; kept, never removed.
+    pub extras: usize,
+}
+
+/// The rows a sync in `dir` copies: what is new or newer on the source side. Nothing is ever planned for
+/// removal; `Skip` plans nothing.
+pub fn sync_plan<'a>(rows: impl IntoIterator<Item = &'a DiffRow>, dir: Direction) -> SyncPlan {
+    let mut plan = SyncPlan::default();
+    let source_is_left = match dir {
+        Direction::LeftToRight => true,
+        Direction::RightToLeft => false,
+        Direction::Skip => return plan,
+    };
+    for (ix, row) in rows.into_iter().enumerate() {
+        let (source, target) = if source_is_left { (&row.left, &row.right) } else { (&row.right, &row.left) };
+        match row.status {
+            DiffStatus::LeftOnly | DiffStatus::RightOnly if source.is_some() => plan.copy.push(ix),
+            DiffStatus::LeftOnly | DiffStatus::RightOnly => plan.extras += 1,
+            DiffStatus::Same => {}
+            DiffStatus::Different => match (newer_file(source, target), newer_file(target, source)) {
+                (true, _) => plan.copy.push(ix),
+                (_, true) => plan.target_newer += 1,
+                _ => plan.undecided += 1,
+            },
+            _ => plan.undecided += 1,
+        }
+    }
+    plan
+}
+
+/// Both sides are files (or both links) and `a` was modified more than [`NEWER_BY_MORE_THAN`] after `b`.
+fn newer_file(a: &Option<Side>, b: &Option<Side>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) if !a.is_dir && !b.is_dir && a.is_link == b.is_link => match (a.modified, b.modified) {
+            (Some(a), Some(b)) => a.duration_since(b).is_ok_and(|ahead| ahead > NEWER_BY_MORE_THAN),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::time::Duration;
+
+    /// A FIFO (e.g. swapped in for a file after the scan) is refused at once instead of blocking
+    /// the pool thread until a writer shows up.
+    #[test]
+    fn a_fifo_is_refused_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path; mkfifo only creates the node.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo failed");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(hash_file(&fifo, &CancelToken::new()).map_err(|e| e.kind()));
+        });
+        let result = rx.recv_timeout(Duration::from_secs(5)).expect("hashing a FIFO blocked");
+        assert_eq!(result, Err(io::ErrorKind::InvalidInput));
+    }
 
     fn write(p: &Path, s: &str) {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -380,6 +496,15 @@ mod tests {
     }
 
     #[test]
+    fn t362_temp_files_of_running_copies_are_not_listed() {
+        let (_t, l, r) = fixture();
+        write(&r.join(format!("{}copy-0", crate::ops::journal::TEMP_PREFIX)), "half");
+        let st = run(&l, &r, CompareMode::SizeTime);
+        assert!(!st.keys().any(|k| k.starts_with(crate::ops::journal::TEMP_PREFIX)), "{st:?}");
+        assert_eq!(st["only_r.txt"], DiffStatus::RightOnly);
+    }
+
+    #[test]
     fn f07_cancel_stops_scan() {
         let (_t, l, r) = fixture();
         let cancel = CancelToken::new();
@@ -415,5 +540,64 @@ mod tests {
                 CopyStep { dest_dir: r.clone(), sources: vec![l.join("only_l.txt"), l.join("onlydir")] },
             ]
         );
+    }
+
+    fn copied(rows: &[DiffRow], plan: &SyncPlan) -> Vec<String> {
+        plan.copy.iter().map(|&ix| rows[ix].rel.to_string_lossy().into_owned()).collect()
+    }
+
+    /// left: new.txt, newer.txt, older.txt, tie.txt (same time, other size), kind (file), same.txt;
+    /// right: newer.txt, older.txt, tie.txt, kind/ (folder), same.txt, extra.txt.
+    #[test]
+    fn t362_sync_copies_new_and_newer_and_counts_what_it_leaves_alone_in_both_directions() {
+        let t = tempfile::tempdir().unwrap();
+        let (l, r) = (t.path().join("l"), t.path().join("r"));
+        write(&l.join("new.txt"), "new");
+        for (name, left_secs, right_secs) in [("newer.txt", 2_000_000, 1_000_000), ("older.txt", 1_000_000, 2_000_000)] {
+            write(&l.join(name), "left side");
+            write(&r.join(name), "right");
+            set_mtime(&l.join(name), left_secs);
+            set_mtime(&r.join(name), right_secs);
+        }
+        write(&l.join("tie.txt"), "longer on the left");
+        write(&r.join("tie.txt"), "short");
+        write(&l.join("kind"), "a file");
+        fs::create_dir_all(r.join("kind")).unwrap();
+        for root in [&l, &r] {
+            write(&root.join("same.txt"), "same");
+            set_mtime(&root.join("same.txt"), 1_000_000);
+            set_mtime(&root.join("tie.txt"), 1_000_000);
+        }
+        write(&r.join("extra.txt"), "only right");
+        let mut rows = Vec::new();
+        compare_dirs(&l, &r, CompareMode::SizeTime, &CancelToken::new(), &mut |b| rows.extend(b));
+
+        let to_right = sync_plan(&rows, Direction::LeftToRight);
+        assert_eq!(copied(&rows, &to_right), ["new.txt", "newer.txt"]);
+        assert_eq!((to_right.target_newer, to_right.undecided, to_right.extras), (1, 2, 1), "older; tie + file vs folder; extra");
+
+        let to_left = sync_plan(&rows, Direction::RightToLeft);
+        assert_eq!(copied(&rows, &to_left), ["extra.txt", "older.txt"]);
+        assert_eq!((to_left.target_newer, to_left.undecided, to_left.extras), (1, 2, 1), "newer; tie + file vs folder; new");
+        assert_eq!(sync_plan(&rows, Direction::Skip), SyncPlan::default());
+    }
+
+    #[test]
+    fn t362_newer_needs_more_than_two_seconds_and_known_times() {
+        let at = |secs: u64| Some(UNIX_EPOCH + Duration::from_secs(secs));
+        let file = |modified| Some(Side { is_dir: false, is_link: false, size: Some(1), modified });
+        let link = |modified| Some(Side { is_dir: false, is_link: true, size: Some(1), modified });
+        let row = |left, right, status| DiffRow { rel: PathBuf::from("f"), left, right, status };
+        let rows = [
+            row(file(at(1_002)), file(at(1_000)), DiffStatus::Different),
+            row(file(at(1_003)), file(at(1_000)), DiffStatus::Different),
+            row(file(None), file(at(1_000)), DiffStatus::Different),
+            row(file(at(1_000)), file(at(9_000)), DiffStatus::Unreadable("denied".into())),
+            row(file(at(9_000)), file(at(1_000)), DiffStatus::ChangedDuringScan),
+            row(file(at(9_000)), link(at(1_000)), DiffStatus::Different),
+            row(link(at(9_000)), link(at(1_000)), DiffStatus::Different),
+        ];
+        let plan = sync_plan(&rows, Direction::LeftToRight);
+        assert_eq!(plan, SyncPlan { copy: vec![1, 6], target_newer: 0, undecided: 5, extras: 0 });
     }
 }

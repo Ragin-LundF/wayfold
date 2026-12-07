@@ -48,30 +48,32 @@ Full details per version are in [CHANGELOG.md](CHANGELOG.md).
 
 - **Browse:** icon, list and column views; sort, group, per-folder view settings; breadcrumb and path field with completion; favorites, recents, volumes and tags in the sidebar; your session comes back after a restart.
 - **Tabs, panes, windows:** tabs, two side-by-side panes, several windows.
-- **File operations:** copy, cut, paste and drag and drop; rename, duplicate, alias, trash; undo; background transfers with pause, cancel, retry and a conflict dialog; folder size in Get Info.
+- **File operations:** copy, cut, paste and drag and drop; rename, duplicate, alias, trash; undo, also for copies and moves between disks; background transfers with pause, cancel, retry and a conflict dialog; folder size in Get Info; "Retry as administrator" for protected folders; checksums (SHA-256, SHA-1, MD5, BLAKE3) and a permissions editor with preview and undo.
 - **Batch rename:** replace, prefix or suffix, sequence, case, regular expressions, with a before/after preview and clash check.
-- **Search:** filter as you type, Spotlight, recursive name search, and search inside files with text or regular expressions.
+- **Search:** filter as you type, Spotlight, recursive name search, and search inside files with text or regular expressions; the ⌘K palette also offers "Files named …" rows.
 - **Preview:** Space opens a side pane or floating panel for images, text and code, Markdown, HTML, CSV and PDF; other types through Quick Look.
 
 ![Preview](docs/screenshots/preview.png)
 
 - **Tags:** read and write Finder tags, filter by tag from the sidebar.
 - **Archives:** create ZIP, TAR, TAR.GZ and TAR.ZST; extract those plus 7z and RAR.
-- **Compare folders:** by size and date or checksum, with a copy plan and no automatic changes.
-- **Disk usage:** treemap and largest-items list with drill-down.
-- **Terminal:** a real shell in the window (F4), several sessions, optional folder sync in both directions.
+- **Compare folders:** by size and date or checksum, with a copy plan and one-way sync (new and newer files only, never deletes). Nothing changes until you press Apply.
+- **Disk usage:** treemap and largest-items list with drill-down, and a duplicate finder (you choose which copy to keep; extras go to the Trash).
+- **Terminal:** a real shell in the window (F4), several sessions, optional folder sync in both directions, an SSH session for a connected server, and marks for files an agent such as Claude Code changed in its folder.
+- **Git:** status letters on files and folders (M, A, D, R, ?, !) and the branch in the pane footer. Needs Git from Homebrew or the Command Line Tools for the letters.
 - **Network:** Bonjour discovery, Connect to Server (SMB, NFS, AFP, FTP, WebDAV through macOS), saved servers, eject.
+- **SFTP:** built in, no macOS mount. Host key check against `~/.ssh/known_hosts`, SSH agent, key or password (Keychain on request), `~/.ssh/config` host names, copy and paste both ways, New Folder, Rename and permanent Delete. No Undo, no Replace or Merge, no ProxyJump, and no preview, tags or search on a server.
 
 ![Network](docs/screenshots/network.png)
 
-- **Keyboard first:** command palette (⌘K), full menu bar, keyboard selection, VoiceOver labels.
+- **Keyboard first:** command palette (⌘K), full menu bar, keyboard selection, VoiceOver labels. New users get a Welcome sheet (Help › Welcome… opens it again).
 - **Settings:** start folder, default file viewer ("Show in Finder" from other apps opens WayFold), light or dark theme, text and terminal font size, size units, archive options.
 
 ![Settings](docs/screenshots/settings.png)
 
 ## Comparison
 
-How WayFold compares with other Mac file managers. Facts come from the vendors' public pages, checked on 2026-11-28 (sources below). Pages change, so check the vendor before you buy. "?" means I could not confirm it from an official page. WayFold is an early version (0.8.0), and the table shows where others are ahead.
+How WayFold compares with other Mac file managers. Facts come from the vendors' public pages, checked on 2026-11-28 (sources below). Pages change, so check the vendor before you buy. "?" means I could not confirm it from an official page. WayFold is an early version (0.9.0), and the table shows where others are ahead.
 
 | | WayFold | Finder | Path Finder | ForkLift | Commander One |
 | --- | --- | --- | --- | --- | --- |
@@ -81,24 +83,24 @@ How WayFold compares with other Mac file managers. Facts come from the vendors' 
 | Terminal follows the folder | ✓ (opt-in) | – | ? | partial ² | ? |
 | Batch rename | ✓ | ✓ | ✓ | ✓ | ? ³ |
 | Archives, create and extract | ✓ (7z and RAR extract only) | partial (ZIP) | ? | partial (browse) | ✓ (PRO) |
-| Folder compare | ✓ (copy plan, no sync) | – | ✓ | ✓ (with sync) | – ³ |
+| Folder compare | ✓ (one-way sync, no delete) | – | ✓ | ✓ (with sync) | – ³ |
 | Disk usage | ✓ | – ⁴ | ✓ | ? | ? |
 | SMB / network browsing | ✓ | ✓ | ? | ✓ | ? |
-| FTP, SFTP, cloud | partial ⁵ | partial ⁵ | ? ¹ | ✓ | ✓ (PRO) |
+| FTP, SFTP, cloud | partial ⁵ (SFTP built in, no cloud) | partial ⁵ | ? ¹ | ✓ | ✓ (PRO) |
 | Tags | ✓ | ✓ | ✓ | ✓ | ? |
 | Quick Look / preview | ✓ | ✓ | ✓ | ✓ | partial ⁶ |
 | Command palette | ✓ | – | ? | ✓ (Quick Open) | ? |
 | Price / licence | Free | Included with macOS | Subscription $29.95/year or $2.95/month, or licence from $32.95 (1 year of updates); 30-day trial | From $19.95 (1 year of updates, you keep the last version); other licences listed | Free; PRO $29.99 one-time |
 | Open source | ✓ ⁷ | – | – | – | – |
 
-Where others are ahead: ForkLift, Commander One and (reportedly) Path Finder connect to SFTP and cloud services directly; WayFold does not. ForkLift also syncs folders; WayFold only compares. WayFold is Apple Silicon only, is not yet signed by Apple, and its accessibility check is not finished.
+Where others are ahead: ForkLift, Commander One and (reportedly) Path Finder connect to cloud services directly; WayFold has SFTP but no cloud storage. ForkLift's folder sync can also delete and go both ways; WayFold's sync is one-way, copies only new and newer files and never deletes. WayFold is Apple Silicon only, is not yet signed by Apple, and its accessibility check is not finished.
 
 Notes:
 1. Path Finder's page says "open a terminal in the current folder" and lists no remote protocols; a third-party comparison page reports a built-in terminal and SFTP/FTP, S3, Dropbox and Google Drive. Not confirmed by Cocoatech.
 2. ForkLift's page says it opens Terminal, iTerm, Hyper, Kitty, Warp or Ghostty at the current path. This is a one-time jump, not a follow mode. No built-in terminal is listed.
 3. Commander One's own pages list no batch rename (only renaming during copy or move) and say folder comparison is not supported. These pages are undated, so this may have changed.
 4. Finder shows the size of one folder in Get Info, but has no treemap or "largest items" view.
-5. Finder's Connect to Server lists SMB/CIFS, NFS, FTP and WebDAV; it has no SFTP. WayFold hands these addresses to macOS the same way (SMB, NFS, AFP, FTP, WebDAV) and has no SFTP or cloud storage of its own.
+5. Finder's Connect to Server lists SMB/CIFS, NFS, FTP and WebDAV; it has no SFTP. WayFold hands SMB, NFS, AFP, FTP and WebDAV addresses to macOS the same way. It has its own SFTP client but no cloud storage.
 6. Commander One has a built-in viewer, and reviewers name file preview as a PRO feature; Quick Look is not named on its pages.
 7. MIT licence, see [LICENSE](LICENSE).
 

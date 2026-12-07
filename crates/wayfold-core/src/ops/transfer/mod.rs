@@ -1,5 +1,8 @@
 //! Copy/move transfers (F03) on the worker pools, with events for the transfer drawer.
 
+pub(super) mod remote;
+#[cfg(test)]
+mod remote_tests;
 #[cfg(test)]
 mod tests;
 mod worker;
@@ -8,6 +11,9 @@ use super::{ItemResult, UndoAction};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
+
+/// Why a move between the Mac and a server, or between two servers, is refused (Q8: copy only).
+pub const MOVE_ACROSS: &str = "Moving between this Mac and a server is not available: copy instead";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransferMode {
@@ -107,7 +113,10 @@ pub enum TransferEvent {
     Item(ItemResult),
     /// Moves only, sent before the final state: sources fully moved (clear their cut marks).
     Moved(Vec<PathBuf>),
-    /// Same-volume moves that can be undone, sent before the final state.
+    /// What can be undone, sent before the final state and `Verified`: one event each for
+    /// same-volume moves (`Renamed`), copies (`Copied`) and moves to another volume (`MovedAcross`).
+    /// Only top-level items done without problems; never a copy with Replace, Merge, or a move to
+    /// another volume with Replace or Keep both (a same-volume move with Replace is `Renamed`).
     Undo(UndoAction),
     /// Only when at least one copy was verified, sent before the final state: empty means every
     /// verified copy matched its source.
@@ -143,6 +152,7 @@ impl TransferHandle {
 thread_local! {
     static SLOW_TEST_TRANSFERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_BEFORE_VERIFY: std::cell::Cell<Option<fn(&std::path::Path)>> = const { std::cell::Cell::new(None) };
+    static TEST_EXDEV_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Test seam: transfers started on this thread from now on copy in 4 KiB steps with a pause after
@@ -159,14 +169,23 @@ pub fn test_before_verify(hook: Option<fn(&std::path::Path)>) {
     TEST_BEFORE_VERIFY.set(hook);
 }
 
-/// Starts a transfer on the network pool if any path is on a network mount, else the local pool.
+/// Test seam: transfers started on this thread from now on fail their first rename into place with
+/// `EXDEV`, so the first item of a move takes the copy path of a move to another volume; `false`
+/// switches back. Only test code calls this.
+#[doc(hidden)]
+pub fn test_exdev_once(on: bool) {
+    TEST_EXDEV_ONCE.set(on);
+}
+
+/// Starts a transfer on the network pool if any path is on a network mount or a server (the remote
+/// worker, NW-98), else the local pool.
 pub fn start_transfer(req: TransferRequest) -> TransferHandle {
     let tuning = if SLOW_TEST_TRANSFERS.get() {
         Tuning { chunk: 4096, chunk_delay: Duration::from_millis(20), ..Tuning::default() }
     } else {
         Tuning::default()
     };
-    start_with(req, Tuning { before_verify: TEST_BEFORE_VERIFY.get(), ..tuning })
+    start_with(req, Tuning { before_verify: TEST_BEFORE_VERIFY.get(), exdev_once: TEST_EXDEV_ONCE.get().into(), ..tuning })
 }
 
 /// Internal knobs; tests use them to slow copies down and inject failures.
@@ -184,6 +203,8 @@ pub(crate) struct Tuning {
     pub exdev_once: std::cell::Cell<bool>,
     /// Runs on each published target right before it is verified (tests corrupt it here).
     pub before_verify: Option<fn(&std::path::Path)>,
+    /// Copies with more entries are not recorded for undo (tests lower it).
+    pub stamp_max: usize,
 }
 
 impl Default for Tuning {
@@ -196,6 +217,7 @@ impl Default for Tuning {
             force_copy: false,
             exdev_once: Default::default(),
             before_verify: None,
+            stamp_max: super::stamp::STAMP_MAX_ENTRIES,
         }
     }
 }
@@ -204,9 +226,15 @@ pub(crate) fn start_with(req: TransferRequest, tuning: Tuning) -> TransferHandle
     let id = super::next_id();
     let (tx, events) = async_channel::unbounded();
     let ctl = Arc::new(Control::default());
-    let network = std::iter::once(&req.dest_dir).chain(&req.sources).any(|p| crate::fs::is_network_path(p));
-    let pool = if network { crate::pool::remote() } else { crate::pool::local() };
+    let mut paths = std::iter::once(&req.dest_dir).chain(&req.sources);
     let _ = tx.send_blocking(TransferEvent::State(TransferState::Queued));
+    if paths.clone().any(|p| crate::fs::is_virtual(p)) {
+        let worker = remote::RemoteWorker::new(id.clone(), req, tx, ctl.clone(), tuning);
+        crate::pool::remote().execute(move || worker.run());
+        return TransferHandle { id, events, ctl };
+    }
+    let network = paths.any(|p| crate::fs::is_network_path(p));
+    let pool = if network { crate::pool::remote() } else { crate::pool::local() };
     let worker = worker::Worker::new(id.clone(), req, tx, ctl.clone(), tuning);
     pool.execute(move || worker.run());
     TransferHandle { id, events, ctl }

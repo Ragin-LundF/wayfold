@@ -12,7 +12,8 @@ scripts/screenshots.sh --prepare main-dark   # write the scene only, print how t
 ```
 
 Each scene becomes `docs/screenshots/<scene>.png`: the window only, without shadow, at
-2400x1600 pixels (the 1200x800 point window on a Retina display).
+2400x1602 pixels (the 1200x800 point window on a Retina display; the capture adds one point of
+window edge).
 
 ## Requirements
 

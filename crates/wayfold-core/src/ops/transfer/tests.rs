@@ -326,7 +326,7 @@ fn f02_duplicate_uses_copy_names() {
     let a = s.path().join("a.txt");
     fs::write(&a, b"a").unwrap();
     for _ in 0..2 {
-        assert_eq!(final_state(&drain(&duplicate(&a), |_, _| {})), TransferState::Completed);
+        assert_eq!(final_state(&drain(&duplicate(s.path(), vec![a.clone()]), |_, _| {})), TransferState::Completed);
     }
     assert_eq!(names(s.path()), vec!["a copy 2.txt", "a copy.txt", "a.txt"]);
 }
@@ -1017,4 +1017,186 @@ fn fw27_merge_keeps_the_targets_ds_store_without_asking() {
         assert_eq!(src.exists(), mode == TransferMode::Copy, "{mode:?}: a move removes the source folder");
         assert!(items(&ev).iter().all(|r| matches!(r.outcome, ItemOutcome::Done(_))), "{mode:?}: {ev:?}");
     }
+}
+
+fn undo_actions(events: &[TransferEvent]) -> Vec<&UndoAction> {
+    events.iter().filter_map(|e| if let TransferEvent::Undo(u) = e { Some(u) } else { None }).collect()
+}
+
+fn copied_paths(events: &[TransferEvent]) -> Vec<std::path::PathBuf> {
+    match undo_actions(events)[..] {
+        [] => vec![],
+        [UndoAction::Copied(items)] => items.iter().map(|i| i.path.clone()).collect(),
+        ref other => panic!("expected at most one Copied undo: {other:?}"),
+    }
+}
+
+#[test]
+fn t370_copy_of_a_file_and_a_folder_is_one_undo_that_trashes_both() {
+    test_env();
+    let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (file, dir) = (s.path().join("file"), s.path().join("dir"));
+    fs::write(&file, b"f").unwrap();
+    write_all(&dir, &[("a", "a"), ("sub/b", "b")]);
+    let r = TransferRequest { verify: Verify::Size, ..req(TransferMode::Copy, &[&file, &dir], d.path()) };
+    let ev = drain(&start_transfer(r), |_, _| {});
+    assert_eq!(final_state(&ev), TransferState::Completed, "{ev:?}");
+    assert_eq!(copied_paths(&ev), vec![d.path().join("file"), d.path().join("dir")]);
+    let pos = |f: fn(&TransferEvent) -> bool| ev.iter().position(f).unwrap();
+    assert!(pos(|e| matches!(e, TransferEvent::Undo(_))) < pos(|e| matches!(e, TransferEvent::Verified(_))));
+
+    let results = undo(undo_actions(&ev)[0]);
+    assert!(results.iter().all(|r| matches!(r.outcome, ItemOutcome::Done(_))), "{results:?}");
+    assert!(names(d.path()).is_empty(), "both copies left for the Trash");
+    assert!(file.exists() && dir.join("sub/b").exists(), "the sources are untouched");
+}
+
+#[test]
+fn t370_only_new_copies_are_recorded_never_skip_replace_merge_or_problems() {
+    test_env();
+    let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    for name in ["skip", "replace", "keep"] {
+        fs::write(s.path().join(name), b"new").unwrap();
+        fs::write(d.path().join(name), b"old").unwrap();
+    }
+    write_all(&s.path().join("merge"), &[("in", "x")]);
+    fs::create_dir(d.path().join("merge")).unwrap();
+    let srcs = ["skip", "replace", "keep", "merge", "plain"].map(|n| s.path().join(n));
+    fs::write(&srcs[4], b"plain").unwrap();
+    let refs: Vec<&Path> = srcs.iter().map(|p| p.as_path()).collect();
+    let ev = drain(&start_transfer(req(TransferMode::Copy, &refs, d.path())), |e, h| {
+        if let TransferEvent::Conflict { source, .. } = e {
+            let action = match source.file_name().unwrap().to_str().unwrap() {
+                "skip" => ConflictAction::Skip,
+                "replace" => ConflictAction::Replace,
+                "keep" => ConflictAction::KeepBoth,
+                _ => ConflictAction::Merge,
+            };
+            h.resolve(answer(action, false));
+        }
+    });
+    assert_eq!(final_state(&ev), TransferState::Completed, "{ev:?}");
+    assert_eq!(copied_paths(&ev), vec![d.path().join("keep 2"), d.path().join("plain")], "Keep both is recorded under its new name");
+}
+
+#[test]
+fn t370_copies_with_a_verify_failure_or_a_failed_child_record_nothing() {
+    test_env();
+    let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let src = s.path().join("a");
+    fs::write(&src, b"content").unwrap();
+    let r = TransferRequest { verify: Verify::Size, ..req(TransferMode::Copy, &[&src], d.path()) };
+    let ev = drain(&start_with(r, Tuning { before_verify: Some(|to| fs::write(to, b"cut").unwrap()), ..Tuning::default() }), |_, _| {});
+    assert_eq!(final_state(&ev), TransferState::Failed, "{ev:?}");
+    assert!(undo_actions(&ev).is_empty(), "{ev:?}");
+
+    if is_root() {
+        return;
+    }
+    let dir = s.path().join("dir");
+    write_all(&dir, &[("ok", "ok"), ("locked/x", "x")]);
+    fs::set_permissions(dir.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+    let ev = drain(&start_transfer(req(TransferMode::Copy, &[&dir], d.path())), |_, _| {});
+    fs::set_permissions(dir.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(final_state(&ev), TransferState::Failed, "{ev:?}");
+    assert!(d.path().join("dir/ok").exists(), "the folder is published with what could be copied");
+    assert!(undo_actions(&ev).is_empty(), "a copy with a failed child is not undoable: {ev:?}");
+}
+
+#[test]
+fn t370_an_edit_while_verifying_is_not_taken_as_the_copied_state() {
+    test_env();
+    let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let src = s.path().join("a");
+    fs::write(&src, b"content").unwrap();
+    let r = TransferRequest { verify: Verify::Size, ..req(TransferMode::Copy, &[&src], d.path()) };
+    // The size stays, so verify passes; only the mtime shows the edit.
+    let touch = |to: &Path| fs::File::options().write(true).open(to).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+    let ev = drain(&start_with(r, Tuning { before_verify: Some(touch), ..Tuning::default() }), |_, _| {});
+    assert_eq!(final_state(&ev), TransferState::Completed, "{ev:?}");
+    assert_eq!(copied_paths(&ev), vec![d.path().join("a")]);
+    let results = undo(undo_actions(&ev)[0]);
+    assert!(matches!(&results[0].outcome, ItemOutcome::Failed(why) if why.contains("changed")), "{results:?}");
+    assert!(d.path().join("a").exists(), "the edited copy is not trashed");
+}
+
+#[test]
+fn t370_a_cancelled_copy_records_nothing() {
+    test_env();
+    let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let src = s.path().join("big");
+    big_file(&src, 4 << 20);
+    let h = start_with(req(TransferMode::Copy, &[&src], d.path()), slow());
+    let ev = drain(&h, |e, h| {
+        if matches!(e, TransferEvent::Progress { bytes_done, .. } if *bytes_done > 0) {
+            h.cancel();
+        }
+    });
+    assert_eq!(final_state(&ev), TransferState::Cancelled);
+    assert!(undo_actions(&ev).is_empty(), "{ev:?}");
+}
+
+#[test]
+fn t370_a_copy_over_the_stamp_cap_records_nothing() {
+    test_env();
+    let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (small, big) = (s.path().join("small"), s.path().join("big"));
+    write_all(&small, &[("a", "a")]);
+    write_all(&big, &[("a", "a"), ("b", "b")]);
+    // `small` has 2 entries, `big` 3.
+    let ev =
+        drain(&start_with(req(TransferMode::Copy, &[&small, &big], d.path()), Tuning { stamp_max: 2, ..Tuning::default() }), |_, _| {});
+    assert_eq!(final_state(&ev), TransferState::Completed, "{ev:?}");
+    assert_eq!(copied_paths(&ev), vec![d.path().join("small")]);
+}
+
+#[test]
+fn t370_a_cross_volume_move_is_recorded_and_moves_back_unless_the_target_changed() {
+    test_env();
+    let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b, keep) = (s.path().join("a"), s.path().join("b"), s.path().join("keep"));
+    for p in [&a, &b, &keep] {
+        fs::write(p, b"src").unwrap();
+    }
+    fs::write(d.path().join("keep"), b"old").unwrap();
+    let forced = || Tuning { force_copy: true, ..Tuning::default() };
+    let h = start_with(req(TransferMode::Move, &[&a, &b, &keep], d.path()), forced());
+    let ev = drain(&h, |e, h| {
+        if matches!(e, TransferEvent::Conflict { .. }) {
+            h.resolve(answer(ConflictAction::KeepBoth, false));
+        }
+    });
+    assert_eq!(final_state(&ev), TransferState::Completed, "{ev:?}");
+    let [UndoAction::MovedAcross(items)] = &undo_actions(&ev)[..] else { panic!("one MovedAcross undo: {ev:?}") };
+    let pairs: Vec<_> = items.iter().map(|i| (i.from.clone(), i.to.clone())).collect();
+    assert_eq!(pairs, vec![(a.clone(), d.path().join("a")), (b.clone(), d.path().join("b"))], "the Keep-both move is not recorded");
+    assert_eq!(items[0].identity, crate::ops::identity(&d.path().join("a")).unwrap());
+
+    // `b` is replaced at the target after the move: only `a` goes back.
+    fs::remove_file(d.path().join("b")).unwrap();
+    fs::write(d.path().join("b"), b"other").unwrap();
+    let (requests, refused) = crate::ops::move_back_requests(items, Verify::Off);
+    assert_eq!(refused.iter().map(|r| r.path.clone()).collect::<Vec<_>>(), vec![d.path().join("b")]);
+    assert_eq!(requests, vec![req(TransferMode::Move, &[&d.path().join("a")], s.path())]);
+    let ev = drain(&start_with(requests[0].clone(), forced()), |_, _| {});
+    assert_eq!(final_state(&ev), TransferState::Completed, "{ev:?}");
+    assert_eq!(fs::read(&a).unwrap(), b"src");
+    assert!(!d.path().join("a").exists() && !b.exists());
+}
+
+#[test]
+fn t370_a_cross_volume_folder_move_whose_source_cannot_be_removed_records_nothing() {
+    test_env();
+    if is_root() {
+        return;
+    }
+    let (s, d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let src = s.path().join("dir");
+    write_all(&src, &[("a", "a")]);
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o555)).unwrap();
+    let ev = drain(&start_with(req(TransferMode::Move, &[&src], d.path()), Tuning { force_copy: true, ..Tuning::default() }), |_, _| {});
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(final_state(&ev), TransferState::Failed, "{ev:?}");
+    assert!(src.join("a").exists() && d.path().join("dir/a").exists(), "{ev:?}");
+    assert!(undo_actions(&ev).is_empty(), "a move that left its source is not undoable: {ev:?}");
 }

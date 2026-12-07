@@ -10,6 +10,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use super::program_status::{self, AgentEvent};
+use crate::path_text::percent_decode;
 
 /// Longest OSC body we keep; longer ones (e.g. huge titles) are dropped, not buffered. Fits an
 /// OSC 7501 `msg` of 2048 multi-byte characters in base64.
@@ -27,6 +28,9 @@ pub enum ShellEvent {
     CommandStart,
     /// OSC 133;D
     CommandDone,
+    /// OSC `133;L;<n>` (ours, zsh only): the line editor starts a new line. `empty`: no text is in
+    /// its buffer and no typed byte waits in the terminal for it.
+    LineReady { empty: bool },
 }
 
 #[derive(Default)]
@@ -109,7 +113,7 @@ impl OscScanner {
     }
 }
 
-/// `7;k=<nonce>;<file url>` or `133;<letter>[;params];k=<nonce>`.
+/// `7;k=<nonce>;<file url>` or `133;<letter>[;params];k=<nonce>` (`133;L;<n>;k=<nonce>`).
 fn parse_osc(body: &[u8], local_host: &[u8], nonce: &[u8]) -> Option<ShellEvent> {
     if let Some(signed) = body.strip_prefix(b"7;") {
         let url = signed.strip_prefix(nonce)?.strip_prefix(b";")?;
@@ -121,6 +125,7 @@ fn parse_osc(body: &[u8], local_host: &[u8], nonce: &[u8]) -> Option<ShellEvent>
         b"B" => ShellEvent::InputStart,
         b"C" => ShellEvent::CommandStart,
         b"D" => ShellEvent::CommandDone,
+        b"L" => ShellEvent::LineReady { empty: fields.next()? == b"0" },
         _ => return None,
     };
     fields.any(|field| field == nonce).then_some(event)
@@ -140,25 +145,6 @@ fn parse_file_url(url: &[u8], local_host: &[u8]) -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(OsStr::from_bytes(&decoded)))
-}
-
-fn percent_decode(input: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len());
-    let mut bytes = input.iter();
-    while let Some(&byte) = bytes.next() {
-        if byte == b'%' {
-            let high = hex_value(*bytes.next()?)?;
-            let low = hex_value(*bytes.next()?)?;
-            out.push(high << 4 | low);
-        } else {
-            out.push(byte);
-        }
-    }
-    Some(out)
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    (byte as char).to_digit(16).map(|digit| digit as u8)
 }
 
 #[cfg(test)]
@@ -215,6 +201,15 @@ mod tests {
             scan_chunks(&[b"\x1b]133;C;k=n0nce\x07\x1b]7;k=n0nce;file:///tmp\x07"]),
             vec![ShellEvent::CommandStart, ShellEvent::Cwd("/tmp".into())]
         );
+    }
+
+    #[test]
+    fn line_ready_reports_whether_the_line_is_empty_only_when_signed() {
+        assert_eq!(
+            scan_chunks(&[b"\x1b]133;L;0;k=n0nce\x07\x1b]133;L;11;k=n0nce\x07"]),
+            vec![ShellEvent::LineReady { empty: true }, ShellEvent::LineReady { empty: false }]
+        );
+        assert_eq!(scan_chunks(&[b"\x1b]133;L;0\x07\x1b]133;L;k=n0nce\x07\x1b]133;L;0;k=wrong\x07"]), vec![]);
     }
 
     fn cwd(url: &str) -> Vec<ShellEvent> {

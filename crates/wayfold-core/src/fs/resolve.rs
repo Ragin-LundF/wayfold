@@ -11,15 +11,21 @@ const MAX_LINK_HOPS: usize = 40;
 /// `path` with its symlinks resolved component by component with local `lstat`/`readlink` calls
 /// only: once the resolved prefix lies under a network mount, the rest is appended as it is. A
 /// missing component ends the walk the same way. `path` itself is returned for a symlink loop or
-/// a relative `path`.
+/// a relative `path`. A virtual (SFTP) path is returned as it is: its `..` is the server's to resolve,
+/// and a local link that leads into one is not followed there.
 pub fn resolve_links(path: &Path) -> PathBuf {
     resolve_links_with(path, super::is_network_path)
 }
 
 fn resolve_links_with(path: &Path, is_network: impl Fn(&Path) -> bool) -> PathBuf {
-    if !path.is_absolute() {
+    if !path.is_absolute() || super::is_virtual(path) {
         return path.to_path_buf();
     }
+    let resolved = resolve_absolute(path, is_network);
+    if super::is_virtual(&resolved) { path.to_path_buf() } else { resolved }
+}
+
+fn resolve_absolute(path: &Path, is_network: impl Fn(&Path) -> bool) -> PathBuf {
     let mut pending: VecDeque<OsString> = components(path).collect();
     let mut resolved = PathBuf::from("/");
     let mut hops = 0;
@@ -101,6 +107,16 @@ mod tests {
         assert_eq!(local(&root.join("a/b")), root.join("a/b"));
         assert_eq!(local(&root.join("a/./b/..")), root.join("a"));
         assert_eq!(local(Path::new("relative/path")), Path::new("relative/path"));
+    }
+
+    #[test]
+    fn a_remote_path_stays_as_it_is_and_a_local_link_into_one_is_not_followed() {
+        let escape = crate::fs::virtual_path("me@host:22", Path::new("/a")).join("../../../Users");
+        assert_eq!(local(&escape), escape, "`..` in a remote path is the server's, never a way to the local disk");
+        let (_dir, root) = root();
+        symlink(crate::fs::virtual_path("me@host:22", Path::new("/srv")), root.join("into-remote")).unwrap();
+        let through = root.join("into-remote/sub");
+        assert_eq!(resolve_links(&through), through);
     }
 
     #[test]

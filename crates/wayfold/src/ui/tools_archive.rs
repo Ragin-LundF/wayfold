@@ -8,6 +8,7 @@ use crate::app::settings_model::{Destination, Settings};
 use crate::app::state::resolve_input;
 use crate::ui::fileops::{field, footer};
 use crate::ui::theme::palette;
+use crate::ui::transfers::CountingBar;
 use crate::ui::workspace::{CancelGuard, Workspace};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputContentType, InputState};
@@ -75,7 +76,11 @@ fn watch_job<V: JobView>(
                 .unwrap_or(false);
             let _ = workspace.update_in(cx, |w, window, cx| {
                 match &result {
-                    Ok(path) => w.status = Some(format!("{label}: {}", path.display()).into()),
+                    Ok(path) => {
+                        // Its staging folder is never logged; the publishing rename is WayFold's.
+                        w.note_own_operation([path.clone()]);
+                        w.status = Some(format!("{label}: {}", path.display()).into());
+                    }
                     Err(ArchiveError::Cancelled) => w.status = Some(format!("{label}: cancelled").into()),
                     Err(e) => {
                         w.status = Some(format!("{label} failed: {e}").into());
@@ -94,10 +99,9 @@ fn watch_job<V: JobView>(
 }
 
 fn job_progress(job: &JobState, total: Option<u64>) -> impl IntoElement {
-    let bar = Progress::new("archive-progress");
     let bar = match total.filter(|&t| t > 0) {
-        Some(t) => bar.value((job.progress.bytes as f32 / t as f32 * 100.).min(100.)),
-        None => bar.loading(true),
+        Some(t) => Progress::new("archive-progress").value((job.progress.bytes as f32 / t as f32 * 100.).min(100.)).into_any_element(),
+        None => CountingBar { id: "archive-progress".into() }.into_any_element(),
     };
     v_flex().gap_1().child(bar).child(div().text_xs().truncate().child(format!(
         "{} · {} item(s) · {}",
@@ -122,7 +126,7 @@ impl OwnDialog {
         self.handle.as_ref().is_some_and(|f| f.contains_focused(window, cx))
     }
 
-    fn close(&mut self, window: &mut Window, cx: &mut App) {
+    pub(crate) fn close(&mut self, window: &mut Window, cx: &mut App) {
         if self.is_topmost(window, cx) {
             window.close_dialog(cx);
         } else {
@@ -131,7 +135,7 @@ impl OwnDialog {
     }
 
     /// Called from render: the dialog finished under another one, which is gone now.
-    fn close_if_pending(&mut self, window: &mut Window, cx: &mut App) {
+    pub(crate) fn close_if_pending(&mut self, window: &mut Window, cx: &mut App) {
         if self.close_pending && self.is_topmost(window, cx) {
             self.close_pending = false;
             window.defer(cx, |window, cx| window.close_dialog(cx));

@@ -4,14 +4,18 @@
 use crate::app::actions::*;
 use crate::app::settings_model::Settings;
 use crate::app::state::*;
+use crate::ui::agent_marks::{AGENT_FILTER, AGENT_WORDS, AgentMarks, filter_chip};
 use crate::ui::chrome::{PaneCounts, status_info};
 use crate::ui::entry_menu::{MenuItem, background_menu, entry_menu, show_in_enclosing_folder};
+use crate::ui::fileops::SizeState;
 use crate::ui::keyboard_menu::{anchor_path, forget_row, is_anchor, record_body, record_row};
+use crate::ui::recent_changes::{RECENT_WORDS, RecentMarks};
 use crate::ui::selection_bar;
 use crate::ui::shortcuts::key_for;
 use crate::ui::theme::{self, HEADER_H, Palette, ROW_H, TABSTRIP_H, palette};
 use crate::ui::workspace::{LIST_COLUMN_MAX_W, LIST_COLUMN_MIN_W, Workspace};
 use gpui_kit::base::ElementExt as _;
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::base::input::Escape;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::input::Input;
@@ -23,9 +27,10 @@ use gpui_kit::component::{Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use wayfold_core::fs::tags::Tag;
-use wayfold_core::fs::{Entry, Kind, format_size, free_space_at};
+use wayfold_core::fs::{self as wfs, Entry, Kind, format_size, free_space_at};
+use wayfold_core::git::{Badge, Head};
 
 pub fn icon(name: &str) -> Icon {
     Icon::empty().path(SharedString::from(format!("icons/{name}.svg")))
@@ -54,9 +59,10 @@ pub(crate) fn file_icon(kind: &str) -> Icon {
     }
 }
 
-/// Miller columns: up to two ancestors above the current folder, then the folder itself.
+/// Miller columns: up to two ancestors above the current folder, then the folder itself. A server
+/// folder's ancestors end at the server's root.
 pub fn column_dirs(loc: &Path) -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = loc.ancestors().take(3).map(Path::to_path_buf).collect();
+    let mut v: Vec<PathBuf> = std::iter::successors(Some(loc), |dir| wfs::parent_dir(dir)).take(3).map(Path::to_path_buf).collect();
     v.reverse();
     v
 }
@@ -117,6 +123,37 @@ fn clip_mark(w: &Workspace, e: &Entry, p: &Palette) -> Option<AnyElement> {
     Some(h_flex().gap_1().text_xs().text_color(p.warning).child(icon(ico).xsmall().text_color(p.warning)).child(label).into_any_element())
 }
 
+/// NW-08: the git status letter of a row, never color alone: spoken as its label, explained by a tooltip.
+fn git_badge(badge: Option<Badge>, path: &Path, p: &Palette) -> Option<AnyElement> {
+    let badge = badge?;
+    let letter = SharedString::new_static(badge.letter());
+    let tip = SharedString::from(format!("{} (Git)", badge.label()));
+    let element = div()
+        .id(SharedString::from(format!("git-badge-{}", path.display())))
+        .test_support()
+        .role(Role::Label)
+        .aria_label(badge.label())
+        .size(rems(14. / theme::BASE_FONT_SIZE))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .bg(theme::git_badge_color(badge, p))
+        .text_color(p.canvas)
+        .text_size(rems(10. / theme::BASE_FONT_SIZE))
+        .font_weight(FontWeight::BOLD)
+        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+        .child(letter.clone())
+        .test_text(letter);
+    Some(element.into_any_element())
+}
+
+/// The row's git state for screen readers, e.g. ", Git modified"; empty without a badge.
+fn git_words(badge: Option<Badge>) -> String {
+    badge.map(|badge| format!(", Git {}", badge.label().to_lowercase())).unwrap_or_default()
+}
+
 pub use crate::ui::clipboard::ClipMode;
 
 /// T-240: a vertical bar that stays visible (the hint that more follows) while the content is longer
@@ -155,7 +192,7 @@ pub fn render_pane(w: &Workspace, ix: usize, counts: &PaneCounts, window: &mut W
     let body: AnyElement = match (listing, tab.view) {
         _ if tab.overview => crate::ui::overview::render(w, ix, cx),
         _ if w.search.active_for(tab.id) => crate::ui::search::render_results(w, ix, room, cx),
-        (Some(l), _) if l.error.is_some() => listing_error(&p, l.error.as_deref().unwrap_or(""), cx),
+        (Some(l), _) if l.error.is_some() => listing_error(&p, &tab.location, l.error.as_deref().unwrap_or(""), cx),
         (None, _) => status_message(&p, "Loading…", false),
         (_, ViewMode::List) => render_list(w, ix, room, window, cx).into_any_element(),
         (_, ViewMode::Icons) => render_icons(w, ix, room, window, cx).into_any_element(),
@@ -185,7 +222,10 @@ pub fn render_pane(w: &Workspace, ix: usize, counts: &PaneCounts, window: &mut W
                         .id(("pane-body", ix))
                         .test_support()
                         .role(if tab.overview { Role::Group } else { Role::List })
-                        .aria_label(SharedString::from(if tab.overview { tab.title() } else { format!("Files in {}", tab.title()) }))
+                        .aria_label(SharedString::from({
+                            let title = crate::ui::remote::tab_title(tab, cx);
+                            if tab.overview { title } else { format!("Files in {title}") }
+                        }))
                         .size_full()
                         .track_focus(&focus)
                         // The Overview has no list keys, so Space and Return reach its focused cards.
@@ -224,18 +264,21 @@ pub fn render_pane(w: &Workspace, ix: usize, counts: &PaneCounts, window: &mut W
                 // After the body, so it paints on top and Tab from the list reaches it next.
                 .children(bar),
         )
-        .when(!tab.overview, |d| d.child(render_footer(w, ix, counts, &p)))
+        .when(!tab.overview, |d| d.child(render_footer(w, ix, counts, &p, cx)))
 }
 
 /// The pane's item count and selection on the left, the free space of its volume on the right (RD-08).
-fn render_footer(w: &Workspace, ix: usize, counts: &PaneCounts, p: &Palette) -> impl IntoElement {
+fn render_footer(w: &Workspace, ix: usize, counts: &PaneCounts, p: &Palette, cx: &App) -> impl IntoElement {
     let label = |id: &'static str, text: String| {
         let text = SharedString::from(text);
         div().id((id, ix)).test_support().role(Role::Label).aria_label(text.clone()).truncate().child(text)
     };
+    let location = &w.panes[ix].tab().location;
     // The whole mount table: a folder on a hidden mount (nobrowse share) shows that mount's space.
-    let free = free_space_at(&w.panes[ix].tab().location);
+    let free = free_space_at(location);
+    let branch = w.git.get(location).and_then(Option::as_ref).map(|head| git_branch_label(ix, head));
     h_flex()
+        .debug_selector(move || format!("pane-footer-{ix}"))
         .flex_none()
         .justify_between()
         .gap_2()
@@ -247,13 +290,42 @@ fn render_footer(w: &Workspace, ix: usize, counts: &PaneCounts, p: &Palette) -> 
         .text_color(p.muted)
         .whitespace_nowrap()
         .child(label("pane-items", status_info(counts)))
-        .when_some(free, |d, free| d.child(label("pane-free", format!("{} free", format_size(free)))))
+        .child(
+            h_flex()
+                .min_w_0()
+                .gap_2()
+                .children(branch)
+                .children(crate::ui::remote::badge(("pane-sftp", ix), location, p, cx))
+                .when_some(free, |d, free| d.child(label("pane-free", format!("{} free", format_size(free))).flex_none())),
+        )
 }
 
-/// A folder that could not be listed; a permission error offers Full Disk Access while it is missing.
-fn listing_error(p: &Palette, error: &str, cx: &App) -> AnyElement {
+/// NW-02: the branch of the shown folder's repository, or the short hash of a detached HEAD.
+/// It truncates while the free space stays whole.
+fn git_branch_label(ix: usize, head: &Head) -> impl IntoElement {
+    let (text, aria) = match head {
+        Head::Branch(name) => (name.clone(), format!("Git branch {name}")),
+        Head::Detached(hash) => (hash.clone(), format!("Git, detached at {hash}")),
+    };
+    h_flex()
+        .id(("pane-branch", ix))
+        .test_support()
+        .role(Role::Label)
+        .aria_label(SharedString::from(aria))
+        .min_w_0()
+        .gap_1()
+        .child(icon("git-branch").xsmall().flex_none())
+        .child(div().min_w_0().truncate().child(SharedString::from(text)))
+}
+
+/// A folder that could not be listed; a permission error offers Full Disk Access while it is missing,
+/// a remote folder its own row (NW-97).
+fn listing_error(p: &Palette, location: &Path, error: &str, cx: &mut Context<Workspace>) -> AnyElement {
+    if let Some(row) = crate::ui::remote::error_row(location, error, cx) {
+        return row;
+    }
     let msg = format!("Cannot open folder: {error}");
-    if !crate::ui::fda::error_offers(error, cx) {
+    if !crate::ui::fda::error_offers(error, location, cx) {
         return status_message(p, &msg, true);
     }
     v_flex()
@@ -297,7 +369,7 @@ fn render_tabs(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
         .children(pane.tabs.iter().enumerate().map(|(j, t)| {
             let on = j == pane.active;
             let id = t.id;
-            let title = SharedString::from(t.title());
+            let title = SharedString::from(crate::ui::remote::tab_title(t, cx));
             h_flex()
                 .flex_none()
                 .h(px(TABSTRIP_H - 6.))
@@ -414,10 +486,16 @@ fn path_field(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> AnyEleme
 fn crumbs(w: &Workspace, ix: usize, loading: bool, cx: &mut Context<Workspace>) -> AnyElement {
     let p = palette(cx);
     let tab = w.panes[ix].tab();
+    // Demo mode shows the crumbs of the shown path; a click maps the crumb back to the real folder.
+    let shown = crate::demo::shown_location(&tab.location);
     // The Overview shows its name instead of a path.
-    let mut crumbs: Vec<PathBuf> = if tab.overview { Vec::new() } else { tab.location.ancestors().map(Path::to_path_buf).collect() };
+    let mut crumbs: Vec<PathBuf> = if tab.overview { Vec::new() } else { shown.ancestors().map(Path::to_path_buf).collect() };
+    // A remote folder's crumbs start at the server's root; the badge before them names the server.
+    if wfs::is_virtual(&tab.location) {
+        crumbs.retain(|c| wfs::is_virtual(c));
+    }
     crumbs.reverse();
-    let label = if tab.overview { tab.title() } else { crumbs_label(&tab.location, key_for(&FocusPath, cx)) };
+    let label = if tab.overview { tab.title() } else { crumbs_label(&shown, key_for(&FocusPath, cx)) };
     let n = crumbs.len();
     let start_edit = cx.listener(move |w, _: &ClickEvent, window, cx| {
         if w.active_pane != ix {
@@ -439,8 +517,10 @@ fn crumbs(w: &Workspace, ix: usize, loading: bool, cx: &mut Context<Workspace>) 
         .text_sm()
         .text_color(p.muted)
         .overflow_x_scroll()
+        .children(crate::ui::remote::badge(("crumbs-sftp", ix), &tab.location, &p, cx))
         .children(crumbs.into_iter().enumerate().flat_map(move |(k, c)| {
-            let label = SharedString::from(display_name(&c));
+            let remote_root = wfs::split_virtual(&c).is_some_and(|(_, remote)| remote == Path::new("/"));
+            let label = SharedString::from(if remote_root { "/".to_owned() } else { display_name(&c) });
             let last = k + 1 == n;
             let seg = div()
                 .id(SharedString::from(format!("crumb-{ix}-{k}")))
@@ -457,10 +537,16 @@ fn crumbs(w: &Workspace, ix: usize, loading: bool, cx: &mut Context<Workspace>) 
                 .on_click(cx.listener(move |w, _, window, cx| {
                     // The row behind starts path editing on click.
                     cx.stop_propagation();
+                    let target = crate::demo::real_location(&c);
+                    // In demo mode "Macintosh HD" and "Users" sit above the demo home: they lead nowhere.
+                    if crate::demo::is_outside(&target) {
+                        return;
+                    }
                     w.active_pane = ix;
-                    w.navigate(c.clone(), cx);
+                    w.navigate(target, cx);
                     w.focus_browser(window, cx);
                 }))
+                .test_support()
                 .into_any_element();
             let sep = (!last).then(|| icon("chevron-right").xsmall().text_color(p.muted).into_any_element());
             std::iter::once(seg).chain(sep)
@@ -472,6 +558,7 @@ fn crumbs(w: &Workspace, ix: usize, loading: bool, cx: &mut Context<Workspace>) 
         .when_some(w.tag_filter.as_deref().map(|t| w.tag_label(t)), |d, t| {
             d.child(div().ml_2().text_color(p.warning).child(SharedString::from(format!("Tag: {t}"))))
         })
+        .when(w.agent_watch.filter && !tab.overview, |d| d.child(filter_chip(ix, w.rows_for(tab).len(), &p)))
         .when(loading, |d| d.child(div().ml_auto().text_xs().child("Loading…")))
         .cursor_text()
         .on_click(start_edit)
@@ -481,7 +568,7 @@ fn crumbs(w: &Workspace, ix: usize, loading: bool, cx: &mut Context<Workspace>) 
 /// Accessible name of the crumb row: the full path and how to edit it.
 fn crumbs_label(location: &Path, edit_key: Option<Keystroke>) -> String {
     let how = edit_key.map_or_else(|| "click".to_owned(), |key| Kbd::format(&key));
-    format!("Path {}, {how} to edit", location.display())
+    format!("Path {}, {how} to edit", wfs::display_path(location))
 }
 
 /// List / Icons / Columns for this pane (Q-332 order); a click activates the pane, then sets its view.
@@ -513,7 +600,7 @@ fn view_options(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl I
     let ext = w.prefs.show_extensions;
     let (cs, ck, cm) = (w.column_visible("Size"), w.column_visible("Kind"), w.column_visible("Modified"));
     let all_sizes = w.all_sizes_on(&tab.location);
-    let flat_on = w.search.flat_view_for(tab.id);
+    let agent_filter = w.agent_watch.filter;
     Button::new(("view-options", ix))
         .ghost()
         .small()
@@ -537,7 +624,7 @@ fn view_options(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl I
                 .menu_with_check("Modified column", cm, Box::new(ToggleModifiedColumn))
                 .separator()
                 .menu_with_check("Calculate all sizes", all_sizes, Box::new(ToggleAllSizes))
-                .menu_with_check("Flat view", flat_on, Box::new(ToggleFlatView))
+                .menu_with_check(AGENT_FILTER, agent_filter, Box::new(ToggleAgentFilter))
         })
         .on_open_change(cx.listener(move |w, open: &bool, window, cx| {
             if *open && w.active_pane != ix {
@@ -588,7 +675,7 @@ pub(crate) fn entry_context_menu<E: ContextMenuExt + 'static>(
         if selection.len() == 1 && w.search.active_for(w.tab().id) {
             groups[0].insert(1, show_in_enclosing_folder());
         }
-        fill_menu(menu, menu_header(&selection, w.tab()), groups, cx)
+        fill_menu(menu, w, menu_header(&selection, w.tab(), cx), groups, cx)
     })
 }
 
@@ -617,7 +704,8 @@ fn background_context_menu<E: ContextMenuExt + 'static>(
         let folder_click = cx.global::<Settings>().folder_click;
         fill_menu(
             menu,
-            menu_header(&selection, w.tab()),
+            w,
+            menu_header(&selection, w.tab(), cx),
             if selection.is_empty() {
                 background_menu(clipboard_has_items)
             } else {
@@ -636,10 +724,10 @@ fn select_background(w: &mut Workspace, ix: usize, window: &mut Window, cx: &mut
     cx.notify();
 }
 
-const MENU_HEADER_MAX_CHARS: usize = 40;
+pub(crate) const MENU_HEADER_MAX_CHARS: usize = 40;
 
 /// Keeps the start and the end of a long name (the extension stays visible), "…" in between.
-fn shorten_middle(name: &str, max_chars: usize) -> String {
+pub(crate) fn shorten_middle(name: &str, max_chars: usize) -> String {
     let count = name.chars().count();
     if count <= max_chars {
         return name.to_owned();
@@ -659,19 +747,20 @@ fn menu_icon(icon: Icon) -> Icon {
 }
 
 /// The menu's quiet first row names its target: the entry, "N items", or the current folder.
-fn menu_header(selection: &[Entry], tab: &Tab) -> (SharedString, Icon) {
+fn menu_header(selection: &[Entry], tab: &Tab, cx: &App) -> (SharedString, Icon) {
     match selection {
-        [] => (shorten_middle(&tab.title(), MENU_HEADER_MAX_CHARS).into(), icon("folder-open")),
+        [] => (shorten_middle(&crate::ui::remote::tab_title(tab, cx), MENU_HEADER_MAX_CHARS).into(), icon("folder-open")),
         [entry] => (shorten_middle(&entry.display_name(), MENU_HEADER_MAX_CHARS).into(), entry_icon(entry)),
         many => (format!("{} items", many.len()).into(), icon("files")),
     }
 }
 
 /// A disabled header row naming the target comes first; the external app commands (FW-09, when an
-/// app is set) form their own group after the first group of items.
-fn fill_menu(menu: PopupMenu, (title, title_icon): (SharedString, Icon), groups: Vec<Vec<MenuItem>>, cx: &App) -> PopupMenu {
+/// app is set) form their own group after the first group of items. Items refused in a remote
+/// folder are disabled (NW-97).
+fn fill_menu(menu: PopupMenu, w: &Workspace, (title, title_icon): (SharedString, Icon), groups: Vec<Vec<MenuItem>>, cx: &App) -> PopupMenu {
     let danger = palette(cx).danger;
-    let external = external_app_commands(cx.global::<Settings>());
+    let external = external_app_commands(cx.global::<Settings>(), crate::ui::remote::ssh_label(w.tab(), cx));
     let mut groups =
         groups.into_iter().map(|g| g.into_iter().map(|(label, icon, action)| (SharedString::from(label), icon, action)).collect());
     let first = groups.next();
@@ -680,7 +769,9 @@ fn fill_menu(menu: PopupMenu, (title, title_icon): (SharedString, Icon), groups:
         let menu = if i > 0 { menu.separator() } else { menu };
         group.into_iter().fold(menu, |menu, (label, name, action)| {
             let item_icon = if action.name() == TrashItems.name() { icon(name).text_color(danger) } else { icon(name) };
-            menu.menu_with_icon(label, menu_icon(item_icon), action)
+            let refused = crate::ui::remote::refusal(w, action.as_ref()).is_some();
+            let label = crate::ui::remote::trash_item_label(w.tab(), label, action.as_ref());
+            menu.menu_with_icon_and_disabled(label, menu_icon(item_icon), action, refused)
         })
     })
 }
@@ -705,8 +796,10 @@ fn drag_source<E: StatefulInteractiveElement>(el: E, w: &Workspace, e: &Entry) -
     };
     let label: SharedString = if paths.len() == 1 { e.display_name().into() } else { format!("{} items", paths.len()).into() };
     el.on_drag(DraggedEntries { paths, dirs }, move |_, _, _, cx| cx.new(|_| DragPreview { label: label.clone() })).external_drag_payload(
+        // Other apps get local files only: a remote item exists only inside WayFold (NW-97).
         |d: &DraggedEntries, _, _| {
-            Some(ExternalDragPayload::Files(FileDragPaths::new(d.paths.iter().cloned().zip(d.dirs.iter().copied()))))
+            (!d.paths.iter().any(|p| wfs::is_virtual(p)))
+                .then(|| ExternalDragPayload::Files(FileDragPaths::new(d.paths.iter().cloned().zip(d.dirs.iter().copied()))))
         },
     )
 }
@@ -820,6 +913,8 @@ fn render_list(w: &Workspace, ix: usize, room: Pixels, window: &Window, cx: &mut
             let gutter = bar_gutter(cx);
             let items = display_items(&rows, tab.sort.group_kind);
             let anchor = anchor_path(w, ix);
+            let recent = RecentMarks::current(cx);
+            let agent = AgentMarks::of(w, &tab.location);
             items[range.start.min(items.len())..range.end.min(items.len())]
                 .iter()
                 .map(|item| {
@@ -848,11 +943,14 @@ fn render_list(w: &Workspace, ix: usize, room: Pixels, window: &Window, cx: &mut
                     let cut = w.clip_mode_for(&e.path) == Some(ClipMode::Cut);
                     let path = e.path.clone();
                     let path2 = e.path.clone();
+                    let badge = w.git_status.badge(&e.path);
+                    let mark = recent.filter(|r| r.marks(e));
+                    let agent_mark = agent.as_ref().and_then(|a| a.marker(e, &p));
                     let row = h_flex()
                         .id(SharedString::from(e.path.to_string_lossy().into_owned()))
                         .debug_selector(|| format!("list-row-{}", e.name.to_string_lossy()))
                         .role(Role::Row)
-                        .aria_label(a11y_label(w, e))
+                        .aria_label(a11y_label(w, e, badge, mark.is_some(), agent_mark.is_some()))
                         .aria_selected(sel)
                         .when_some(expanded, |d, open| d.aria_expanded(open))
                         .w_full()
@@ -875,20 +973,37 @@ fn render_list(w: &Workspace, ix: usize, room: Pixels, window: &Window, cx: &mut
                                 .child(disclosure(ix, e, depth, expanded, &p, cx))
                                 .child(entry_icon(e).small().text_color(if e.is_dir() { p.accent } else { p.muted }))
                                 .child(div().truncate().child(shown_name(w, e)))
+                                .children(mark.filter(|_| agent_mark.is_none()).map(|r| r.mark(&e.path, &p)))
+                                .children(agent_mark)
                                 .child(tag_dots(e))
+                                .children(git_badge(badge, &e.path, &p))
                                 .children(clip_mark(w, e, &p))
                                 .when_some(e.error.clone(), |d, err| {
                                     d.child(div().text_xs().text_color(p.danger).child(format!("⚠ {err}")))
                                 }),
                         )
                         .when(size_col, |d| {
-                            d.child(div().w(px(cols[1] + 5.)).flex_none().px_2().text_color(p.muted).child(size_text(w, e)))
+                            d.child(div().w(px(cols[1] + 5.)).flex_none().px_2().text_color(p.muted).child(size_cell(w, e, &p)))
                         })
                         .when(kind_col, |d| {
                             d.child(div().w(px(cols[2] + 5.)).flex_none().px_2().text_color(p.muted).truncate().child(e.kind_label()))
                         })
                         .when(modified_col, |d| {
-                            d.child(div().w(px(cols[3] + 5.)).flex_none().px_2().text_color(p.muted).child(format_time(e.modified)))
+                            // T364-D1: accent text fails contrast on the selected row's background, so it takes the normal text colour.
+                            let color = match (mark, sel) {
+                                (None, _) => p.muted,
+                                (Some(_), true) => p.text,
+                                (Some(_), false) => p.accent,
+                            };
+                            d.child(
+                                div()
+                                    .debug_selector(|| format!("list-modified-{}-{color:?}", e.name.to_string_lossy()))
+                                    .w(px(cols[3] + 5.))
+                                    .flex_none()
+                                    .px_2()
+                                    .text_color(color)
+                                    .child(format_time(e.modified)),
+                            )
                         })
                         .when(is_anchor(&anchor, &e.path), |d| d.on_prepaint(record_row(w, ix, &e.path)))
                         .on_click(cx.listener(move |w, ev, window, cx| click_entry(w, ix, &path, ev, window, cx)))
@@ -1075,8 +1190,8 @@ fn drop_target<E: InteractiveElement>(el: E, e: &Entry, _ix: usize, cx: &mut Con
         }))
 }
 
-/// Screen reader text: name, kind, size and clipboard state, never color alone (Q01/F01).
-pub(crate) fn a11y_label(w: &Workspace, e: &Entry) -> SharedString {
+/// Screen reader text: name, kind, size, clipboard and git state, never color alone (Q01/F01, NW-08).
+pub(crate) fn a11y_label(w: &Workspace, e: &Entry, badge: Option<Badge>, recent: bool, agent: bool) -> SharedString {
     let mut s = format!("{}, {}, {}", e.display_name(), e.kind_label(), size_text(w, e));
     if !e.tags.is_empty() {
         let names: Vec<&str> = e.tags.iter().map(|t| t.name.as_str()).collect();
@@ -1087,7 +1202,63 @@ pub(crate) fn a11y_label(w: &Workspace, e: &Entry) -> SharedString {
         Some(ClipMode::Copy) => s.push_str(", copied"),
         None => {}
     }
+    if recent {
+        s.push_str(RECENT_WORDS);
+    }
+    if agent {
+        s.push_str(AGENT_WORDS);
+    }
+    s.push_str(&git_words(badge));
     s.into()
+}
+
+pub(crate) const LABEL_CALCULATING: &str = "Calculating size";
+
+/// T-379: a small spinner where a tight cell used to say "calculating…"; screen readers hear its label.
+pub(crate) fn calculating_spinner(id: SharedString, p: &Palette) -> AnyElement {
+    div()
+        .id(id)
+        .test_support()
+        .role(Role::ProgressIndicator)
+        .aria_label(LABEL_CALCULATING)
+        .flex_none()
+        .child(SpinningIcon { name: "loader", color: Some(p.muted) })
+        .into_any_element()
+}
+
+/// One spinner turn (T4 "Reduced motion"); GPUI shows a static frame when the user reduces motion.
+const SPIN: Duration = Duration::from_millis(1200);
+
+/// The spinner turns in the scene, so it never re-renders the view that draws it (a per-frame
+/// `with_animation`, as in gpui-component's `Spinner`, would redraw the whole panel or Workspace).
+/// `Icon` takes no timed transformation; `color: None` keeps the surrounding text colour.
+#[derive(IntoElement)]
+pub(crate) struct SpinningIcon {
+    pub(crate) name: &'static str,
+    pub(crate) color: Option<Hsla>,
+}
+
+impl RenderOnce for SpinningIcon {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        svg()
+            .path(format!("icons/{}.svg", self.name))
+            .flex_shrink_0()
+            .size(px(14.))
+            .text_color(self.color.unwrap_or(window.text_style().color))
+            .with_timed_transformation(TimedTransformation::rotation(SPIN, Transformation::default()))
+    }
+}
+
+/// The size column's cell: the size text, or while a folder is counted the spinner and the bytes so far.
+pub(crate) fn size_cell(w: &Workspace, e: &Entry, p: &Palette) -> AnyElement {
+    match w.folder_sizes.get(&e.path) {
+        Some(SizeState::Calculating(t)) if e.is_dir() => h_flex()
+            .gap_1()
+            .child(calculating_spinner(SharedString::from(format!("size-spinner-{}", e.path.display())), p))
+            .child(div().child(format_size(t.bytes)).test_text(format_size(t.bytes)))
+            .into_any_element(),
+        _ => size_text(w, e).into_any_element(),
+    }
 }
 
 pub fn size_text(w: &Workspace, e: &Entry) -> SharedString {
@@ -1141,6 +1312,8 @@ fn icon_rows(
             let rows = w.rows_for(&tab);
             let gutter = bar_gutter(cx);
             let anchor = anchor_path(w, ix);
+            let recent = RecentMarks::current(cx);
+            let agent = AgentMarks::of(w, &tab.location);
             range
                 .map(|r| {
                     let items = &rows[(r * per_row).min(rows.len())..((r + 1) * per_row).min(rows.len())];
@@ -1149,11 +1322,13 @@ fn icon_rows(
                         let cut = w.clip_mode_for(&e.path) == Some(ClipMode::Cut);
                         let path = e.path.clone();
                         let path2 = e.path.clone();
+                        let mark = recent.filter(|r| r.marks(e));
+                        let agent_mark = agent.as_ref().and_then(|a| a.marker(e, &p));
                         let tile = v_flex()
                             .id(SharedString::from(e.path.to_string_lossy().into_owned()))
                             .debug_selector(|| format!("icon-tile-{}", e.name.to_string_lossy()))
                             .role(Role::ListItem)
-                            .aria_label(a11y_label(w, e))
+                            .aria_label(a11y_label(w, e, w.git_status.badge(&e.path), mark.is_some(), agent_mark.is_some()))
                             .aria_selected(sel)
                             .w(px(TILE_W))
                             .h(px(TILE_H))
@@ -1177,6 +1352,8 @@ fn icon_rows(
                                 h_flex()
                                     .debug_selector(|| format!("icon-marks-{}", e.name.to_string_lossy()))
                                     .gap_1()
+                                    .children(mark.filter(|_| agent_mark.is_none()).map(|r| r.mark(&e.path, &p)))
+                                    .children(agent_mark)
                                     .child(tag_dots(e))
                                     .children(clip_mark(w, e, &p)),
                             )
@@ -1214,8 +1391,11 @@ fn render_columns(w: &Workspace, ix: usize, room: Pixels, window: &mut Window, c
             .cache
             .get(&dir)
             .map(|l| {
+                // Like the name filter, the agent filter narrows the current column only.
+                let agent = AgentMarks::filtering(w, &dir).filter(|_| is_current);
                 visible_rows(&l.entries, w.filters, if is_current { &tab.filter } else { "" }, w.effective_sort(tab.sort))
                     .into_iter()
+                    .filter(|e| agent.as_ref().is_none_or(|m| m.keeps(e)))
                     .cloned()
                     .collect()
             })
@@ -1235,6 +1415,7 @@ fn render_columns(w: &Workspace, ix: usize, room: Pixels, window: &mut Window, c
             .clone();
         if is_current {
             w.column_scroll.borrow_mut().insert(tab.id, (dir.clone(), scroll.clone()));
+            w.reveal_pending_cursor(tab, &scroll);
         }
         let column = div().relative().flex_1().min_w(px(160.)).h_full().when(k + 1 < n, |d| d.border_r_1().border_color(p.line));
         let bar = scrollbar(&scroll, format!("col-{ix}-{k}").into(), cx);
@@ -1247,17 +1428,29 @@ fn render_columns(w: &Workspace, ix: usize, room: Pixels, window: &mut Window, c
                         let p = palette(cx);
                         let gutter = bar_gutter(cx);
                         let anchor = if is_current { anchor_path(w, ix) } else { None };
+                        let recent = RecentMarks::current(cx);
+                        let agent = AgentMarks::of(w, &dir_for_list);
                         entries[range.start.min(count)..range.end.min(count)]
                             .iter()
                             .map(|e| {
                                 let sel = if is_current { selection.contains(&e.path) } else { on_path.as_ref() == Some(&e.path) };
                                 let path = e.path.clone();
                                 let dir = dir_for_list.clone();
+                                let badge = w.git_status.badge(&e.path);
+                                let mark = recent.filter(|r| r.marks(e));
+                                let recent_words = if mark.is_some() { RECENT_WORDS } else { "" };
+                                let agent_mark = agent.as_ref().and_then(|a| a.marker(e, &p));
+                                let agent_words = if agent_mark.is_some() { AGENT_WORDS } else { "" };
                                 h_flex()
                                     .id(SharedString::from(e.path.to_string_lossy().into_owned()))
                                     .debug_selector(|| format!("col-row-{}", e.name.to_string_lossy()))
                                     .role(Role::ListItem)
-                                    .aria_label(SharedString::from(format!("{}, {}", e.display_name(), e.kind_label())))
+                                    .aria_label(SharedString::from(format!(
+                                        "{}, {}{recent_words}{agent_words}{}",
+                                        e.display_name(),
+                                        e.kind_label(),
+                                        git_words(badge)
+                                    )))
                                     .aria_selected(sel)
                                     .h(px(ROW_H - 4.))
                                     .px_2()
@@ -1268,7 +1461,10 @@ fn render_columns(w: &Workspace, ix: usize, room: Pixels, window: &mut Window, c
                                     .when(!sel, |d| d.hover(|s| s.bg(p.hover)))
                                     .child(entry_icon(e).small().text_color(if e.is_dir() { p.accent } else { p.muted }))
                                     .child(div().flex_1().truncate().child(e.display_name()))
+                                    .children(mark.filter(|_| agent_mark.is_none()).map(|r| r.mark(&e.path, &p)))
+                                    .children(agent_mark)
                                     .child(tag_dots(e))
+                                    .children(git_badge(badge, &e.path, &p))
                                     .when(e.is_dir(), |d| d.child(icon("chevron-right").xsmall().text_color(p.muted)))
                                     .when(is_anchor(&anchor, &e.path), |d| d.on_prepaint(record_row(w, ix, &e.path)))
                                     .on_mouse_down(MouseButton::Right, {
@@ -1293,6 +1489,7 @@ fn render_columns(w: &Workspace, ix: usize, room: Pixels, window: &mut Window, c
                                         }
                                         click_entry(w, ix, &path, ev, window, cx);
                                     }))
+                                    .test_support()
                             })
                             .collect::<Vec<_>>()
                     }),
@@ -1313,10 +1510,43 @@ impl Workspace {
                 self.scroll.entry(t.id).or_default();
             }
         }
+        self.scroll_follow_locations();
         let live: std::collections::HashSet<TabId> = self.panes.iter().flat_map(|p| p.tabs.iter().map(|t| t.id)).collect();
         self.scroll.retain(|id, _| live.contains(id));
+        self.scroll_shown.retain(|id, _| live.contains(id));
+        self.scroll_left.retain(|(id, _), _| live.contains(id));
+        self.scroll_reveal.get_mut().retain(|id| live.contains(id));
         self.column_scroll.borrow_mut().retain(|id, _| live.contains(id));
         self.prune_row_cache(&live);
+    }
+
+    /// T-377: a tab's list and icons share one scroll handle across folders. When the tab shows another
+    /// folder, it starts at the top, or where that folder was left after Back, Forward and Up; then its
+    /// cursor row (the folder Up came from, a revealed file) is scrolled into view. Runs before layout,
+    /// so the folder's first frame is already right.
+    fn scroll_follow_locations(&mut self) {
+        for t in self.panes.iter().flat_map(|p| &p.tabs) {
+            if self.scroll_shown.get(&t.id) == Some(&t.location) {
+                continue;
+            }
+            let left = self.scroll_shown.insert(t.id, t.location.clone());
+            self.scroll_reveal.get_mut().insert(t.id);
+            let Some(handle) = self.scroll.get(&t.id) else { continue };
+            let base = &handle.0.borrow().base_handle;
+            let went_up = left.as_ref().is_some_and(|l| l.parent() == Some(t.location.as_path()));
+            if let Some(left) = left {
+                self.scroll_left.insert((t.id, left), (t.view, base.offset()));
+            }
+            self.scroll_left.retain(|(id, p), _| *id != t.id || t.location.starts_with(p) || t.back.contains(p) || t.forward.contains(p));
+            let restore = self.scroll_restore.contains(&t.id) || went_up;
+            let restored = restore.then(|| self.scroll_left.get(&(t.id, t.location.clone()))).flatten();
+            base.set_offset(restored.filter(|(view, _)| *view == t.view).map(|(_, offset)| *offset).unwrap_or_default());
+        }
+        // Back from an Overview changes no location: its flag must not restore a later step.
+        self.scroll_restore.clear();
+        for t in self.panes.iter().flat_map(|p| &p.tabs).filter(|t| t.view != ViewMode::Columns) {
+            self.reveal_pending_cursor(t, &self.scroll[&t.id]);
+        }
     }
 }
 

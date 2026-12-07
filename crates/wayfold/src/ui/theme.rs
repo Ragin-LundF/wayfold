@@ -4,6 +4,7 @@ use crate::app::settings_model::{Accent, Settings, UiSize};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{App, Global, Hsla, rgb};
 use wayfold_core::color;
+use wayfold_core::git::Badge;
 
 /// Interface text at 100 % (`UiSize::Small` since RD-23); gpui-component's Root makes it the window's rem size, so
 /// every `text_*` style follows a change.
@@ -211,6 +212,17 @@ pub fn tag_color(color: u8) -> Option<Hsla> {
     TAGS.iter().find(|(n, _)| wayfold_core::fs::tags::color_index(n) == Some(color)).map(|(_, c)| rgb(*c).into())
 }
 
+/// Fill of a git status badge (NW-08); its letter is drawn in `canvas`, so the letter contrasts with the fill
+/// as the fill does with the canvas, on any row background (selection, hover, tag tint).
+pub fn git_badge_color(badge: Badge, p: &Palette) -> Hsla {
+    match badge {
+        Badge::Modified => p.warning,
+        Badge::Added | Badge::Untracked => p.success,
+        Badge::Deleted | Badge::Conflict => p.danger,
+        Badge::Renamed => p.muted,
+    }
+}
+
 // Layout tokens (02-design.md "Layout").
 pub const SIDEBAR_W: f32 = 180.;
 pub const TOOLBAR_H: f32 = 44.;
@@ -259,6 +271,21 @@ mod tests {
                 assert!(contrast(p.accent_fg, p.accent) >= 4.5, "{case}: text on accent");
                 assert!(contrast(p.text, p.selection) >= 4.5, "{case}: text on selection");
                 assert!(contrast(p.muted, p.selection) >= 3.0, "{case}: muted on selection");
+            }
+        }
+    }
+
+    #[test]
+    fn git_badge_letters_stay_readable_in_both_modes() {
+        let badges = [Badge::Modified, Badge::Added, Badge::Deleted, Badge::Renamed, Badge::Untracked, Badge::Conflict];
+        for accent in PRESETS {
+            for dark in [false, true] {
+                let p = Palette::new(dark, accent);
+                for badge in badges {
+                    let ratio = contrast(p.canvas, git_badge_color(badge, &p));
+                    assert!(ratio >= 4.5, "{accent:?} dark={dark} {badge:?}: letter on fill {ratio:.2}");
+                }
+                assert_eq!(git_badge_color(Badge::Renamed, &p), p.muted, "T366-D1: Renamed is no accent-coloured mark");
             }
         }
     }

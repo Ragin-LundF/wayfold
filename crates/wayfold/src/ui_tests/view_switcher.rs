@@ -83,7 +83,7 @@ fn rd07_view_options_apply_to_the_pane_they_open_from_and_toggle_hidden_files(cx
         "Kind column",
         "Modified column",
         "Calculate all sizes",
-        "Flat view",
+        "Changed while an agent ran",
     ];
     assert_eq!(labels, expected, "the view rows moved to the switcher, every other option stays");
     click_menu_item(&ws, cx, "Sort by Size");

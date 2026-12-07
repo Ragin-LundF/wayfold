@@ -15,20 +15,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-const WAYFOLD_ID: &str = "dev.wayfold.Wayfold";
-const PATH_FINDER_ID: &str = "com.cocoatech.PathFinder-setapp";
+pub(super) const WAYFOLD_ID: &str = "dev.wayfold.Wayfold";
+pub(super) const PATH_FINDER_ID: &str = "com.cocoatech.PathFinder-setapp";
 
 /// The fake global domain: the `NSFileViewer` value and every value the dialog wrote (`None`: removed).
-struct FakeViewer {
+pub(super) struct FakeViewer {
     current: Rc<RefCell<Option<String>>>,
-    writes: Rc<RefCell<Vec<Option<String>>>>,
+    pub(super) writes: Rc<RefCell<Vec<Option<String>>>>,
     /// App lookups so far; they run on the pool, so the count is shared across threads.
     lookups: Arc<AtomicUsize>,
 }
 
 /// Installs a fake for this test's thread (each test runs on its own thread, so it ends with the test).
 /// `applies` false simulates a write that fails.
-fn fake_viewer(start: Option<&str>, applies: bool) -> FakeViewer {
+pub(super) fn fake_viewer(start: Option<&str>, applies: bool) -> FakeViewer {
     let current = Rc::new(RefCell::new(start.map(str::to_owned)));
     let writes = Rc::new(RefCell::new(vec![]));
     let lookups = Arc::new(AtomicUsize::new(0));
@@ -159,10 +159,7 @@ fn t5_a_failed_write_shows_a_short_message_and_opens_the_help(cx: &mut TestAppCo
 
     let failed = row(&view, cx);
     assert_eq!((failed.current.as_str(), failed.button.as_str(), failed.enabled), ("Finder", "Make WayFold the default", true));
-    assert_eq!(
-        failed.failure.as_deref(),
-        Some("Could not change the setting. \"Show in Finder\" still opens Finder. See \"About this setting\".")
-    );
+    assert_eq!(failed.failure.as_deref(), Some("Could not change the setting. \"Show in Finder\" still opens Finder."));
     assert!(view.read_with(cx, |v, _| v.help_open()), "the help with the Terminal command opens");
     assert_eq!(*fake.current.borrow(), None);
 }
@@ -202,10 +199,7 @@ fn t5_row_states_map_to_strings_and_buttons() {
         ("WayFold", "Restore Path Finder", false, true)
     );
     let restore_failed = handler_row("WayFold".into(), true, "Finder", true, true);
-    assert_eq!(
-        restore_failed.failure.as_deref(),
-        Some("Could not change the setting. \"Show in Finder\" still opens WayFold. See \"About this setting\".")
-    );
+    assert_eq!(restore_failed.failure.as_deref(), Some("Could not change the setting. \"Show in Finder\" still opens WayFold."));
 }
 
 #[test]

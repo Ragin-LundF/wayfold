@@ -2,13 +2,9 @@
 //! from `bind_keys`. Labels come from the palette, else from the action name.
 //! Holding ⌘ shows the same keys as badges on the toolbar buttons (FW-11); the key bar shows its keys always.
 
-use crate::app::actions::{WORKSPACE, choose_key_preset, palette_commands};
-use crate::app::settings_model::{KeyPreset, Settings};
-use crate::ui::settings_tabs::COMMANDER_KEYS;
+use crate::app::actions::{WORKSPACE, palette_commands};
 use crate::ui::theme::palette;
 use crate::ui::workspace::Workspace;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
 use gpui_kit::*;
@@ -191,29 +187,4 @@ impl Workspace {
         }
         window.open_dialog(cx, move |dialog, _, _| dialog.title("Keyboard Shortcuts").w(px(740.)).child(view.clone()));
     }
-}
-
-/// FW-26: on the first start, offers the Commander keys once. Marked as asked when shown, so quitting
-/// without an answer does not ask again.
-pub fn offer_key_preset(window: &mut Window, cx: &mut App) {
-    if cx.global::<Settings>().key_preset_asked {
-        return;
-    }
-    Settings::update(cx, |s| s.key_preset_asked = true);
-    window.open_alert_dialog(cx, |alert, _, _| {
-        // Enter and Escape both keep Finder keys (today's behavior): only the Commander button switches.
-        alert
-            .title("Which keyboard shortcuts do you want?")
-            .description(format!("Finder keys, or Commander keys: {COMMANDER_KEYS} You can change this in Settings."))
-            .footer(
-                DialogFooter::new()
-                    .child(Button::new("key-preset-commander").label("Commander Keys").on_click(|_, window, cx| {
-                        choose_key_preset(KeyPreset::Commander, cx);
-                        window.close_dialog(cx);
-                    }))
-                    .child(
-                        Button::new("key-preset-finder").primary().label("Finder Keys").on_click(|_, window, cx| window.close_dialog(cx)),
-                    ),
-            )
-    });
 }

@@ -111,36 +111,33 @@ pub(crate) fn render(
     }
     // An icon over its label over its key (blank when unbound). A click hands the focus back to the list
     // first, so keys keep working and a dialog the action opens returns the focus there.
-    let button =
-        |id: &'static str, ico: &'static str, label: &'static str, a11y: String, action: Box<dyn Action>| {
-            let key = key_in(action.as_ref(), list, window);
-            let tip = key.as_ref().map_or_else(|| label.to_owned(), |key| format!("{label} {}", Kbd::format(key)));
-            let list = list.clone();
-            Button::new(id)
-                .ghost()
-                .h_auto()
-                .min_w(px(54.))
-                .px_2()
-                .py_1()
-                .accessibility_label(a11y)
-                .tooltip(tip)
-                .child(
-                    v_flex()
-                        .items_center()
-                        .gap_px()
-                        .text_size(rems(11. / BASE_FONT_SIZE))
-                        .whitespace_nowrap()
-                        .child(icon(ico).size(px(18.)))
-                        .child(label)
-                        .child(div().h(px(12.)).children(key.map(|key| {
-                            Kbd::new(key).bg(transparent_black()).p_0().text_size(rems(10. / BASE_FONT_SIZE)).text_color(p.muted)
-                        }))),
-                )
-                .on_click(move |_, window, cx| {
-                    window.focus(&list, cx);
-                    window.dispatch_action(action.boxed_clone(), cx);
-                })
-        };
+    let button = |id: &'static str, ico: &'static str, label: &'static str, a11y: String, action: Box<dyn Action>| {
+        let key = key_in(action.as_ref(), list, window);
+        let tip = key.as_ref().map_or_else(|| label.to_owned(), |key| format!("{label} {}", Kbd::format(key)));
+        let list = list.clone();
+        let button = Button::new(id).ghost().h_auto().min_w(px(54.)).px_2().py_1().accessibility_label(a11y).tooltip(tip).child(
+            v_flex()
+                .items_center()
+                .gap_px()
+                .text_size(rems(11. / BASE_FONT_SIZE))
+                .whitespace_nowrap()
+                .child(icon(ico).size(px(18.)))
+                .child(label)
+                .child(div().h(px(12.)).children(
+                    key.map(|key| Kbd::new(key).bg(transparent_black()).p_0().text_size(rems(10. / BASE_FONT_SIZE)).text_color(p.muted)),
+                )),
+        );
+        crate::ui::remote::off_if_refused(button, w, action.as_ref()).on_click(move |_, window, cx| {
+            window.focus(&list, cx);
+            window.dispatch_action(action.boxed_clone(), cx);
+        })
+    };
+    // Q-455: a server has no Trash; there the button deletes.
+    let (trash, trash_a11y) = if crate::ui::remote::is_remote(w.tab()) {
+        ("Delete…", format!("Delete {what}…"))
+    } else {
+        ("Trash…", format!("Trash {what}"))
+    };
     // In split view the strip between the panes owns Copy and Move (RD-16).
     let single = w.panes.len() == 1;
     let bar = h_flex()
@@ -192,7 +189,7 @@ pub(crate) fn render(
             };
             bar.child(div().on_prepaint(on_button).child(button("sel-share", "share", "Share…", format!("Share {what}"), Box::new(Share))))
         })
-        .child(button("sel-trash", "trash", "Trash…", format!("Trash {what}"), Box::new(TrashItems)).text_color(p.danger))
+        .child(button("sel-trash", "trash", trash, trash_a11y, Box::new(TrashItems)).text_color(p.danger))
         .child(h_flex().flex_none().self_stretch().ml(px(3.)).pl(px(3.)).border_l_1().border_color(p.line).child(toggle(
             "sel-minimize",
             "chevron-down",

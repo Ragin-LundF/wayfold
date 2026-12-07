@@ -136,6 +136,7 @@ impl BatchRenameView {
             ws.update(cx, |w, cx| {
                 match r {
                     Ok((results, undo)) => {
+                        w.note_own_results(&results, undo.as_ref());
                         let failed: Vec<String> = results
                             .iter()
                             .filter_map(|r| match &r.outcome {

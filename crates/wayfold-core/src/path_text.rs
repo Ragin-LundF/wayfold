@@ -1,5 +1,6 @@
 //! Text forms of paths for the Copy Path commands (FW-06). Pure string work, no I/O.
 
+use crate::fs::display_path;
 use std::fmt::Write as _;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
@@ -25,8 +26,8 @@ pub fn paths_text(paths: &[PathBuf], base: &Path, form: PathText) -> String {
 
 fn path_text(path: &Path, base: &Path, form: PathText) -> String {
     match form {
-        PathText::Posix => path.display().to_string(),
-        PathText::Quoted => shell_quoted(&path.display().to_string()),
+        PathText::Posix => display_path(path),
+        PathText::Quoted => shell_quoted(&display_path(path)),
         PathText::FileUrl => file_url(path),
         PathText::Relative => relative(path, base).display().to_string(),
         PathText::Name => path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned()),
@@ -70,6 +71,26 @@ fn relative(path: &Path, base: &Path) -> PathBuf {
     if rel.as_os_str().is_empty() { PathBuf::from(".") } else { rel }
 }
 
+/// `%XX` escapes to bytes; `None` for a broken escape.
+pub(crate) fn percent_decode(input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut bytes = input.iter();
+    while let Some(&byte) = bytes.next() {
+        if byte == b'%' {
+            let high = hex_value(*bytes.next()?)?;
+            let low = hex_value(*bytes.next()?)?;
+            out.push(high << 4 | low);
+        } else {
+            out.push(byte);
+        }
+    }
+    Some(out)
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    (byte as char).to_digit(16).map(|digit| digit as u8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,6 +127,16 @@ mod tests {
         assert_eq!(text("/a/b c \"d\".txt", PathText::Name), "b c \"d\".txt");
         assert_eq!(text("/a/日本", PathText::Name), "日本");
         assert_eq!(text("/", PathText::Name), "/");
+    }
+
+    #[test]
+    fn a_server_path_is_copied_as_its_sftp_address_and_relative_stays_relative() {
+        let (base, file) =
+            (crate::fs::virtual_path("me@h:22", Path::new("/srv")), crate::fs::virtual_path("me@h:22", Path::new("/srv/a b")));
+        let copied = |form| paths_text(std::slice::from_ref(&file), &base, form);
+        assert_eq!(copied(PathText::Posix), "sftp://me@h/srv/a b");
+        assert_eq!(copied(PathText::Quoted), "\"sftp://me@h/srv/a b\"");
+        assert_eq!(copied(PathText::Relative), "a b");
     }
 
     #[test]

@@ -55,12 +55,23 @@ pub fn mounts() -> Vec<Mount> {
     if cached.is_empty() { refresh_mounts() } else { cached.into_iter().filter(|m| m.user_visible).collect() }
 }
 
-/// True when the longest mount prefix of `path` is not a local filesystem.
+/// True for a virtual (remote) path and when the longest mount prefix of `path` is not a local filesystem.
 pub fn is_network_path(path: &Path) -> bool {
+    if super::split_virtual(path).is_some() {
+        return true;
+    }
     if MOUNTS.read().unwrap().is_empty() {
         refresh_mounts();
     }
     mount_of(&MOUNTS.read().unwrap(), path).is_some_and(|m| !m.local)
+}
+
+/// Whether `path` is the root of a mount (`/Volumes/X`, a hidden system volume), from the cached mount table.
+pub fn is_mount_point(path: &Path) -> bool {
+    if MOUNTS.read().unwrap().is_empty() {
+        refresh_mounts();
+    }
+    MOUNTS.read().unwrap().iter().any(|m| m.path == path)
 }
 
 /// Free bytes on the mount holding `path`; `None` when that mount's free space is unknown.
@@ -71,6 +82,9 @@ fn free_space_of(mounts: &[Mount], path: &Path) -> Option<u64> {
 /// Free bytes on the mount holding `path`, from the whole cached mount table, hidden mounts included; `None`
 /// when unknown or before the first read (it never reads the kernel, so it is safe on the UI thread).
 pub fn free_space_at(path: &Path) -> Option<u64> {
+    if super::is_virtual(path) {
+        return None;
+    }
     free_space_of(&MOUNTS.read().unwrap(), path)
 }
 
@@ -220,6 +234,8 @@ mod tests {
         assert_eq!(free_space_of(&table, Path::new("/Volumes/X/a/b")), Some(5), "the volume, not root");
         assert_eq!(free_space_of(&table, Path::new("/Volumes/XY")), Some(100), "a longer name is not /Volumes/X");
         assert_eq!(free_space_of(&table, Path::new("/Volumes/Y/a")), None, "unknown stays unknown, never root's");
+        let remote = super::super::virtual_path("me@host:22", Path::new("/srv"));
+        assert_eq!(free_space_at(&remote), None, "a server folder is not on the startup disk");
     }
 
     #[test]
@@ -239,11 +255,13 @@ mod tests {
 
         use_fixed_mounts(Some(fixed.clone()));
         let fixed_view = (mounts(), is_network_path(Path::new("/demo/share/a")), is_network_path(Path::new("/Users")));
+        let mount_points = ["/demo/share", "/demo/hidden", "/demo/share/a"].map(|p| is_mount_point(Path::new(p)));
         use_fixed_mounts(None);
 
         assert_eq!(fixed_view.0, fixed[..2], "only the fixed visible mounts, no kernel ones");
         assert!(fixed_view.1, "a path on the fixed share is a network path");
         assert!(!fixed_view.2);
+        assert_eq!(mount_points, [true, true, false], "hidden mounts count, a folder below one does not");
         assert!(refresh_mounts().iter().all(|m| !m.path.starts_with("/demo")), "reset reads the kernel again");
     }
 }

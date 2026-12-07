@@ -293,5 +293,5 @@ fn publish(staged: &Path, dir: &Path, name: &std::ffi::OsStr) -> Result<PathBuf,
 
 /// Hidden temp name next to the destination; the prefix marks it as Wayfold scratch.
 fn temp_path(dir: &Path) -> PathBuf {
-    dir.join(format!(".wayfold-tmp-{}", crate::ops::next_id()))
+    dir.join(format!("{}{}", crate::ops::journal::TEMP_PREFIX, crate::ops::next_id()))
 }

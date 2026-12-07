@@ -86,6 +86,12 @@ pub fn preview() -> &'static Pool {
     P.get_or_init(|| Pool::new("wp-preview", 2))
 }
 
+/// `git status` runs (NW-07): one may hold a thread up to its 10 s timeout, never a listing's.
+pub fn git() -> &'static Pool {
+    static P: OnceLock<Pool> = OnceLock::new();
+    P.get_or_init(|| Pool::new("wp-git", 2))
+}
+
 /// Terminal foreground samples (agent poll). A sample may hang on a stalled share holding the
 /// agent's cwd or executable; this pool keeps that from holding up `wp-net` listings.
 pub fn proc() -> &'static Pool {
@@ -122,5 +128,12 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         pool.execute(move || tx.send(AUTORELEASED.with_borrow(|weak| weak.as_ref().unwrap().load().is_none())).unwrap());
         assert!(rx.recv().unwrap(), "the job's autoreleased object is gone");
+    }
+
+    #[test]
+    fn virtual_paths_count_as_network_and_run_on_the_remote_pool() {
+        let path = crate::fs::virtual_path("pool-test", std::path::Path::new("/home/a b"));
+        assert!(crate::fs::is_network_path(&path));
+        assert!(std::ptr::eq(for_path(&path), remote()));
     }
 }

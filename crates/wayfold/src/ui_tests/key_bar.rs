@@ -85,7 +85,9 @@ fn rd09_each_key_dispatches_its_action_and_shows_its_state(cx: &mut TestAppConte
     assert_eq!(ws.read_with(cx, |w, _| w.panes[w.active_pane].tabs.len()), 2, "a new tab in the active pane");
 
     click(&ws, cx, "key-new-folder");
-    settle_until(&ws, cx, "new folder created", |cx| dialog_open(cx) && names(&ws, cx).contains(&"untitled folder".to_string()));
+    assert!(dialog_open(cx), "the New Folder dialog opened");
+    cx.simulate_keystrokes("enter");
+    settle_until(&ws, cx, "new folder created", |cx| names(&ws, cx).contains(&"untitled folder".to_string()));
 }
 
 #[gpui_kit::test]

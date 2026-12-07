@@ -6,16 +6,19 @@
 
 use super::harness::{Env, keys, open, settle, settle_until};
 use super::settings_tabs::saved_settings_match;
-use super::terminal_agent::has_label;
+use super::terminal_agent::{FakeAgent, has_label, tick, tick_until};
 use crate::app::settings_model::Settings;
-use crate::terminal_view::{TerminalPanel, app_terminal_font, cell_width, register_bundled_fonts, shape_row, terminal_font};
+use crate::terminal_view::{
+    FOLDER_SYNC_ABOUT, FOLDER_SYNC_NEW_SESSION, TerminalPanel, app_terminal_font, cell_width, register_bundled_fonts, shape_row,
+    terminal_font, test_pty,
+};
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{Entity, Focusable as _, Hsla, SharedString, TestAppContext, VisualTestContext, px, rgb};
 use std::path::{Path, PathBuf};
-use wayfold_core::terminal::{CellStyle, FollowMode, PromptState, SnapshotCell};
+use wayfold_core::terminal::{CellStyle, FollowMode, ForegroundProcess, PromptState, SnapshotCell};
 
 /// Opens the workspace on `env.work()` with the terminal shown and `mode` chosen in the dropdown.
 pub(super) fn open_terminal<'a>(
@@ -151,6 +154,48 @@ fn u10_follow_browser_cds_at_idle_prompt_and_queues_while_busy(cx: &mut TestAppC
     wait_for_shell_cwd(&ws, &panel, cx, &b.join("c"));
     settle(&ws, cx);
     assert_eq!(location(&ws, cx), b);
+    assert_eq!(injected_cds(&panel, cx), 2);
+    close_terminal(&panel, cx);
+}
+
+/// T-376: `q` quits a pager without Enter. The pager read it, but it kept the line dirty, so every
+/// cd and "Sync now" waited for an Enter the user never gave. A key typed at the prompt still
+/// holds the cd back, and the header says how to go on.
+#[gpui_kit::test]
+fn t376_keys_a_program_read_do_not_block_sync_but_typed_text_does(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (a, b) = (env.work().join("a"), env.work().join("b"));
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    // Stands in for less: reads one key in non-canonical mode.
+    std::fs::write(env.work().join("pager"), "stty -icanon -echo; echo ready; dd bs=1 count=1 2>/dev/null; stty icanon echo\n").unwrap();
+    let (ws, panel, cx) = open_terminal(cx, &env, "Independent");
+
+    keys(&ws, cx, "s h space p a g e r enter");
+    settle_until(&ws, cx, "pager reads keys", |cx| {
+        panel.read_with(cx, |p, _| {
+            p.active_follow().unwrap().prompt_state() == PromptState::Busy && p.active_text().lines().any(|line| line == "ready")
+        })
+    });
+    keys(&ws, cx, "q");
+    settle_until(&ws, cx, "prompt after the pager", |cx| {
+        panel.read_with(cx, |p, _| p.active_follow().unwrap().prompt_state() == PromptState::Idle)
+    });
+    panel.update(cx, |p, cx| p.sync_now(a.clone(), cx));
+    wait_for_shell_cwd(&ws, &panel, cx, &a);
+    assert_eq!(injected_cds(&panel, cx), 1);
+
+    settle_until(&ws, cx, "idle prompt in a", |cx| {
+        panel.read_with(cx, |p, _| p.active_follow().unwrap().prompt_state() == PromptState::Idle)
+    });
+    keys(&ws, cx, "l s");
+    panel.update(cx, |p, cx| p.sync_now(b.clone(), cx));
+    settle(&ws, cx);
+    let status = panel.read_with(cx, |p, _| p.header_status());
+    assert_eq!(status, format!("Waiting to cd {}: run or clear the typed command (Ctrl-C)", b.display()));
+    assert_eq!(injected_cds(&panel, cx), 1, "never appended to typed text");
+    keys(&ws, cx, "ctrl-c");
+    wait_for_shell_cwd(&ws, &panel, cx, &b);
     assert_eq!(injected_cds(&panel, cx), 2);
     close_terminal(&panel, cx);
 }
@@ -336,6 +381,7 @@ fn new_synced_session_keeps_the_pref_on_when_it_was_already_on(cx: &mut TestAppC
     cx.dispatch_action(crate::app::actions::ToggleShellIntegration);
     settle(&ws, cx);
     assert!(cx.read(|cx| cx.global::<Settings>().shell_integration));
+    assert_eq!(chip_tooltip(cx).as_deref(), Some(FOLDER_SYNC_NEW_SESSION), "T369-D2: only a new session is left to do");
 
     cx.update(|window, cx| window.click("terminal-enable-sync", cx));
     let work = env.work();
@@ -343,6 +389,186 @@ fn new_synced_session_keeps_the_pref_on_when_it_was_already_on(cx: &mut TestAppC
         panel.read_with(cx, |p, _| p.active_follow().is_some_and(|f| f.prompt_state() == PromptState::Idle && f.cwd() == Some(&work)))
     });
     assert!(cx.read(|cx| cx.global::<Settings>().shell_integration), "the click turned the pref off again");
+    close_terminal(&panel, cx);
+}
+
+fn chip_tooltip(cx: &mut VisualTestContext) -> Option<String> {
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.find("terminal-enable-sync").description().map(str::to_owned)
+    })
+}
+
+/// T-369 R1/R3: while sync is off the chip says so and explains itself; seeing or hovering it
+/// turns nothing on, starts no session and types nothing (only its click is consent).
+#[gpui_kit::test]
+fn folder_sync_chip_explains_itself_and_hovering_turns_nothing_on(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    // SAFETY: serialized by the Env lock, as in `open_terminal`.
+    unsafe {
+        std::env::set_var("SHELL", "/bin/zsh");
+        std::env::remove_var("ZDOTDIR");
+    }
+    let (ws, cx) = open(cx, &env);
+    ws.update_in(cx, |w, window, cx| w.toggle_terminal(window, cx));
+    let panel = ws.read_with(cx, |w, _| w.terminal.clone().expect("terminal panel"));
+    settle_until(&ws, cx, "a shell without integration", |cx| panel.read_with(cx, |p, _| p.active_follow().is_some()));
+
+    assert_eq!(chip_tooltip(cx).as_deref(), Some(FOLDER_SYNC_ABOUT));
+    assert!(header_offers(cx, "Turn on folder sync"), "the chip's name says what a click does");
+    test_pty::WRITES.lock().unwrap().clear();
+    cx.update(|window, cx| window.hover("terminal-enable-sync", cx));
+    settle(&ws, cx);
+
+    assert!(!cx.read(|cx| cx.global::<Settings>().shell_integration), "hovering turned sync on");
+    panel.read_with(cx, |p, _| {
+        assert_eq!(p.session_count(), 1, "hovering started a session");
+        assert_eq!(p.active_follow().and_then(|f| f.queued()), None);
+    });
+    assert_nothing_written();
+    close_terminal(&panel, cx);
+}
+
+/// T-369: the workspace with a terminal whose shell runs without integration, in `env.work()`
+/// with the folders `sub` and `sub/other`.
+fn open_unsynced_terminal<'a>(
+    cx: &'a mut TestAppContext,
+    env: &Env,
+    tip_shown: bool,
+) -> (Entity<Workspace>, Entity<TerminalPanel>, &'a mut VisualTestContext) {
+    std::fs::create_dir_all(env.work().join("sub/other")).unwrap();
+    // SAFETY: serialized by the Env lock, as in `open_terminal`.
+    unsafe {
+        std::env::set_var("SHELL", "/bin/zsh");
+        std::env::remove_var("ZDOTDIR");
+    }
+    let (ws, cx) = open(cx, env);
+    ws.update_in(cx, |w, window, cx| {
+        cx.global_mut::<Settings>().sync_tip_shown = tip_shown;
+        w.toggle_terminal(window, cx);
+    });
+    let panel = ws.read_with(cx, |w, _| w.terminal.clone().expect("terminal panel"));
+    settle_until(&ws, cx, "a shell without integration", |cx| panel.read_with(cx, |p, _| p.active_follow().is_some()));
+    (ws, panel, cx)
+}
+
+/// From the shell in `target`'s parent, types `cd <name>` and `pwd` (names of letters only) and
+/// waits for the shell to print `target`, so the next poll samples the shell there.
+fn cd_in_shell(ws: &Entity<Workspace>, panel: &Entity<TerminalPanel>, cx: &mut VisualTestContext, target: &Path) {
+    let name = target.file_name().unwrap().to_str().unwrap();
+    let letters: Vec<String> = name.chars().map(String::from).collect();
+    keys(ws, cx, &format!("c d space {} enter p w d enter", letters.join(" ")));
+    let shown = target.display().to_string();
+    settle_until(ws, cx, &format!("the shell in {shown}"), |cx| {
+        panel.read_with(cx, |p, _| p.active_text().lines().any(|l| l.trim_end() == shown))
+    });
+}
+
+fn notifications(cx: &mut VisualTestContext) -> usize {
+    cx.update(|window, cx| window.notifications(cx).len())
+}
+
+/// Nothing reached the PTY since `test_pty::WRITES` was last cleared.
+fn assert_nothing_written() {
+    // Cloned first: a failing assert must not poison the lock for the other tests.
+    let writes = test_pty::WRITES.lock().unwrap().clone();
+    assert_eq!(writes, Vec::<Vec<u8>>::new(), "the panel typed into the shell");
+}
+
+/// T-369 R2/R3: the first `cd` away from the browser shows the tip once and marks it shown; a later
+/// `cd` shows nothing. Sync stays off and the panel types nothing into the shell.
+#[gpui_kit::test]
+fn sync_tip_shows_once_after_the_first_cd_that_leaves_the_browser(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, panel, cx) = open_unsynced_terminal(cx, &env, false);
+    assert_eq!(notifications(cx), 0);
+
+    cd_in_shell(&ws, &panel, cx, &env.work().join("sub"));
+    tick_until(&ws, cx, "the sync tip", |cx| notifications(cx) == 1);
+    saved_settings_match(&ws, cx, |s| s.sync_tip_shown);
+
+    // The tip does not hide by itself, so a second one would be counted.
+    cd_in_shell(&ws, &panel, cx, &env.work().join("sub/other"));
+    test_pty::WRITES.lock().unwrap().clear();
+    tick(&ws, cx);
+    tick(&ws, cx);
+    assert_eq!(notifications(cx), 1, "the tip shows only once");
+    assert!(!cx.read(|cx| cx.global::<Settings>().shell_integration), "the tip turned sync on");
+    panel.read_with(cx, |p, _| {
+        assert_eq!(p.session_count(), 1);
+        assert_eq!(p.active_follow().and_then(|f| f.queued()), None);
+    });
+    assert_nothing_written();
+    close_terminal(&panel, cx);
+}
+
+#[gpui_kit::test]
+fn sync_tip_never_shows_again_once_shown(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, panel, cx) = open_unsynced_terminal(cx, &env, true);
+    cd_in_shell(&ws, &panel, cx, &env.work().join("sub"));
+    tick(&ws, cx);
+    tick(&ws, cx);
+    assert_eq!(notifications(cx), 0);
+    close_terminal(&panel, cx);
+}
+
+/// A `cd` into the folder the browser shows leaves nothing behind: no tip.
+#[gpui_kit::test]
+fn sync_tip_never_shows_for_a_cd_into_the_browser_folder(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, panel, cx) = open_unsynced_terminal(cx, &env, false);
+    let sub = env.work().join("sub");
+    ws.update(cx, |w, cx| w.navigate(sub.clone(), cx));
+    settle(&ws, cx);
+    cd_in_shell(&ws, &panel, cx, &sub);
+    tick(&ws, cx);
+    tick(&ws, cx);
+    assert_eq!(notifications(cx), 0);
+    close_terminal(&panel, cx);
+}
+
+/// R6: an agent in front reports its own folder, not a user `cd`.
+#[gpui_kit::test]
+fn sync_tip_never_shows_while_an_agent_holds_the_session(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, panel, cx) = open_unsynced_terminal(cx, &env, false);
+    // The browser stays put, so a tip would not be hidden by the agent-folder jump.
+    cx.update(|_, cx| cx.global_mut::<Settings>().open_agent_folder = false);
+    // The shell's own sample first, so the watcher has its baseline in the browser folder.
+    tick(&ws, cx);
+    let _agent = FakeAgent::new(Some(ForegroundProcess { pid: 4242, name: "claude".into(), cwd: Some(env.work().join("sub")) }));
+    tick(&ws, cx);
+    tick(&ws, cx);
+    assert_eq!(notifications(cx), 0);
+    close_terminal(&panel, cx);
+}
+
+/// R5: with folder sync on, the tip still shows in Independent mode (pointing at the mode menu).
+#[gpui_kit::test]
+fn sync_tip_shows_while_folder_sync_is_on_in_independent_mode(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    std::fs::create_dir(env.work().join("sub")).unwrap();
+    let (ws, panel, cx) = open_terminal(cx, &env, "Independent");
+    cd_in_shell(&ws, &panel, cx, &env.work().join("sub"));
+    tick_until(&ws, cx, "the sync tip", |cx| notifications(cx) == 1);
+    tick(&ws, cx);
+    assert_eq!(notifications(cx), 1);
+    assert!(cx.read(|cx| cx.global::<Settings>().sync_tip_shown));
+    close_terminal(&panel, cx);
+}
+
+/// R5: a mode other than Independent never shows the tip.
+#[gpui_kit::test]
+fn sync_tip_never_shows_when_the_mode_is_not_independent(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    std::fs::create_dir(env.work().join("sub")).unwrap();
+    let (ws, panel, cx) = open_terminal(cx, &env, "Follow browser");
+    cd_in_shell(&ws, &panel, cx, &env.work().join("sub"));
+    tick(&ws, cx);
+    tick(&ws, cx);
+    assert_eq!(notifications(cx), 0);
+    assert!(!cx.read(|cx| cx.global::<Settings>().sync_tip_shown));
     close_terminal(&panel, cx);
 }
 
@@ -604,12 +830,12 @@ fn t288_tab_and_shift_tab_reach_the_shell_and_focus_stays_in_the_terminal(cx: &m
     let (ws, panel, cx) = open_terminal(cx, &env, "Independent");
     let terminal_focused = |cx: &mut VisualTestContext| cx.update(|window, cx| panel.focus_handle(cx).is_focused(window));
     assert!(terminal_focused(cx), "the terminal has focus after opening");
-    crate::terminal_view::test_pty::WRITES.lock().unwrap().clear();
+    test_pty::WRITES.lock().unwrap().clear();
 
     keys(&ws, cx, "tab shift-tab");
 
     // Cloned first: a failing assert must not poison the lock for the other tests.
-    let writes = crate::terminal_view::test_pty::WRITES.lock().unwrap().clone();
+    let writes = test_pty::WRITES.lock().unwrap().clone();
     assert_eq!(writes, vec![b"\t".to_vec(), b"\x1b[Z".to_vec()]);
     assert!(terminal_focused(cx), "focus stays in the terminal");
     close_terminal(&panel, cx);

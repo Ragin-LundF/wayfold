@@ -4,17 +4,19 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use super::{TerminalPanel, TerminalPanelEvent};
+use super::{TerminalPanel, TerminalPanelEvent, TerminalTab};
 use crate::app::settings_model::Settings;
-use crate::ui::browser::icon;
+use crate::ui::browser::{SpinningIcon, icon};
 use crate::ui::theme::{NARROW_W, Palette, STATUS_H, palette};
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use wayfold_core::changes::AgentSession;
 use wayfold_core::pool;
 use wayfold_core::terminal::{
-    AgentActivity, AgentSample, AgentState, AgentStatus, BlockedKind, ForegroundProcess, ForegroundQuery, same_dir,
+    AgentActivity, AgentSample, AgentState, AgentStatus, BlockedKind, FollowMode, ForegroundProcess, ForegroundQuery, INTEGRATION_OFF,
+    Integration, same_dir,
 };
 
 /// A session is sampled at least this often, and again soon after output (spec 08 NFR).
@@ -25,8 +27,6 @@ const MIN_GAP: Duration = Duration::from_millis(250);
 const MSG_CHARS: usize = 120;
 /// The folder chip keeps this many characters of the path's end, so it fits its 320 px.
 const CHIP_PATH_CHARS: usize = 36;
-/// One spinner turn (T4 "Reduced motion"); GPUI shows a static frame when the user reduces motion.
-const SPIN: Duration = Duration::from_millis(1200);
 /// No agent jump while the user moved the bound pane this recently (T4 design: 5 seconds).
 pub(crate) const AGENT_JUMP_GRACE: Duration = Duration::from_secs(5);
 pub(crate) const NOT_WHILE_AGENT: &str = "Not available while an agent runs";
@@ -210,25 +210,6 @@ pub(crate) fn state_icon(look: &AgentLook, color: Option<Hsla>) -> AnyElement {
     icon.into_any_element()
 }
 
-/// The spinner turns in the scene, so it never re-renders the view that draws it (a per-frame
-/// `with_animation` would redraw the whole panel or Workspace). `Icon` takes no timed transformation.
-#[derive(IntoElement)]
-struct SpinningIcon {
-    name: &'static str,
-    color: Option<Hsla>,
-}
-
-impl RenderOnce for SpinningIcon {
-    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
-        svg()
-            .path(format!("icons/{}.svg", self.name))
-            .flex_shrink_0()
-            .size(px(14.))
-            .text_color(self.color.unwrap_or(window.text_style().color))
-            .with_timed_transformation(TimedTransformation::rotation(SPIN, Transformation::default()))
-    }
-}
-
 /// An 8 px filled circle; the app has no filled-dot icon.
 const DOT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><circle cx="4" cy="4" r="4"/></svg>"#;
 /// One pulse of the working dot, there and back (the prototype's 1.2 s).
@@ -326,6 +307,15 @@ impl TerminalPanel {
         };
         let started = tab.agent.update(sample, now);
         let agent_cwd = tab.agent.state().and_then(|state| state.cwd.clone());
+        // The folder comes from the process (`AgentState::cwd`), never from an OSC 7501 text.
+        let session = tab
+            .agent
+            .state()
+            .and_then(|state| Some(AgentSession { agent: state.name, cwd: state.cwd.clone()?, active: state.status.is_active() }));
+        if session != tab.agent_session {
+            tab.agent_session.clone_from(&session);
+            cx.emit(TerminalPanelEvent::AgentSession { session: id, agent: session });
+        }
         // Against the last sample's row, so the time alone (`Working · quiet N min`) redraws too.
         let row = tab.agent.state().map(|state| agent_row(state, now));
         if row != tab.agent_row {
@@ -342,6 +332,29 @@ impl TerminalPanel {
         {
             self.jump_to_agent_folder(cwd, now, cx);
         }
+        if active {
+            self.watch_for_cd(foreground.as_ref(), cx);
+        }
+    }
+
+    /// T-369 R2/R5: the first `cd` that leaves the browser behind while the terminal is in
+    /// Independent mode (folder sync off, or on but not following) asks the Workspace for the
+    /// one-time tip. It only reads the poll's sample: nothing goes to the PTY.
+    fn watch_for_cd(&mut self, foreground: Option<&ForegroundProcess>, cx: &mut Context<Self>) {
+        if cx.global::<Settings>().sync_tip_shown {
+            return;
+        }
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let integration_on = matches!(tab.session.integration(), Integration::Supported(_));
+        let sync_off = matches!(tab.session.integration(), Integration::Unsupported(reason) if reason == INTEGRATION_OFF);
+        let may_tip = (integration_on || sync_off) && tab.follow.mode() == FollowMode::Independent;
+        // Only the shell itself in front reports a `cd`; an agent's folder is not the user's (R6).
+        // The agent check is implied by the pid check; it stays as R6's explicit statement.
+        let shell_cwd = foreground.filter(|fg| Some(fg.pid) == tab.session.shell_pid()).and_then(|fg| fg.cwd.as_deref());
+        let Some(cwd) = shell_cwd.filter(|_| may_tip && tab.agent.state().is_none()) else { return };
+        if tab.cd_watch.observe(cwd, &self.browser_path) {
+            cx.emit(TerminalPanelEvent::SyncTip { integration_on });
+        }
     }
 
     /// R4: a new agent's folder opens once in the bound pane, through the chip's event, so it is an
@@ -353,6 +366,18 @@ impl TerminalPanel {
         }
         self.agent_jump = Some(cwd.clone());
         cx.emit(TerminalPanelEvent::AgentFolder(cwd));
+    }
+
+    /// A closed session's agent window closes with it.
+    pub(super) fn end_agent_session(tab: &TerminalTab, cx: &mut Context<Self>) {
+        if tab.agent_session.is_some() {
+            cx.emit(TerminalPanelEvent::AgentSession { session: tab.id, agent: None });
+        }
+    }
+
+    /// Each session's agent as last sent with `AgentSession`, for a Workspace that starts tracking.
+    pub(crate) fn agent_sessions(&self) -> Vec<(u64, AgentSession)> {
+        self.tabs.iter().filter_map(|tab| Some((tab.id, tab.agent_session.clone()?))).collect()
     }
 
     /// Tells the Workspace when the key-bar badge changes; it shows it while the panel is hidden.
@@ -396,6 +421,14 @@ impl TerminalPanel {
                 .accessibility_label(format!("Show agent folder in the browser: {full}"))
                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(TerminalPanelEvent::ShowFolder(folder.clone()))))
         });
+        let changes = Button::new("terminal-agent-changes")
+            .ghost()
+            .small()
+            .icon(icon("file-diff"))
+            .when(chip, |b| b.label("Changes…"))
+            .tooltip("Files changed while an agent ran in its folder")
+            .accessibility_label("Agent changes…")
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(TerminalPanelEvent::ShowAgentChanges)));
         let task = row.task.clone().map(|task| {
             let tip = SharedString::from(task.clone());
             div()
@@ -412,6 +445,7 @@ impl TerminalPanel {
             .when(name, |line| line.child(div().flex_none().font_weight(FontWeight::BOLD).child(row.name)))
             .children(task)
             .child(div().flex_1())
+            .child(changes)
             .children(folder_chip)
             // The pill's icon stays still: the dot is the card's one motion.
             .child(h_flex().flex_none().gap_1().text_color(tone).child(icon(row.look.icon).size(px(14.))).child(row.look.pill.clone()));

@@ -8,12 +8,19 @@ use gpui_kit::{
     AppContext as _, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ScrollDelta, ScrollEvent, TestAppContext,
     VisualTestContext, WindowOptions, point, px,
 };
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// HOME and WAYFOLD_DATA_DIR are process-wide: every UI test holds this lock for its whole run.
 static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// The app this test thread opened; `Env` closes its windows when the test ends.
+    static OPENED_APP: RefCell<Option<TestAppContext>> = const { RefCell::new(None) };
+}
 
 /// Temp dir with `home/`, `data/` and `work/`; HOME and the data dir point into it.
 pub struct Env {
@@ -43,7 +50,9 @@ impl Env {
         wayfold_core::platform::clipboard::use_test_pasteboard(Some(&format!("wayfold-test {}", root.display())));
         wayfold_core::platform::use_test_connect(true);
         wayfold_core::platform::use_test_eject(true);
+        wayfold_core::platform::keychain::use_test_keychain(true);
         wayfold_core::platform::use_test_fda(true);
+        wayfold_core::platform::admin::use_test_admin(true);
         // Granted, so permission errors in other tests stay plain errors; the FDA tests script it off.
         wayfold_core::platform::script_test_fda(true, None);
         Self { _tmp: tmp, root, _guard: guard }
@@ -56,14 +65,32 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
+        close_opened_windows();
         wayfold_core::fs::set_size_base(wayfold_core::fs::SizeBase::Decimal);
         wayfold_core::ops::use_test_trash(None);
         wayfold_core::platform::clipboard::use_test_pasteboard(None);
         wayfold_core::platform::use_test_connect(false);
         wayfold_core::platform::use_test_eject(false);
         wayfold_core::platform::use_test_fda(false);
+        wayfold_core::platform::admin::use_test_admin(false);
         crate::ui::network::clear_test_discovery();
     }
+}
+
+/// GPUI's test teardown never drops the App (`quit` does nothing on the test platform), so each
+/// window would outlive its test: the folder watcher thread and any transfer worker held by a
+/// conflict or pause, which blocks a thread of the shared local pool. Closing the windows drops the
+/// Workspaces, and with them the watchers and the transfers' event receivers, so the workers stop.
+fn close_opened_windows() {
+    let Some(mut cx) = OPENED_APP.take() else { return };
+    // shortcut: a failing test keeps its windows; cleaning up while unwinding could panic again and abort the run.
+    if std::thread::panicking() {
+        return;
+    }
+    for window in cx.windows() {
+        let _ = cx.update_window(window, |_, window, _| window.remove_window());
+    }
+    cx.run_until_parked();
 }
 
 /// Opens the real Workspace (with keymap and Root, as in `main`) and shows `env.work()`.
@@ -93,6 +120,7 @@ pub fn start_with(cx: &mut TestAppContext, start: Start) -> (Entity<Workspace>, 
         seed_saved
     });
     cx.disable_accessibility();
+    OPENED_APP.set(Some(cx.clone()));
     // Listing runs on real worker threads, so the scheduler may park while waiting for them.
     cx.executor().allow_parking();
     let (handle, ws) = cx
@@ -108,6 +136,13 @@ pub fn start_with(cx: &mut TestAppContext, start: Start) -> (Entity<Workspace>, 
 pub fn settle(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
     let location = ws.read_with(cx, |w, _| w.tab().location.clone());
     settle_until(ws, cx, &format!("listing of {}", location.display()), |_| true);
+}
+
+/// Deactivates and activates the window again, then settles.
+pub fn activate(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    cx.deactivate_window();
+    cx.update(|window, _| window.activate_window());
+    settle(ws, cx);
 }
 
 /// Settles until the listing has finished and `done` holds (max 5 s of real time); ops like
@@ -126,8 +161,31 @@ pub fn settle_until(ws: &Entity<Workspace>, cx: &mut VisualTestContext, what: &s
     }
 }
 
+/// How often `view` asked to re-render while `frames` frames of 16 ms went by.
+pub fn redraws_over_frames<T: 'static>(view: &Entity<T>, cx: &mut VisualTestContext, frames: usize) -> usize {
+    let count = Rc::new(Cell::new(0));
+    let counter = count.clone();
+    let _observer = cx.update(|_, cx| cx.observe(view, move |_, _| counter.set(counter.get() + 1)));
+    for _ in 0..frames {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        });
+    }
+    count.get()
+}
+
 pub fn dialog_open(cx: &mut VisualTestContext) -> bool {
     cx.update(|window, cx| window.has_active_dialog(cx))
+}
+
+/// The note under the name dialog's field saying why the typed name is refused.
+pub fn name_problem(cx: &mut VisualTestContext) -> Option<String> {
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.try_find("name-problem").and_then(|note| note.label().map(str::to_owned))
+    })
 }
 
 /// Sends GPUI keystrokes (layout independent), then settles.
@@ -164,15 +222,17 @@ pub fn set_ui_size(cx: &mut VisualTestContext, size: UiSize) {
 
 /// Scrolls the Settings body (360 pt high) down until the control `id` is visible, so tests can click it.
 pub fn scroll_settings_to(cx: &mut VisualTestContext, id: &'static str) {
+    scroll_to(cx, "settings-body", id);
+}
+
+/// Scrolls the element with the debug selector `body` down until the control `id` can be clicked: its
+/// centre lies inside `body` (a control cut off at the bottom edge counts as visible, yet a click misses it).
+pub fn scroll_to(cx: &mut VisualTestContext, body: &'static str, id: &'static str) {
     for _ in 0..30 {
-        let shown = cx.update(|window, cx| {
-            window.render_frame(cx);
-            window.find(id).visible()
-        });
-        if shown {
+        if in_view(cx, body, id) {
             return;
         }
-        let body = cx.debug_bounds("settings-body").expect("the Settings dialog is open");
+        let body = cx.debug_bounds(body).unwrap_or_else(|| panic!("{body} is not drawn"));
         cx.simulate_event(ScrollEvent {
             position: body.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(-60.))),
@@ -180,6 +240,16 @@ pub fn scroll_settings_to(cx: &mut VisualTestContext, id: &'static str) {
         });
     }
     panic!("{id} never scrolled into view");
+}
+
+/// True when the control `id` can be clicked inside the scrolled element with the debug selector `body`.
+pub fn in_view(cx: &mut VisualTestContext, body: &'static str, id: &'static str) -> bool {
+    let control = cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.find(id)
+    });
+    let body = cx.debug_bounds(body).unwrap_or_else(|| panic!("{body} is not drawn"));
+    control.visible() && body.contains(&control.bounds().center())
 }
 
 pub fn menu_item(cx: &mut VisualTestContext, label: &str) -> Option<ElementSnapshot> {

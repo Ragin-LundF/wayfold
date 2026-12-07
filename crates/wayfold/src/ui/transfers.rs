@@ -5,22 +5,24 @@ use crate::terminal_view::StatusBadge;
 use crate::ui::browser::icon;
 use crate::ui::theme::{PANE_HEADER_H, Palette, STATUS_H, palette};
 use crate::ui::workspace::Workspace;
+use gpui_kit::base::Progress as BaseProgress;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::progress::Progress;
-use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use wayfold_core::fs::format_size;
+use wayfold_core::fs::{display_path, format_size, is_virtual, same_connection};
 use wayfold_core::ops::{
     self, ConflictAction, ConflictResolution, ItemOutcome, TransferEvent, TransferHandle, TransferMode, TransferRequest, TransferState,
     Verify, VerifyProblem,
 };
+use wayfold_core::platform::admin::AdminOp;
 
 /// The transfer verb shown in the UI.
 pub(crate) fn verb(mode: TransferMode) -> &'static str {
@@ -52,11 +54,28 @@ pub struct TransferView {
     pub verify_override: Option<Verify>,
     pub started: Instant,
     pub handle: Rc<TransferHandle>,
+    /// False for the reverse transfer of an undo: its own undo steps are not recorded (no redo).
+    pub records_undo: bool,
+    /// Whether an item finished, and whether an undo step was recorded (to say a transfer can't be undone).
+    pub done_any: bool,
+    pub undo_recorded: bool,
+    /// Items an undo refused to move back, appended to the final message so it cannot hide them.
+    pub undo_refusals: Option<String>,
 }
 
 impl TransferView {
+    /// Whether it copies to, from or on a server (the remote worker: no undo, Replace or admin retry).
+    fn is_remote(&self) -> bool {
+        self.sources.iter().chain([&self.dest]).any(|p| is_virtual(p))
+    }
+
     fn percent(&self) -> Option<f32> {
         self.totals.map(|(b, _)| if b == 0 { 100. } else { self.bytes_done as f32 / b as f32 * 100. })
+    }
+
+    /// The submitted sources that had failures (whole items, also for a failure deep inside a folder).
+    fn failed_sources(&self) -> Vec<PathBuf> {
+        self.sources.iter().filter(|s| self.failed.iter().any(|f| f.starts_with(s))).cloned().collect()
     }
 
     fn speed_eta(&self) -> Option<String> {
@@ -71,14 +90,24 @@ impl TransferView {
     }
 }
 
+/// The root paths a transfer touches: each item at its destination, and for a move its source too.
+fn transfer_roots(mode: TransferMode, sources: &[PathBuf], dest: &Path) -> Vec<PathBuf> {
+    let source = |s: &PathBuf| (mode == TransferMode::Move).then(|| s.clone());
+    sources.iter().flat_map(|s| s.file_name().map(|name| dest.join(name)).into_iter().chain(source(s))).collect()
+}
+
 impl Workspace {
     /// Retry (F03): resubmit the sources that had failures; existing partial results go
     /// through the normal conflict dialog, nothing is overwritten silently.
     pub fn retry_transfer(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(t) = self.transfers.iter().find(|t| t.id == id) else { return };
-        let retry: Vec<PathBuf> = t.sources.iter().filter(|s| t.failed.iter().any(|f| f.starts_with(s))).cloned().collect();
-        let (mode, dest, verify) = (t.mode, t.dest.clone(), t.verify_override);
-        self.start_verified_transfer(mode, retry, dest, verify, window, cx);
+        let retry = t.failed_sources();
+        let (mode, dest, verify, records_undo) = (t.mode, t.dest.clone(), t.verify_override, t.records_undo);
+        // A Retry of a move-back keeps the items the undo refused in its final message.
+        let refusals = t.undo_refusals.clone();
+        let default_verify = cx.global::<crate::app::settings_model::Settings>().transfer_verify;
+        let request = TransferRequest { mode, sources: retry, dest_dir: dest, verify: verify.unwrap_or(default_verify) };
+        self.submit_transfer(request, verify, records_undo, refusals, window, cx);
     }
 
     /// Keeps the activity card's transfers visible for a moment after the last transfer ended.
@@ -126,19 +155,37 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let default_verify = cx.global::<crate::app::settings_model::Settings>().transfer_verify;
+        let request = TransferRequest { mode, sources, dest_dir: dest, verify: verify.unwrap_or(default_verify) };
+        self.submit_transfer(request, verify, true, None, window, cx);
+    }
+
+    /// Runs `request` through the queue (drawer, conflict dialog, cancel). `verify_override` is kept for
+    /// Retry; `records_undo` is false for the reverse transfer of an undo, and `undo_refusals` are the
+    /// items that undo refused to move back.
+    pub(crate) fn submit_transfer(
+        &mut self,
+        request: TransferRequest,
+        verify_override: Option<Verify>,
+        records_undo: bool,
+        undo_refusals: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (mode, sources, dest) = (request.mode, request.sources.clone(), request.dest_dir.clone());
         if sources.is_empty() {
             return;
+        }
+        let across = |p: &PathBuf| (is_virtual(p) || is_virtual(&dest)) && !same_connection(p, &dest);
+        if mode == TransferMode::Move && sources.iter().any(across) {
+            return self.notify_status(ops::MOVE_ACROSS, cx);
         }
         let label = match sources.as_slice() {
             [one] => one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             many => format!("{} items", many.len()),
         };
-        let handle = Rc::new(ops::start_transfer(TransferRequest {
-            mode,
-            sources: sources.clone(),
-            dest_dir: dest.clone(),
-            verify: verify.unwrap_or(cx.global::<crate::app::settings_model::Settings>().transfer_verify),
-        }));
+        self.note_own_operation(transfer_roots(mode, &sources, &dest));
+        let handle = Rc::new(ops::start_transfer(request));
         self.transfers.push(TransferView {
             id: handle.id.clone(),
             label,
@@ -154,9 +201,13 @@ impl Workspace {
             sources,
             failed: vec![],
             verify: None,
-            verify_override: verify,
+            verify_override,
             started: Instant::now(),
             handle: handle.clone(),
+            records_undo,
+            done_any: false,
+            undo_recorded: false,
+            undo_refusals,
         });
         self.watch_transfer(handle, window, cx);
         cx.notify();
@@ -191,19 +242,35 @@ impl Workspace {
 
     fn apply_transfer_event(&mut self, id: &str, ev: TransferEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) else { return };
+        // The idle time starts when the transfer ends (`transfer_runs_on` holds the connection until then).
+        if t.is_remote() && matches!(ev, TransferEvent::State(s) if s.is_final()) {
+            for path in t.sources.first().into_iter().chain([&t.dest]) {
+                crate::ui::remote::touch(path, cx);
+            }
+        }
         match ev {
             TransferEvent::State(s) => {
                 t.state = s;
                 if s.is_final() {
                     let dest = t.dest.clone();
                     let msg = match s {
+                        // A copy with Replace or Merge, a move to another volume with Replace or Keep both, or a huge copy.
+                        TransferState::Completed if t.records_undo && t.done_any && !t.undo_recorded => {
+                            format!("{} finished; it can't be undone", t.label)
+                        }
                         TransferState::Completed => format!("{} finished", t.label),
                         TransferState::Failed => format!("{} finished with {} error(s)", t.label, t.failed.len()),
                         _ => format!("{} cancelled; sources kept", t.label),
                     };
+                    let msg = match &t.undo_refusals {
+                        Some(refusals) => format!("{msg}; {refusals}"),
+                        None => msg,
+                    };
                     let denied = t.permission_denied;
+                    let admin_retry = if denied { admin_ops(t) } else { vec![] };
                     self.status = Some(msg.into());
                     crate::ui::fda::offer_on_status(self, denied, cx);
+                    self.offer_admin(admin_retry, cx);
                     if self.active_transfer_count() == 0 {
                         self.linger_transfers(cx);
                     }
@@ -220,7 +287,11 @@ impl Workspace {
             TransferEvent::Progress { bytes_done, items_done, current } => {
                 t.bytes_done = bytes_done;
                 t.items_done = items_done;
+                // The item being copied stays WayFold's for its whole copy, however long it takes.
+                let item =
+                    t.sources.iter().find(|s| current.starts_with(s)).map(|s| transfer_roots(t.mode, std::slice::from_ref(s), &t.dest));
                 t.current = Some(current);
+                self.note_own_operation(item.unwrap_or_default());
             }
             TransferEvent::Conflict { source, existing } => {
                 let handle = t.handle.clone();
@@ -228,12 +299,17 @@ impl Workspace {
             }
             TransferEvent::Item(r) => match r.outcome {
                 ItemOutcome::Failed(e) => {
-                    t.permission_denied |= wayfold_core::platform::is_permission_error(&e);
-                    t.errors.push(format!("{}: {e}", r.path.display()));
+                    // Full Disk Access and the administrator retry are about this Mac's disk only.
+                    t.permission_denied |= !t.is_remote() && wayfold_core::platform::is_permission_error(&e);
+                    t.errors.push(format!("{}: {e}", display_path(&r.path)));
                     t.failed.push(r.path.clone());
                 }
-                ItemOutcome::Skipped(why) => t.errors.push(format!("Skipped {}: {why}", r.path.display())),
-                ItemOutcome::Done(_) => {}
+                ItemOutcome::Skipped(why) => t.errors.push(format!("Skipped {}: {why}", display_path(&r.path))),
+                ItemOutcome::Done(to) => {
+                    t.done_any = true;
+                    let source = (t.mode == TransferMode::Move).then_some(r.path);
+                    self.note_own_operation(source.into_iter().chain([to]));
+                }
             },
             TransferEvent::Moved(paths) => {
                 self.clear_moved(&paths);
@@ -244,12 +320,26 @@ impl Workspace {
                 }
             }
             TransferEvent::Undo(u) => {
+                t.undo_recorded = true;
+                let record = t.records_undo;
                 crate::ui::search::refresh_results(self, &crate::ui::search::renamed_pairs(&u), cx);
-                self.record_undo(u, cx);
+                if record {
+                    self.record_undo(u, cx);
+                }
             }
             TransferEvent::Verified(problems) => t.verify = Some(problems),
         }
     }
+}
+
+/// The failed items again, as administrator operations.
+fn admin_ops(t: &TransferView) -> Vec<AdminOp> {
+    let dest_dir = t.dest.clone();
+    let op = |src: PathBuf| match t.mode {
+        TransferMode::Copy => AdminOp::Copy { src, dest_dir: dest_dir.clone() },
+        TransferMode::Move => AdminOp::Move { src, dest_dir: dest_dir.clone() },
+    };
+    t.failed_sources().into_iter().map(op).collect()
 }
 
 /// Conflict: skip, keep both, merge (folder on folder only), replace; "apply to remaining".
@@ -257,7 +347,9 @@ impl Workspace {
 fn open_conflict_dialog(handle: Rc<TransferHandle>, source: PathBuf, existing: PathBuf, window: &mut Window, cx: &mut App) {
     // A link to a folder is not a folder here, as in the worker's merge check.
     let is_folder = |p: &PathBuf| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
-    let folders = is_folder(&source) && is_folder(&existing);
+    // On a server only Skip and Keep both apply (Q8): nothing there is replaced or merged.
+    let remote = is_virtual(&source) || is_virtual(&existing);
+    let folders = !remote && is_folder(&source) && is_folder(&existing);
     let apply_all = Rc::new(Cell::new(false));
     let unanswered = SkipIfUnanswered { handle, answered: Rc::new(Cell::new(false)) };
     window.open_dialog(cx, move |dialog, _, cx| {
@@ -283,9 +375,13 @@ fn open_conflict_dialog(handle: Rc<TransferHandle>, source: PathBuf, existing: P
                 v_flex()
                     .gap_3()
                     .p_2()
-                    .child(div().text_color(p.muted).child(SharedString::from(format!("Source: {}", source.display()))))
-                    .child(div().text_color(p.muted).child(SharedString::from(format!("Existing: {}", existing.display()))))
-                    .child(div().child("Replace moves the existing item to the Trash."))
+                    .child(div().text_color(p.muted).child(SharedString::from(format!("Source: {}", display_path(&source)))))
+                    .child(div().text_color(p.muted).child(SharedString::from(format!("Existing: {}", display_path(&existing)))))
+                    .child(div().child(if remote {
+                        "Items on a server are never replaced: skip it or keep both."
+                    } else {
+                        "Replace moves the existing item to the Trash."
+                    }))
                     .when(folders, |col| col.child(div().child("Merge adds the items to the existing folder; it cannot be undone.")))
                     .child(Checkbox::new("apply-all").label("Apply to remaining conflicts").checked(checked).on_click(
                         move |v, window, _| {
@@ -319,7 +415,9 @@ fn open_conflict_dialog(handle: Rc<TransferHandle>, source: PathBuf, existing: P
                             )),
                         )
                     })
-                    .child(Button::new("replace").danger().label("Replace").on_click(choose(ConflictAction::Replace, h, a, d))),
+                    .when(!remote, |row| {
+                        row.child(Button::new("replace").danger().label("Replace").on_click(choose(ConflictAction::Replace, h, a, d)))
+                    }),
             )
     });
 }
@@ -407,7 +505,7 @@ pub fn render_queue(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElem
                                 .child(div().flex_1().truncate().child(SharedString::from(format!(
                                     "{verb} {} → {}",
                                     t.label,
-                                    t.dest.display()
+                                    display_path(&t.dest)
                                 ))))
                                 .when(running || paused, |d| {
                                     d.children(pause_cancel_buttons("", &t.id, &t.label, &t.handle, paused, false))
@@ -425,7 +523,7 @@ pub fn render_queue(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElem
                         .child(match pct {
                             Some(v) => Progress::new(SharedString::from(format!("prog-{}", t.id))).value(v).into_any_element(),
                             // Indeterminate until totals are known.
-                            None => Progress::new(SharedString::from(format!("prog-{}", t.id))).loading(true).into_any_element(),
+                            None => CountingBar { id: SharedString::from(format!("prog-{}", t.id)) }.into_any_element(),
                         })
                         .child(div().text_xs().text_color(p.muted).child(SharedString::from(detail)))
                         .when_some(t.current.clone().filter(|_| running), |d, c| {
@@ -434,7 +532,7 @@ pub fn render_queue(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElem
                                     .text_xs()
                                     .text_color(p.muted)
                                     .truncate()
-                                    .child(SharedString::from(format!("Current: {}", c.display()))),
+                                    .child(SharedString::from(format!("Current: {}", display_path(&c)))),
                             )
                         })
                         .when_some(t.verify.as_deref(), |d, problems| d.child(verify_report(&t.id, problems, p)))
@@ -465,8 +563,8 @@ fn verify_report(id: &str, problems: &[VerifyProblem], p: crate::ui::theme::Pale
     let color = if problems.is_empty() { p.muted } else { p.danger };
     let lines = problems.iter().take(VERIFY_LINES).enumerate().map(|(i, problem)| {
         let line = SharedString::from(match problem {
-            VerifyProblem::Missing(path) => format!("Missing: {}", path.display()),
-            VerifyProblem::Mismatch(path) => format!("Does not match: {}", path.display()),
+            VerifyProblem::Missing(path) => format!("Missing: {}", display_path(path)),
+            VerifyProblem::Mismatch(path) => format!("Does not match: {}", display_path(path)),
         });
         // The line truncates on screen; its label keeps the full path.
         div()
@@ -558,16 +656,15 @@ impl TransferSummary {
     }
 }
 
-/// The row's state line; the percent is beside the name.
-fn state_text(t: &TransferView) -> String {
-    let progress = match t.totals {
-        Some((b, _)) => format!("{} / {}", format_size(t.bytes_done), format_size(b)),
-        None => "calculating…".into(),
-    };
+/// The row's state line; the percent is beside the name. `None` while the totals are still counted:
+/// the card's loading bar shows that alone (T-379), and a paused or waiting row names only its state.
+fn state_text(t: &TransferView) -> Option<String> {
+    let progress = t.totals.map(|(b, _)| format!("{} / {}", format_size(t.bytes_done), format_size(b)));
+    let state_with_progress = |state: &str| Some(progress.as_ref().map_or_else(|| state.to_owned(), |p| format!("{state} · {p}")));
     match t.state {
-        TransferState::WaitingConflict => format!("Waiting for a conflict answer · {progress}"),
-        TransferState::Paused => format!("Paused · {progress}"),
-        TransferState::Failed => format!("Failed with {} error(s)", t.failed.len()),
+        TransferState::WaitingConflict => state_with_progress("Waiting for a conflict answer"),
+        TransferState::Paused => state_with_progress("Paused"),
+        TransferState::Failed => Some(format!("Failed with {} error(s)", t.failed.len())),
         _ => progress,
     }
 }
@@ -672,8 +769,8 @@ fn transfer_row(t: &TransferView, p: &Palette) -> impl IntoElement {
                 .when_some(percent.filter(|_| !failed), |d, pct| d.child(div().text_xs().text_color(p.muted).child(format!("{pct:.0}%")))),
         )
         .child(match percent {
-            Some(v) => Progress::new(SharedString::from(format!("card-prog-{}", t.id))).value(v),
-            None => Progress::new(SharedString::from(format!("card-prog-{}", t.id))).loading(true),
+            Some(v) => Progress::new(SharedString::from(format!("card-prog-{}", t.id))).value(v).into_any_element(),
+            None => CountingBar { id: SharedString::from(format!("card-prog-{}", t.id)) }.into_any_element(),
         })
         .child(
             h_flex()
@@ -685,12 +782,76 @@ fn transfer_row(t: &TransferView, p: &Palette) -> impl IntoElement {
                         .truncate()
                         .text_xs()
                         .text_color(if failed { p.danger } else { p.muted })
-                        .child(SharedString::from(state_text(t))),
+                        .children(state_text(t).map(SharedString::from)),
                 )
                 .when(!t.state.is_final(), |d| {
                     d.children(pause_cancel_buttons("card-", &t.id, &t.label, &t.handle, t.state == TransferState::Paused, true))
                 }),
         )
+}
+
+/// The counting bar's segment slides from one end of its track to the other and back in this time.
+const COUNTING_PASS: Duration = Duration::from_secs(2);
+
+/// The segment's width snaps to this step: each width is its own svg atlas entry, which GPUI never frees.
+const SEGMENT_STEP: f32 = 12.;
+
+/// T-385: the indeterminate bar (a transfer counting its totals, a scan, a connect), in `Progress`'s
+/// size, colours and accessibility role. `Progress::loading` animates per frame and so re-renders the
+/// view that draws it at display rate; here GPUI slides an svg segment in the scene instead. Under
+/// reduced motion the segment rests in the middle, like `Progress`'s static frame.
+#[derive(IntoElement)]
+pub(crate) struct CountingBar {
+    pub(crate) id: SharedString,
+}
+
+impl RenderOnce for CountingBar {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let token = cx.theme().tokens.progress_bar;
+        let color = token.color;
+        let height = px(8.);
+        let radius = if cx.theme().radius.is_zero() { px(0.) } else { height / 2. };
+        BaseProgress::new(self.id).indeterminate(true).w_full().h(height).rounded(radius).bg(Background::from(token).opacity(0.2)).child(
+            canvas(
+                move |bounds, window, cx| sliding_segment(bounds, color, radius, window, cx),
+                |_, segment, window, cx| {
+                    if let Some(mut segment) = segment {
+                        segment.paint(window, cx);
+                    }
+                },
+            )
+            .size_full(),
+        )
+    }
+}
+
+/// The segment needs the track's width in pixels: a timed translation moves by pixels, and the svg
+/// keeps its own aspect ratio, so its shape is drawn for the measured size.
+fn sliding_segment(track: Bounds<Pixels>, color: Hsla, radius: Pixels, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+    // shortcut: one atlas entry per step of track width remains (about 90 for a 3000 px track, per radius
+    // and display scale), fine for window resizes; a fixed-width segment would end it if bars grow wider.
+    let width = px(((track.size.width.as_f32() * 0.35) / SEGMENT_STEP).round().max(1.) * SEGMENT_STEP);
+    let height = track.size.height;
+    if width > track.size.width || height <= px(0.) {
+        return None;
+    }
+    let rest = (track.size.width - width) / 2.;
+    let shape = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}"><rect width="{w}" height="{h}" rx="{r}"/></svg>"#,
+        w = width.as_f32(),
+        h = height.as_f32(),
+        r = radius.as_f32()
+    );
+    let pass = TimedTransformation::new(COUNTING_PASS)
+        .from(Transformation::translate(point(-rest, px(0.))))
+        .to(Transformation::translate(point(rest, px(0.))))
+        .alternate()
+        .with_easing(Easing::EaseInOut);
+    // GPUI would freeze the pass at its start (the left end); the middle reads as "no value".
+    let pose = if cx.reduce_motion() { Transformation::default().into() } else { pass };
+    let mut segment = svg().data(shape.as_bytes()).w(width).h(height).text_color(color).with_timed_transformation(pose).into_any_element();
+    segment.prepaint_as_root(track.origin + point(rest, px(0.)), track.size.into(), window, cx);
+    Some(segment)
 }
 
 /// The key bar's chip while the sidebar is hidden: a failure or conflict icon, the first live transfer
@@ -733,4 +894,23 @@ pub fn render_activity_chip(w: &Workspace, cx: &mut Context<Workspace>) -> Optio
         .when_some(agent, |b, agent| b.child(div().size(px(8.)).rounded_full().bg(agent.look.tone.color(&p))))
         .on_click(cx.listener(|w, _, window, cx| w.toggle_sidebar(window, cx)));
     Some(chip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TransferMode, transfer_roots};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_copy_touches_each_item_at_its_destination_and_a_move_its_source_too() {
+        let sources = [PathBuf::from("/a/x.txt"), PathBuf::from("/a/dir"), PathBuf::from("/")];
+        let dest = Path::new("/b");
+        assert_eq!(
+            transfer_roots(TransferMode::Copy, &sources, dest),
+            [PathBuf::from("/b/x.txt"), PathBuf::from("/b/dir")],
+            "no name, no root"
+        );
+        let moved = transfer_roots(TransferMode::Move, &sources[..2], dest);
+        assert_eq!(moved, ["/b/x.txt", "/a/x.txt", "/b/dir", "/a/dir"].map(PathBuf::from));
+    }
 }

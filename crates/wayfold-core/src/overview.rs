@@ -104,6 +104,25 @@ pub fn usage(mount: &Mount) -> Option<(f32, String)> {
     Some((used as f32, format!("{} free of {}", format_size(free), format_size(total))))
 }
 
+/// NW-03: the Overview's heading for the local `hour` (0..24): "Good morning, Ada" from 5 to 11,
+/// afternoon from 12 to 17, evening otherwise; without a name, no comma.
+pub fn greeting(hour: u32, first_name: Option<&str>) -> String {
+    let part = match hour {
+        5..=11 => "morning",
+        12..=17 => "afternoon",
+        _ => "evening",
+    };
+    match first_name {
+        Some(name) => format!("Good {part}, {name}"),
+        None => format!("Good {part}"),
+    }
+}
+
+/// The first word of an account's full name; `None` when it has none.
+pub fn first_name(full: &str) -> Option<String> {
+    full.split_whitespace().next().map(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,5 +223,31 @@ mod tests {
         assert_eq!(usage(&mount(None, Some(gb))), None);
         assert_eq!(usage(&mount(Some(gb), None)), None);
         assert_eq!(usage(&mount(Some(0), Some(0))), None, "a volume of size 0 has no share");
+    }
+
+    #[test]
+    fn greeting_follows_the_hour_boundaries() {
+        let part = |hour| greeting(hour, None);
+        for (hour, expected) in [
+            (0, "Good evening"),
+            (4, "Good evening"),
+            (5, "Good morning"),
+            (11, "Good morning"),
+            (12, "Good afternoon"),
+            (17, "Good afternoon"),
+            (18, "Good evening"),
+            (23, "Good evening"),
+        ] {
+            assert_eq!(part(hour), expected, "hour {hour}");
+        }
+        assert_eq!(greeting(9, Some("Ada")), "Good morning, Ada");
+    }
+
+    #[test]
+    fn first_name_is_the_first_word_of_the_full_name() {
+        assert_eq!(first_name("Ada Lovelace").as_deref(), Some("Ada"));
+        assert_eq!(first_name("  Grace ").as_deref(), Some("Grace"));
+        assert_eq!(first_name(""), None);
+        assert_eq!(first_name("   "), None);
     }
 }

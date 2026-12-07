@@ -101,7 +101,8 @@ fn start(dir: &Path) -> Result<(), String> {
 }
 
 /// Loads `<dir>/demo.json` and routes mounts, Trash, pasteboard, connect and eject away from the
-/// user's system. Discovery and the path bar read the installed demo.
+/// user's system; git looks for repositories inside `<dir>` only. Discovery and the path bar read
+/// the installed demo.
 pub(crate) fn install(dir: &Path) -> Result<(), String> {
     let file = dir.join("demo.json");
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -113,6 +114,7 @@ pub(crate) fn install(dir: &Path) -> Result<(), String> {
     platform::clipboard::use_test_pasteboard(Some("wayfold-demo"));
     platform::use_test_connect(true);
     platform::use_test_eject(true);
+    wayfold_core::git::use_ceiling(Some(dir.to_owned()));
     *DEMO.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(Demo { dir: dir.to_owned(), shown_home: demo.shown_home, servers }));
     Ok(())
 }
@@ -121,6 +123,7 @@ pub(crate) fn install(dir: &Path) -> Result<(), String> {
 #[cfg(test)]
 pub(crate) fn uninstall() {
     wayfold_core::fs::use_fixed_mounts(None);
+    wayfold_core::git::use_ceiling(None);
     *DEMO.write().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
@@ -178,15 +181,35 @@ pub(crate) fn discovery_source() -> Option<DiscoverySource> {
 /// `path` as the UI shows it: in demo mode the demo home reads as `shown_home` and the demo volumes
 /// as `/Volumes`, so the real location of the demo folder never shows.
 pub(crate) fn shown_path(path: &Path) -> String {
-    let shown = current().and_then(|demo| {
-        [(demo.dir.join("home"), demo.shown_home.clone()), (demo.dir.join("volumes"), PathBuf::from("/Volumes"))].into_iter().find_map(
-            |(real, shown)| {
-                let rest = path.strip_prefix(real).ok()?;
-                Some(if rest.as_os_str().is_empty() { shown } else { shown.join(rest) })
-            },
-        )
-    });
-    shown.as_deref().unwrap_or(path).display().to_string()
+    shown_location(path).display().to_string()
+}
+
+/// `path` with the demo home and volumes under their shown names (see `shown_path`).
+pub(crate) fn shown_location(path: &Path) -> PathBuf {
+    map_demo_roots(path, true)
+}
+
+/// The real path of a shown one, the reverse of `shown_location`: where a click on a crumb or a
+/// typed shown path leads.
+pub(crate) fn real_location(shown: &Path) -> PathBuf {
+    map_demo_roots(shown, false)
+}
+
+/// Whether `path` lies outside the demo folder in demo mode: the UI neither leads there nor lists it.
+pub(crate) fn is_outside(path: &Path) -> bool {
+    current().is_some_and(|demo| !path.starts_with(&demo.dir))
+}
+
+fn map_demo_roots(path: &Path, to_shown: bool) -> PathBuf {
+    let Some(demo) = current() else { return path.to_path_buf() };
+    [(demo.dir.join("home"), demo.shown_home.clone()), (demo.dir.join("volumes"), PathBuf::from("/Volumes"))]
+        .into_iter()
+        .find_map(|(real, shown)| {
+            let (from, to) = if to_shown { (real, shown) } else { (shown, real) };
+            let rest = path.strip_prefix(from).ok()?;
+            Some(if rest.as_os_str().is_empty() { to } else { to.join(rest) })
+        })
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 /// Runs the actions named in `WAYFOLD_DEMO_OPEN` (comma separated, e.g. `wayfold::ToggleTerminal`) on

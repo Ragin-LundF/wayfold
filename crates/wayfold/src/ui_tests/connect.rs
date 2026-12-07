@@ -169,7 +169,7 @@ fn t8_star_and_remove_work_by_keyboard(cx: &mut TestAppContext) {
 
 #[test]
 fn t8_row_labels_and_last_used_texts() {
-    let e = ServerEntry { url: "smb://nas".into(), name: "nas".into(), last_used: 0, saved: false };
+    let e = ServerEntry { url: "smb://nas".into(), name: "nas".into(), last_used: 0, saved: false, alias: None, connection: None };
     assert_eq!(label_server_row(&e, "today"), "nas, smb://nas, not saved, last used today");
     assert_eq!(label_server_row(&ServerEntry { saved: true, ..e }, "today"), "nas, smb://nas, saved");
     assert_eq!(label_star("nas", false), "Save nas to the sidebar");

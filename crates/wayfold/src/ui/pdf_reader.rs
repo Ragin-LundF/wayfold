@@ -8,14 +8,14 @@ use crate::ui::preview_window::PreviewPanel;
 use crate::ui::theme::palette;
 use crate::ui::workspace::{CancelGuard, Workspace};
 use gpui_kit::*;
-use wayfold_core::fs::Entry;
+use wayfold_core::fs::{Entry, is_virtual};
 use wayfold_core::platform::{PdfDocument, PdfView};
 use wayfold_core::pool::CancelToken;
 
-/// The key of `e` when the panel reads it as a PDF.
+/// The key of `e` when the panel reads it as a PDF; never for a PDF on a server (Q7: download first).
 pub(crate) fn pdf_key(e: &Entry) -> Option<PreviewKey> {
     let is_pdf = e.path.extension().is_some_and(|x| x.eq_ignore_ascii_case("pdf"));
-    (is_pdf && !e.is_dir()).then(|| (e.path.clone(), e.modified))
+    (is_pdf && !e.is_dir() && !is_virtual(&e.path)).then(|| (e.path.clone(), e.modified))
 }
 
 /// What the panel does with its reader for the file under the cursor.
@@ -253,5 +253,7 @@ mod tests {
         assert!(pdf_key(&entry("Report.PDF", false)).is_some());
         assert!(pdf_key(&entry("notes.txt", false)).is_none());
         assert!(pdf_key(&entry("bundle.pdf", true)).is_none(), "a folder named like a PDF");
+        let remote = Entry { path: wayfold_core::fs::virtual_path("me@h:22", std::path::Path::new("/r.pdf")), ..entry("r.pdf", false) };
+        assert!(pdf_key(&remote).is_none(), "a PDF on a server is not read locally");
     }
 }

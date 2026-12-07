@@ -21,7 +21,7 @@ pub struct AllSizes {
 
 impl Workspace {
     pub fn all_sizes_on(&self, folder: &Path) -> bool {
-        self.prefs.folder_views.iter().any(|f| f.path == folder && f.all_sizes)
+        !wayfold_core::fs::is_virtual(folder) && self.prefs.folder_views.iter().any(|f| f.path == folder && f.all_sizes)
     }
 
     pub(crate) fn toggle_all_sizes(&mut self, cx: &mut Context<Self>) {

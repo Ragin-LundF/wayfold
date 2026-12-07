@@ -3,6 +3,7 @@
 //! with generation-based cancellation.
 
 use crate::ui::browser::{format_time, icon, size_text, tag_dots};
+use crate::ui::checksum::offers_checksum;
 use crate::ui::media_player::{MediaBody, MediaPlayer};
 use crate::ui::pdf_reader::pdf_key;
 use crate::ui::theme::{PANE_HEADER_H, palette};
@@ -386,9 +387,21 @@ fn summary_key(w: &Workspace) -> SummaryKey {
     }
 }
 
-/// The permission bits as `ls` shows them, e.g. "rw-r--r--".
-fn permissions_text(mode: u32) -> String {
-    (0..9).map(|i| if mode & (0o400 >> i) == 0 { '-' } else { ['r', 'w', 'x'][i % 3] }).collect()
+/// The permission bits as `ls` shows them, e.g. "rw-r--r--"; setuid, setgid and sticky take the
+/// execute spot of owner, group and others ("rwsr-xr-x", "rw-r--r-T").
+pub(crate) fn permissions_text(mode: u32) -> String {
+    (0..9)
+        .map(|i| {
+            let on = mode & (0o400 >> i) != 0;
+            let special = i % 3 == 2 && mode & (0o4000 >> (i / 3)) != 0;
+            match (on, special) {
+                (true, true) => ['s', 's', 't'][i / 3],
+                (false, true) => ['S', 'S', 'T'][i / 3],
+                (true, false) => ['r', 'w', 'x'][i % 3],
+                (false, false) => '-',
+            }
+        })
+        .collect()
 }
 
 /// Image decode box: the image's room in device pixels, so it stays sharp on Retina.
@@ -446,6 +459,14 @@ fn measure_room(layout: &Rc<Cell<PreviewLayout>>, workspace: EntityId) -> impl F
 
 pub fn render_preview(w: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
     let p = palette(cx);
+    // Q7: a remote item is previewed only after a download; nothing here reads or stats it.
+    if crate::ui::remote::is_remote(w.tab()) {
+        let note = div().id("preview-remote").test_support().role(Role::Status).aria_label(crate::ui::remote::NO_PREVIEW);
+        return preview_frame(cx)
+            .id("preview")
+            .child(preview_head(w, cx))
+            .child(note.p_4().text_color(p.muted).child(crate::ui::remote::NO_PREVIEW));
+    }
     let entry = w.focused_entry();
     let room = w.preview.layout.get().room_in(window);
     // Before the first room, a fair guess: the cover is decoded once per open.
@@ -484,7 +505,11 @@ pub fn render_preview(w: &mut Workspace, window: &mut Window, cx: &mut Context<W
                 .children(info_details(w, &e).into_iter().map(|line| div().text_sm().text_color(p.muted).child(line)))
                 .child(div().text_xs().text_color(p.muted).child(SharedString::from(crate::demo::shown_path(&e.path))))
                 .when_some(e.error.clone(), |d, err| d.child(div().text_sm().text_color(p.danger).child(SharedString::from(err))))
-                .when(!in_panel && pdf_key(&e).is_some(), |d| d.child(h_flex().child(read_in_panel_button(cx))));
+                .when(!in_panel && pdf_key(&e).is_some(), |d| d.child(h_flex().child(read_in_panel_button(cx))))
+                // The panel window has no dialog layer: there the Tools menu and the palette open it.
+                .when(!in_panel, |d| {
+                    d.child(h_flex().gap_2().when(offers_checksum(w, &e), |d| d.child(checksum_button(cx))).child(permissions_button(cx)))
+                });
             let content: AnyElement = if e.is_dir() {
                 folder_body(w, &e, cx)
             } else if let Some(media) = media {
@@ -672,6 +697,22 @@ fn read_in_panel_button(cx: &mut Context<Workspace>) -> impl IntoElement {
         .accessibility_label(label)
         .tooltip(label)
         .on_click(cx.listener(|w, _, window, cx| w.toggle_preview_mode(window, cx)))
+}
+
+fn checksum_button(cx: &mut Context<Workspace>) -> impl IntoElement {
+    Button::new("preview-checksum")
+        .small()
+        .icon(icon("hash"))
+        .label("Checksum…")
+        .on_click(cx.listener(|w, _, window, cx| w.checksum_dialog(window, cx)))
+}
+
+fn permissions_button(cx: &mut Context<Workspace>) -> impl IntoElement {
+    Button::new("preview-permissions")
+        .small()
+        .icon(icon("lock"))
+        .label("Permissions…")
+        .on_click(cx.listener(|w, _, window, cx| w.permissions_dialog(window, cx)))
 }
 
 fn quick_look_button(path: &std::path::Path) -> impl IntoElement {

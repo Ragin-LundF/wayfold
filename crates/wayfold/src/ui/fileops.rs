@@ -3,6 +3,7 @@
 
 use crate::app::actions::*;
 use crate::app::settings_model::Settings;
+use crate::ui::agent_watch::undo_roots;
 use crate::ui::browser::icon;
 use crate::ui::clipboard::ClipMode;
 use crate::ui::theme::palette;
@@ -14,16 +15,18 @@ use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use wayfold_core::fs::size::{SizeTotals, folder_size};
-use wayfold_core::fs::{Entry, format_size, tags};
-use wayfold_core::ops::{self, ItemOutcome, TransferMode, UndoAction, Verify};
+use wayfold_core::fs::{Entry, display_path, format_size, is_virtual, parent_dir, tags};
+use wayfold_core::ops::{self, ItemOutcome, MovedAcrossItem, TransferMode, UndoAction, Verify};
 use wayfold_core::platform;
+use wayfold_core::platform::admin::AdminOp;
 use wayfold_core::pool::CancelToken;
 
-/// Test hook: holds size (and flat view) workers until released or cancelled, and counts workers that ended cancelled.
+/// Test hook: holds size workers until released or cancelled, and counts workers that ended cancelled.
 #[cfg(test)]
 pub(crate) mod test_size_hold {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -83,6 +86,19 @@ fn stem_len(name: &str, is_dir: bool) -> usize {
     match name.rfind('.') {
         Some(dot) if dot > 0 && !is_dir => dot,
         _ => name.len(),
+    }
+}
+
+/// A name a file or folder can have here (`ops::validate_name`).
+/// Why `name` cannot name a file (`ops::validate_name`), as a short note for the name dialog; None when it can.
+fn name_problem(name: &str) -> Option<&'static str> {
+    match ops::validate_name(name.as_ref()) {
+        Ok(()) => None,
+        Err(ops::NameProblem::Empty) => Some("Enter a name"),
+        Err(ops::NameProblem::Invalid) if name.contains('/') => Some("A name can’t contain “/”"),
+        Err(ops::NameProblem::Invalid) if name == "." || name == ".." => Some("“.” and “..” can’t be used as names"),
+        Err(ops::NameProblem::Invalid) if name.len() > 255 => Some("The name is too long"),
+        Err(ops::NameProblem::Invalid) => Some("This name can’t be used"),
     }
 }
 
@@ -176,9 +192,31 @@ pub(crate) fn transfer_subject(sources: &[PathBuf]) -> String {
     }
 }
 
+/// Whether an item failed or was skipped for lack of permission.
+fn any_denied(results: &[ops::ItemResult]) -> bool {
+    results.iter().any(|r| matches!(&r.outcome, ItemOutcome::Failed(e) | ItemOutcome::Skipped(e) if crate::ui::fda::denied(e, &r.path)))
+}
+
+/// "2 failed: a: why; b: why" for the items that failed or were skipped; `None` when all were done.
+fn failures_text(results: &[ops::ItemResult]) -> Option<String> {
+    let failures: Vec<String> = results
+        .iter()
+        .filter_map(|r| match &r.outcome {
+            ItemOutcome::Failed(e) | ItemOutcome::Skipped(e) => Some(format!("{}: {e}", display_path(&r.path))),
+            ItemOutcome::Done(_) => None,
+        })
+        .collect();
+    (!failures.is_empty()).then(|| format!("{} failed: {}", failures.len(), failures.join("; ")))
+}
+
 /// The folder's name, or its shown path for a root without one.
 pub(crate) fn folder_label(dest: &Path) -> String {
-    dest.file_name().map_or_else(|| crate::demo::shown_path(dest), |n| n.to_string_lossy().into_owned())
+    match dest.file_name() {
+        // A server's root ends in its connection id: shown as `sftp://user@host/`.
+        Some(_) if is_virtual(dest) && parent_dir(dest).is_none() => display_path(dest),
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => crate::demo::shown_path(dest),
+    }
 }
 
 impl Workspace {
@@ -193,24 +231,13 @@ impl Workspace {
             .on_action(cx.listener(|w, _: &MoveToOtherPane, window, cx| w.transfer_to_other_pane(TransferMode::Move, window, cx)))
             .on_action(cx.listener(|w, _: &MoveOrCopyTo, window, cx| w.move_to_dialog(TransferMode::Move, window, cx)))
             .on_action(cx.listener(|w, _: &CopyTo, window, cx| w.move_to_dialog(TransferMode::Copy, window, cx)))
-            .on_action(cx.listener(|w, _: &TrashItems, _, cx| w.trash_selected(cx)))
+            .on_action(cx.listener(|w, _: &TrashItems, window, cx| w.trash_selected(window, cx)))
             .on_action(cx.listener(|w, _: &RenameItem, window, cx| w.rename_dialog(window, cx)))
             .on_action(cx.listener(|w, _: &NewFolder, window, cx| w.create(true, window, cx)))
             .on_action(cx.listener(|w, _: &NewFile, window, cx| w.create(false, window, cx)))
-            .on_action(cx.listener(|w, _: &DuplicateItems, window, cx| {
-                for e in w.selected_entries() {
-                    let h = std::rc::Rc::new(ops::duplicate(&e.path));
-                    w.track_transfer_handle(
-                        h,
-                        format!("Duplicate {}", e.display_name()),
-                        e.path.parent().unwrap_or(Path::new("/")).to_path_buf(),
-                        window,
-                        cx,
-                    );
-                }
-            }))
+            .on_action(cx.listener(|w, _: &DuplicateItems, window, cx| w.duplicate_selected(window, cx)))
             .on_action(cx.listener(|w, _: &MakeAlias, _, cx| w.make_alias(cx)))
-            .on_action(cx.listener(|w, _: &Undo, _, cx| w.undo(cx)))
+            .on_action(cx.listener(|w, _: &Undo, window, cx| w.undo(window, cx)))
             .on_action(cx.listener(|w, _: &BatchRename, window, cx| w.batch_rename_dialog(window, cx)))
             .on_action(cx.listener(|w, _: &SelectByPattern, window, cx| w.select_pattern_dialog(window, cx)))
             .on_action(cx.listener(|w, _: &OpenWith, window, cx| w.open_with_dialog(window, cx)))
@@ -230,6 +257,8 @@ impl Workspace {
             .on_action(cx.listener(|w, _: &AnalyzeDiskUsage, window, cx| crate::ui::tools::open_disk_usage(w, window, cx)))
             .on_action(cx.listener(|w, _: &CreateArchive, window, cx| crate::ui::tools::open_create_archive(w, window, cx)))
             .on_action(cx.listener(|w, _: &ExtractArchive, window, cx| crate::ui::tools::open_extract_archive(w, window, cx)))
+            .on_action(cx.listener(|w, _: &Checksum, window, cx| w.checksum_dialog(window, cx)))
+            .on_action(cx.listener(|w, _: &EditPermissions, window, cx| w.permissions_dialog(window, cx)))
             .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
     }
 
@@ -295,7 +324,7 @@ impl Workspace {
         });
     }
 
-    /// Drag & drop: same volume moves, other volumes copy (Finder convention).
+    /// Drag & drop: same volume moves, other volumes copy (Finder convention); one server counts as one volume.
     pub fn drop_paths(&mut self, paths: Vec<PathBuf>, dest: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let paths: Vec<PathBuf> = paths.into_iter().filter(|p| p.parent() != Some(dest.as_path()) && *p != dest).collect();
         if paths.is_empty() || self.refuse_into_itself(&paths, &dest, cx) {
@@ -303,7 +332,8 @@ impl Workspace {
         }
         let same_volume = |a: &Path, b: &Path| {
             use std::os::unix::fs::MetadataExt;
-            matches!((std::fs::symlink_metadata(a), std::fs::metadata(b)), (Ok(x), Ok(y)) if x.dev() == y.dev())
+            wayfold_core::fs::same_connection(a, b)
+                || matches!((std::fs::symlink_metadata(a), std::fs::metadata(b)), (Ok(x), Ok(y)) if x.dev() == y.dev())
         };
         let mode = if paths.iter().all(|p| same_volume(p, &dest)) { TransferMode::Move } else { TransferMode::Copy };
         self.start_transfer(mode, paths, dest, window, cx);
@@ -355,17 +385,41 @@ impl Workspace {
             verify_override: None,
             started: std::time::Instant::now(),
             handle: handle.clone(),
+            records_undo: true,
+            done_any: false,
+            undo_recorded: false,
+            undo_refusals: None,
         });
         self.watch_transfer_pub(handle, window, cx);
     }
 
-    /// Move to Trash (reversible; no permanent delete).
-    fn trash_selected(&mut self, cx: &mut Context<Self>) {
+    /// One transfer per folder (a search selection spans folders), so one undo step per folder.
+    fn duplicate_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut by_folder: BTreeMap<PathBuf, Vec<Entry>> = BTreeMap::new();
+        for e in self.selected_entries() {
+            by_folder.entry(e.path.parent().unwrap_or(Path::new("/")).to_path_buf()).or_default().push(e);
+        }
+        for (dir, entries) in by_folder {
+            let label = match entries.as_slice() {
+                [one] => format!("Duplicate {}", one.display_name()),
+                many => format!("Duplicate {} items", many.len()),
+            };
+            let handle = Rc::new(ops::duplicate(&dir, entries.into_iter().map(|e| e.path).collect()));
+            self.track_transfer_handle(handle, label, dir, window, cx);
+        }
+    }
+
+    /// Move to Trash (reversible; no permanent delete). A server has no Trash: there it asks to delete.
+    fn trash_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths: Vec<PathBuf> = self.selected_entries().into_iter().map(|e| e.path).collect();
         if paths.is_empty() {
             return;
         }
         let dir = self.tab().location.clone();
+        if is_virtual(&dir) {
+            return self.confirm_remote_delete(paths, dir, window, cx);
+        }
+        self.note_own_operation(paths.clone());
         self.run_op(dir, false, cx, move || ops::trash(&paths));
     }
 
@@ -379,6 +433,18 @@ impl Workspace {
         cx: &mut Context<Self>,
         f: impl FnOnce() -> (Vec<ops::ItemResult>, Option<UndoAction>) + Send + 'static,
     ) {
+        self.run_op_with_admin_retry(refresh, renames, None, cx, f);
+    }
+
+    /// `run_op`; a permission failure offers `admin` as "Retry as administrator…".
+    fn run_op_with_admin_retry(
+        &mut self,
+        refresh: PathBuf,
+        renames: bool,
+        admin: Option<AdminOp>,
+        cx: &mut Context<Self>,
+        f: impl FnOnce() -> (Vec<ops::ItemResult>, Option<UndoAction>) + Send + 'static,
+    ) {
         let fut = self.pool_for(&refresh).run(f);
         cx.spawn(async move |this, cx| {
             let Some((results, undo)) = fut.await else {
@@ -387,77 +453,155 @@ impl Workspace {
                 return;
             };
             this.update(cx, |w, cx| {
-                let failures: Vec<String> = results
-                    .iter()
-                    .filter_map(|r| match &r.outcome {
-                        ItemOutcome::Failed(e) => Some(format!("{}: {e}", r.path.display())),
-                        ItemOutcome::Skipped(e) => Some(format!("{}: {e}", r.path.display())),
-                        ItemOutcome::Done(_) => None,
-                    })
-                    .collect();
-                let mut moved = undo.as_ref().map(crate::ui::search::renamed_pairs).unwrap_or_default();
-                if renames {
-                    moved.extend(results.iter().filter_map(|r| match &r.outcome {
-                        ItemOutcome::Done(to) => Some((r.path.clone(), to.clone())),
-                        _ => None,
-                    }));
+                let admin = admin.filter(|_| any_denied(&results));
+                w.finish_op(refresh, renames, results, undo, cx);
+                if let Some(op) = admin {
+                    w.offer_admin(vec![op], cx);
                 }
-                crate::ui::search::refresh_results(w, &moved, cx);
-                if let Some(u) = undo {
-                    w.record_undo(u, cx);
-                }
-                w.status = Some(if failures.is_empty() {
-                    "Done".into()
-                } else {
-                    format!("{} failed: {}", failures.len(), failures.join("; ")).into()
-                });
-                let denied = results.iter().any(|r| {
-                    matches!(&r.outcome, ItemOutcome::Failed(e) | ItemOutcome::Skipped(e) if wayfold_core::platform::is_permission_error(e))
-                });
-                crate::ui::fda::offer_on_status(w, denied, cx);
-                w.load(refresh, cx);
-                cx.notify();
             })
             .ok();
         })
         .detach();
     }
 
-    pub(crate) fn undo(&mut self, cx: &mut Context<Self>) {
+    /// The end of a file operation: search results follow renames, the undo step is recorded, failures
+    /// go to the status line and `refresh` is listed again.
+    pub(crate) fn finish_op(
+        &mut self,
+        refresh: PathBuf,
+        renames: bool,
+        results: Vec<ops::ItemResult>,
+        undo: Option<UndoAction>,
+        cx: &mut Context<Self>,
+    ) {
+        let failures = failures_text(&results);
+        let mut moved = undo.as_ref().map(crate::ui::search::renamed_pairs).unwrap_or_default();
+        if renames {
+            moved.extend(results.iter().filter_map(|r| match &r.outcome {
+                ItemOutcome::Done(to) => Some((r.path.clone(), to.clone())),
+                _ => None,
+            }));
+        }
+        crate::ui::search::refresh_results(self, &moved, cx);
+        self.note_own_results(&results, undo.as_ref());
+        if let Some(u) = undo {
+            self.record_undo(u, cx);
+        }
+        self.status = Some(failures.unwrap_or_else(|| "Done".into()).into());
+        crate::ui::fda::offer_on_status(self, any_denied(&results), cx);
+        self.load(refresh, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(action) = self.undo_stack.pop() else {
             self.notify_status("Nothing to undo", cx);
             return;
         };
         self.hide_undo_toast(cx);
         let dir = self.tab().location.clone();
+        if let UndoAction::MovedAcross(items) = action {
+            return self.move_back(dir, items, window, cx);
+        }
         let renames = matches!(action, UndoAction::Renamed(_));
-        self.run_op(dir, renames, cx, move || (ops::undo(&action), None));
+        let roots = undo_roots(&action);
+        let touched: BTreeSet<PathBuf> = roots.iter().filter_map(|p| p.parent()).filter(|p| *p != dir).map(Path::to_path_buf).collect();
+        let fut = self.pool_for(roots.first().unwrap_or(&dir)).run(move || ops::undo(&action));
+        cx.spawn(async move |this, cx| {
+            let results = fut.await;
+            this.update(cx, |w, cx| {
+                let Some(results) = results else { return w.notify_status("The operation failed unexpectedly", cx) };
+                w.finish_op(dir, renames, results, None, cx);
+                for folder in touched {
+                    if w.cache.get(&folder).is_some() {
+                        w.load(folder, cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
+    /// Undo of a move to another volume: unchanged items go back through the transfer queue (drawer,
+    /// conflict dialog, cancel); changed ones are reported, and again in the reverse transfers' final
+    /// message so it cannot hide them. The reverse transfer records no undo (no redo).
+    fn move_back(&mut self, dir: PathBuf, items: Vec<MovedAcrossItem>, window: &mut Window, cx: &mut Context<Self>) {
+        let verify = cx.global::<Settings>().transfer_verify;
+        let fut = self.pool_for(&items[0].to).run(move || ops::move_back_requests(&items, verify));
+        cx.spawn_in(window, async move |this, cx| {
+            let found = fut.await;
+            this.update_in(cx, |w, window, cx| {
+                let Some((requests, refused)) = found else { return w.notify_status("The operation failed unexpectedly", cx) };
+                let refusals = failures_text(&refused);
+                if !refused.is_empty() {
+                    w.finish_op(dir, false, refused, None, cx);
+                }
+                for request in requests {
+                    w.submit_transfer(request, None, false, refusals.clone(), window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// New Folder / New File (T-383): asks for the name first, then creates the item, so Cancel leaves nothing.
     fn create(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_overview(cx);
+        let (title, name) = if folder { ("New Folder", "untitled folder") } else { ("New File", "untitled.txt") };
         let dir = self.tab().location.clone();
-        let base = if folder { "untitled folder" } else { "untitled.txt" };
-        let fut = self.pool_for(&dir).run(move || {
-            let free = dir.join(base);
-            let target = if free.symlink_metadata().is_err() { free } else { ops::unique_name(&dir, base.as_ref()) };
-            let name = target.file_name().map(|n| n.to_os_string()).unwrap_or_else(|| OsString::from(base));
-            let r = if folder { ops::create_folder(&dir, &name) } else { ops::create_file(&dir, &name) };
-            r.map(|(path, undo)| (wayfold_core::fs::stat_entry(&path), undo))
+        self.name_dialog((title, "Create"), name.to_owned(), folder, name_problem, window, cx, move |w, typed, cx| {
+            w.create_named(folder, dir.clone(), typed, cx);
         });
-        cx.spawn_in(window, async move |this, cx| {
-            let Some(r) = fut.await else { return };
-            this.update_in(cx, |w, window, cx| match r {
-                Ok((entry, undo)) => {
-                    w.record_undo(undo, cx);
-                    let loc = w.tab().location.clone();
-                    let path = entry.path.clone();
-                    w.cache.upsert(&loc, entry);
+    }
+
+    /// Creates `typed` in `dir`. A taken name gets the first free numbered one (`unique_name`) and a status
+    /// note, so the typed name never changes silently. On a server (NW-99) without undo, and the folder
+    /// is listed again.
+    fn create_named(&mut self, folder: bool, dir: PathBuf, typed: String, cx: &mut Context<Self>) {
+        let parent = dir.clone();
+        let wanted = typed.clone();
+        let busy = crate::ui::remote::busy(&dir, cx);
+        let fut = self.pool_for(&dir).run(move || {
+            let _busy = busy;
+            if is_virtual(&dir) {
+                debug_assert!(folder, "New File is refused on a server");
+                let r = ops::remote_files::create_folder(&dir, typed.as_ref());
+                let name = r.as_ref().ok().and_then(|p| p.file_name()).map_or_else(|| OsString::from(&typed), |n| n.to_os_string());
+                // The listing that follows brings its entry.
+                return (name, r.map(|path| (path, None, None)));
+            }
+            let free = dir.join(&typed);
+            let target = if free.symlink_metadata().is_err() { free } else { ops::unique_name(&dir, typed.as_ref()) };
+            let name = target.file_name().map(|n| n.to_os_string()).unwrap_or_else(|| OsString::from(&typed));
+            let r = if folder { ops::create_folder(&dir, &name) } else { ops::create_file(&dir, &name) };
+            (name, r.map(|(path, undo)| (path.clone(), Some(wayfold_core::fs::stat_entry(&path)), Some(undo))))
+        });
+        cx.spawn(async move |this, cx| {
+            let Some((name, r)) = fut.await else { return };
+            this.update(cx, |w, cx| match r {
+                Ok((path, entry, undo)) => {
+                    w.note_own_operation([path.clone()]);
+                    if let Some(undo) = undo {
+                        w.record_undo(undo, cx);
+                    }
+                    match entry {
+                        Some(entry) => w.cache.upsert(&parent, entry),
+                        None => w.load(parent.clone(), cx),
+                    }
                     w.tab_mut().select_only(&path);
-                    // Like Finder: start renaming the new item.
-                    w.rename_dialog(window, cx);
+                    if name != wanted.as_str() {
+                        w.notify_status(format!("“{wanted}” already exists, so it is named “{}”", name.to_string_lossy()), cx);
+                    }
+                    cx.notify();
                 }
-                Err(e) => w.notify_status(format!("Could not create: {e}"), cx),
+                Err(e) => {
+                    w.notify_status(format!("Could not create: {e}"), cx);
+                    if folder && !is_virtual(&parent) && platform::is_permission_error(&e.to_string()) {
+                        w.offer_admin(vec![AdminOp::NewFolder { parent, name }], cx);
+                    }
+                }
             })
             .ok();
         })
@@ -469,42 +613,85 @@ impl Workspace {
         if self.tab().selection.len() > 1 {
             return self.batch_rename_dialog(window, cx);
         }
-        let name = e.display_name();
-        let stem = stem_len(&name, e.is_dir());
+        let path = e.path.clone();
+        self.name_dialog(("Rename", "Rename"), e.display_name(), e.is_dir(), name_problem, window, cx, move |w, new, cx| {
+            let dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
+            let p2 = path.clone();
+            w.note_own_operation([p2.clone(), dir.join(&new)]);
+            let remote = is_virtual(&path);
+            let admin = (!remote).then(|| AdminOp::Rename { path: path.clone(), new_name: new.clone().into() });
+            let busy = crate::ui::remote::busy(&path, cx);
+            w.run_op_with_admin_retry(dir, false, admin, cx, move || {
+                let _busy = busy;
+                let renamed = if remote {
+                    ops::remote_files::rename(&p2, new.as_ref()).map(|_| None)
+                } else {
+                    ops::rename(&p2, new.as_ref()).map(Some)
+                };
+                match renamed {
+                    Ok(u) => (vec![], u),
+                    Err(e) => (vec![ops::ItemResult { path: p2.clone(), outcome: ItemOutcome::Failed(e.to_string()) }], None),
+                }
+            });
+        });
+    }
+
+    /// A dialog with one name field, `name` preselected up to its extension. Return or the `button` hands a
+    /// name without a `problem` to `on_submit` and closes it; a refused one keeps the dialog open and shows
+    /// the problem under the field until the name is edited. Cancel does nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn name_dialog(
+        &mut self,
+        (title, button): (&'static str, &'static str),
+        name: String,
+        is_dir: bool,
+        problem: fn(&str) -> Option<&'static str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_submit: impl Fn(&mut Self, String, &mut Context<Self>) + 'static,
+    ) {
+        let stem = stem_len(&name, is_dir);
         let input = cx.new(|cx| {
             let mut state = InputState::new(window, cx).default_value(name.clone());
             // Like Finder: typing replaces the name but keeps the extension.
             state.set_selected_range(0..stem, cx);
             state
         });
+        let note: Rc<Cell<Option<&'static str>>> = Rc::default();
+        // True when the typed name can be used; else shows why under the field.
+        let accept = {
+            let (input, note) = (input.clone(), note.clone());
+            Rc::new(move |window: &mut Window, cx: &mut App| {
+                let refused = problem(input.read(cx).value().as_str());
+                note.set(refused);
+                window.refresh();
+                refused.is_none()
+            })
+        };
         let this = cx.entity().downgrade();
-        let path = e.path.clone();
         let first = Cell::new(true);
         let submit = {
-            let (input, this, path) = (input.clone(), this.clone(), path.clone());
+            let (input, accept) = (input.clone(), accept.clone());
             Rc::new(move |window: &mut Window, cx: &mut App| {
-                let new = input.read(cx).value().to_string();
-                if new.is_empty() || new.contains('/') {
+                if !accept(window, cx) {
                     return;
                 }
+                let new = input.read(cx).value().to_string();
                 window.close_dialog(cx);
-                let (path, this) = (path.clone(), this.clone());
-                let dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
-                let _ = this.update(cx, |w, cx| {
-                    let p2 = path.clone();
-                    w.run_op(dir, false, cx, move || match ops::rename(&p2, new.as_ref()) {
-                        Ok(u) => (vec![], Some(u)),
-                        Err(e) => (vec![ops::ItemResult { path: p2.clone(), outcome: ItemOutcome::Failed(e.to_string()) }], None),
-                    });
-                });
+                let _ = this.update(cx, |w, cx| on_submit(w, new, cx));
             })
         };
         let submit2 = submit.clone();
+        let edited = note.clone();
         self._subscriptions.push(cx.subscribe_in(&input, window, move |_, _, ev: &gpui_kit::component::input::InputEvent, window, cx| {
-            if let gpui_kit::component::input::InputEvent::PressEnter { .. } = ev {
-                // Deferred: this runs inside a Workspace update and `submit` updates it again (abort).
-                let submit2 = submit2.clone();
-                window.defer(cx, move |window, cx| submit2(window, cx));
+            match ev {
+                gpui_kit::component::input::InputEvent::PressEnter { .. } => {
+                    // Deferred: this runs inside a Workspace update and `submit` updates it again (abort).
+                    let submit2 = submit2.clone();
+                    window.defer(cx, move |window, cx| submit2(window, cx));
+                }
+                gpui_kit::component::input::InputEvent::Change if edited.take().is_some() => window.refresh(),
+                _ => {}
             }
         }));
         window.open_dialog(cx, move |dialog, window, cx| {
@@ -512,11 +699,25 @@ impl Workspace {
                 input.focus_handle(cx).focus(window, cx);
             }
             let submit = submit.clone();
-            dialog.title("Rename").w(px(560.)).child(field("New name", Input::new(&input))).footer(
-                footer(cx)
-                    .child(Button::new("cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
-                    .child(Button::new("ok").primary().label("Rename").on_click(move |_, window, cx| submit(window, cx))),
-            )
+            let accept = accept.clone();
+            // Enter also confirms the dialog, which would close it on a refused name and drop what was typed.
+            let keep_open_if_refused = move |_: &ClickEvent, window: &mut Window, cx: &mut App| accept(window, cx);
+            let danger = palette(cx).danger;
+            dialog
+                .title(title)
+                .w(px(560.))
+                .on_ok(keep_open_if_refused)
+                .child(field("New name", Input::new(&input)))
+                .when_some(note.get(), |d, why| {
+                    d.child(
+                        div().id("name-problem").test_support().role(Role::Status).aria_label(why).text_sm().text_color(danger).child(why),
+                    )
+                })
+                .footer(
+                    footer(cx)
+                        .child(Button::new("cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                        .child(Button::new("ok").primary().label(button).on_click(move |_, window, cx| submit(window, cx))),
+                )
         });
     }
 
@@ -686,6 +887,7 @@ impl Workspace {
                             let (entries, standard) = (entries.clone(), standard.clone());
                             let _ = this.update(cx, |w, cx| {
                                 let dir = w.tab().location.clone();
+                                w.note_own_operation(entries.iter().map(|e| e.path.clone()));
                                 w.run_op(dir, false, cx, move || {
                                     let results = entries
                                         .iter()

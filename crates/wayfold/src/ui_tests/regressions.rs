@@ -31,7 +31,8 @@ fn u01_palette_input_is_focused_and_enter_runs_the_selected_command(cx: &mut Tes
     assert!(!dialog_open(cx), "palette still open after running the command");
 
     // No match: Return must not run any command, neither SortBySize again (would flip the
-    // direction) nor row 0 (Go to Folder…, starts path editing).
+    // direction) nor row 0 (Go to Folder…, starts path editing). NW-04: it runs the first
+    // search row (a name search in the tab's folder) instead.
     let state = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
         ws.read_with(cx, |w, _| {
             let t = w.tab();
@@ -44,7 +45,8 @@ fn u01_palette_input_is_focused_and_enter_runs_the_selected_command(cx: &mut Tes
     cx.simulate_input("zzqqxx");
     keys(&ws, cx, "enter");
     assert_eq!(state(&ws, cx), before, "Return without a match ran a command");
-    assert!(dialog_open(cx), "palette closed on Return without a match");
+    let search = ws.read_with(cx, |w, _| w.search.title.clone());
+    assert_eq!(search, "Recursive filename: zzqqxx", "Return without a match runs the search row");
 }
 
 #[gpui_kit::test]
