@@ -10,13 +10,13 @@ use crate::ui::theme::{BASE_FONT_SIZE, NARROW_W, Palette, STATUS_BAR_H, STATUS_H
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
-use wayfold_core::fs::{Entry, format_size};
+use wayfold_core::fs::{Entry, format_size, is_virtual, split_virtual};
 
 pub fn render_workspace(w: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
     w.ensure_scroll_handles();
@@ -67,7 +67,7 @@ pub fn render_workspace(w: &mut Workspace, window: &mut Window, cx: &mut Context
         .text_size(rems(1.))
         .key_context(WORKSPACE)
         .on_modifiers_changed(cx.listener(|w, e: &ModifiersChangedEvent, _, cx| w.key_badge_modifiers(e.modifiers, cx)))
-        .child(render_toolbar(w, cx))
+        .child(render_toolbar(w, window, cx))
         .child(
             h_flex()
                 .flex_1()
@@ -105,6 +105,7 @@ pub fn render_workspace(w: &mut Workspace, window: &mut Window, cx: &mut Context
         .child(render_key_bar(w, keys_narrow, window, cx));
     let root = w.register_actions(root, cx);
     let root = w.register_file_actions(root, cx);
+    let root = crate::ui::remote::guard_actions(root, cx);
     w.register_saved_workspace_actions(root, cx)
 }
 
@@ -142,65 +143,92 @@ pub(crate) fn tool_button(id: &'static str, ico: &'static str, label: &'static s
     Button::new(id).ghost().small().icon(icon(ico)).accessibility_label(label).tooltip(tip)
 }
 
-/// The title bar (RD-11): sidebar button, Back/Forward, Refresh (RD-Q12) and the workspace switcher on
+/// The title bar (RD-11): sidebar and Split view (T-381) buttons, Back/Forward, Refresh (RD-Q12) and the workspace switcher on
 /// the left, the ⌘K field in the middle. Up and Search live in the menus, keys and the palette (RD-Q3).
-fn render_toolbar(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+/// NW-05: it is the window's title bar; `TitleBar` (id `title-bar`) moves the window from its empty parts,
+/// zooms on a double click and keeps 80 pt free for the traffic lights, which full screen hides.
+fn render_toolbar(w: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> impl IntoElement {
     let p = palette(cx);
     let tab = w.tab();
     let (can_back, can_fwd) = (tab.overview || !tab.back.is_empty(), !tab.forward.is_empty());
     let sidebar_shown = !w.prefs.sidebar_hidden;
+    let split = w.panes.len() > 1;
     let command = with_key_badge(command_field(&p, cx), "command-field", &OpenCommandPalette, w, cx);
-    h_flex()
-        .id("title-bar")
+    let items = h_flex()
+        .id("toolbar")
+        .test_support()
         .role(Role::Toolbar)
         .aria_label("Title bar")
-        .h(px(TOOLBAR_H))
-        .flex_none()
-        .px_3()
+        .size_full()
+        .min_w_0()
+        .pr_3()
         .gap_1()
-        .bg(p.panel)
-        .border_b_1()
-        .border_color(p.line)
-        .child(with_key_badge(
-            tool_button("sidebar-toggle", "panel-left", "Sidebar", &ToggleSidebar, cx)
-                .selected(sidebar_shown)
-                .toggled(sidebar_shown)
-                .on_click(|_, w, cx| w.dispatch_action(Box::new(ToggleSidebar), cx)),
-            "sidebar-toggle",
-            &ToggleSidebar,
-            w,
-            cx,
-        ))
-        .child(with_key_badge(
-            tool_button("back", "chevron-left", "Back", &GoBack, cx)
-                .disabled(!can_back)
-                .on_click(|_, w, cx| w.dispatch_action(Box::new(GoBack), cx)),
-            "back",
-            &GoBack,
-            w,
-            cx,
-        ))
-        .child(with_key_badge(
-            tool_button("fwd", "chevron-right", "Forward", &GoForward, cx)
-                .disabled(!can_fwd)
-                .on_click(|_, w, cx| w.dispatch_action(Box::new(GoForward), cx)),
-            "fwd",
-            &GoForward,
-            w,
-            cx,
-        ))
-        .child(with_key_badge(
-            tool_button("refresh", "refresh-cw", "Refresh", &Refresh, cx).on_click(|_, w, cx| w.dispatch_action(Box::new(Refresh), cx)),
-            "refresh",
-            &Refresh,
-            w,
-            cx,
-        ))
-        .child(with_key_badge(workspace_switcher(w, cx), "workspace-switcher", &SwitchWorkspace, w, cx))
+        // gpui's Button lets a click bubble on: a double click on a button would also zoom the window through
+        // TitleBar's double-click handler. Empty parts of the bar still zoom and drag.
+        .child(
+            h_flex()
+                .id("toolbar-buttons")
+                .gap_1()
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(with_key_badge(
+                    tool_button("sidebar-toggle", "panel-left", "Sidebar", &ToggleSidebar, cx)
+                        .selected(sidebar_shown)
+                        .toggled(sidebar_shown)
+                        .on_click(|_, w, cx| w.dispatch_action(Box::new(ToggleSidebar), cx)),
+                    "sidebar-toggle",
+                    &ToggleSidebar,
+                    w,
+                    cx,
+                ))
+                .child(with_key_badge(
+                    tool_button("split-toggle", "columns-2", "Split view", &ToggleSplit, cx)
+                        .selected(split)
+                        .toggled(split)
+                        .on_click(|_, w, cx| w.dispatch_action(Box::new(ToggleSplit), cx)),
+                    "split-toggle",
+                    &ToggleSplit,
+                    w,
+                    cx,
+                ))
+                .child(with_key_badge(
+                    tool_button("back", "chevron-left", "Back", &GoBack, cx)
+                        .disabled(!can_back)
+                        .on_click(|_, w, cx| w.dispatch_action(Box::new(GoBack), cx)),
+                    "back",
+                    &GoBack,
+                    w,
+                    cx,
+                ))
+                .child(with_key_badge(
+                    tool_button("fwd", "chevron-right", "Forward", &GoForward, cx)
+                        .disabled(!can_fwd)
+                        .on_click(|_, w, cx| w.dispatch_action(Box::new(GoForward), cx)),
+                    "fwd",
+                    &GoForward,
+                    w,
+                    cx,
+                ))
+                .child(with_key_badge(
+                    tool_button("refresh", "refresh-cw", "Refresh", &Refresh, cx)
+                        .on_click(|_, w, cx| w.dispatch_action(Box::new(Refresh), cx)),
+                    "refresh",
+                    &Refresh,
+                    w,
+                    cx,
+                ))
+                .child(with_key_badge(workspace_switcher(w, cx), "workspace-switcher", &SwitchWorkspace, w, cx)),
+        )
         .child(div().flex_1())
         // Shrinks from 360 to 160 px so the title bar fits the 760 px minimum window width.
-        .child(div().flex_1().min_w(px(160.)).max_w(px(360.)).child(command))
-        .child(div().flex_1())
+        .child(div().id("command-slot").flex_1().min_w(px(160.)).max_w(px(360.)).on_click(|_, _, cx| cx.stop_propagation()).child(command))
+        .child(div().flex_1());
+    component::TitleBar::new()
+        .h(px(TOOLBAR_H))
+        .bg(p.panel)
+        .border_color(p.line)
+        // Full screen: no lights; the bar adds its own px_3 start padding.
+        .when(window.is_fullscreen(), |bar| bar.pl_0())
+        .child(items)
 }
 
 /// The current workspace's name (RD-Q7) with a menu: the saved workspaces (a click switches), then
@@ -465,6 +493,7 @@ fn section_items(
             .collect(),
         SidebarSection::Network => {
             let mut items = crate::ui::network::network_items(w, loc, p, cx);
+            items.extend(crate::ui::remote::sidebar_items(loc, p, cx));
             items.push(
                 sidebar_item("connect".into(), icon("plus"), "Connect to server…".into(), false, p)
                     .text_color(p.muted)
@@ -482,43 +511,50 @@ fn favorite_items(w: &Workspace, loc: &Path, p: &Palette, cx: &mut Context<Works
         .favorites
         .iter()
         .map(|f| {
-            let missing = !f.exists();
-            let label: SharedString = if *f == w.home { "Home".into() } else { display_name(f).into() };
-            let remove = f.clone();
-            sidebar_item(
-                format!("fav-{}", f.display()).into(),
-                icon(if *f == w.home { "house" } else { "folder" }),
-                label.clone(),
-                loc == f,
-                p,
-            )
-            .when(missing, |d| d.opacity(0.5))
-            .on_click(cx.listener(navigate_on_click(f.clone())))
-            .child(
-                div()
-                    .id(SharedString::from(format!("fav-rm-{}", remove.display())))
-                    .debug_selector(|| format!("fav-rm-{}", remove.display()))
-                    .role(Role::Button)
-                    .aria_label(SharedString::from(label_remove_favorite(&display_name(&remove))))
-                    .flex_none()
-                    .size_6()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .text_color(p.muted)
-                    .hover(|s| s.bg(p.line).text_color(p.text))
-                    .tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(format!("Remove {label} from Favorites (folder is kept)"))
-                            .build(window, cx)
-                    })
-                    .child(icon("x").small())
-                    .on_click(cx.listener(move |w, _, _, cx| {
-                        cx.stop_propagation();
-                        w.remove_favorite(&remove, cx);
-                    })),
-            )
-            .into_any_element()
+            // A server folder is never stat'ed here; its listing tells.
+            let missing = !is_virtual(f) && !f.exists();
+            let server = split_virtual(f).filter(|(_, folder)| folder == Path::new("/")).map(|(id, _)| id);
+            let label: SharedString = match &server {
+                Some(id) => crate::ui::remote::connection_label(id, cx).into(),
+                None if *f == w.home => "Home".into(),
+                None => display_name(f).into(),
+            };
+            let remove_name = if server.is_some() { label.to_string() } else { display_name(f) };
+            let (remove, shown, selector) = (f.clone(), label.clone(), format!("fav-{}", f.display()));
+            let row =
+                sidebar_item(selector.clone().into(), icon(if *f == w.home { "house" } else { "folder" }), label.clone(), loc == f, p)
+                    .test_support()
+                    .debug_selector(move || selector)
+                    .when(missing, |d| d.opacity(0.5))
+                    .on_click(cx.listener(navigate_on_click(f.clone())))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("fav-rm-{}", remove.display())))
+                            .debug_selector(|| format!("fav-rm-{}", remove.display()))
+                            .role(Role::Button)
+                            .aria_label(SharedString::from(label_remove_favorite(&remove_name)))
+                            .flex_none()
+                            .size_6()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .text_color(p.muted)
+                            .hover(|s| s.bg(p.line).text_color(p.text))
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(format!("Remove {label} from Favorites (folder is kept)"))
+                                    .build(window, cx)
+                            })
+                            .child(icon("x").small())
+                            .on_click(cx.listener(move |w, _, _, cx| {
+                                cx.stop_propagation();
+                                w.remove_favorite(&remove, cx);
+                            })),
+                    );
+            match server {
+                Some(id) => rename_server_menu(row, &id, shown, cx).into_any_element(),
+                None => row.into_any_element(),
+            }
         })
         .collect();
     items.push(
@@ -530,6 +566,23 @@ fn favorite_items(w: &Workspace, loc: &Path, p: &Palette, cx: &mut Context<Works
             .into_any_element(),
     );
     items
+}
+
+/// A server favorite's menu: Rename… names the server, as on its sidebar row.
+fn rename_server_menu<E: ContextMenuExt + 'static>(
+    row: E,
+    id: &str,
+    shown: SharedString,
+    cx: &mut Context<Workspace>,
+) -> gpui_kit::component::menu::ContextMenu<E> {
+    let address = crate::ui::remote::known(id, cx).address;
+    let ws = cx.entity().downgrade();
+    row.context_menu(move |menu, _, _| {
+        let (ws, address, shown) = (ws.clone(), address.clone(), shown.to_string());
+        menu.item(PopupMenuItem::new("Rename…").on_click(move |_, window, cx| {
+            let _ = ws.update(cx, |w, cx| w.rename_server(address.clone(), shown.clone(), window, cx));
+        }))
+    })
 }
 
 fn tag_items(w: &Workspace, p: &Palette, cx: &mut Context<Workspace>) -> Vec<AnyElement> {
@@ -608,10 +661,11 @@ fn render_key_bar(w: &Workspace, narrow: bool, window: &Window, cx: &mut Context
         });
     }
     let key = |id, label, action: &dyn Action, on| key_button(id, label, key_in(action, pane, window), on, narrow, &p);
-    let preview = key("key-preview", "Preview", &TogglePreview, Some(w.preview_open)).on_click(cx.listener(|w, _, window, cx| {
-        window.dispatch_action(Box::new(TogglePreview), cx);
-        w.focus_browser(window, cx);
-    }));
+    let preview = crate::ui::remote::off_if_refused(key("key-preview", "Preview", &TogglePreview, Some(w.preview_open)), w, &TogglePreview)
+        .on_click(cx.listener(|w, _, window, cx| {
+            window.dispatch_action(Box::new(TogglePreview), cx);
+            w.focus_browser(window, cx);
+        }));
     h_flex()
         .id("key-bar")
         .debug_selector(|| "key-bar".into())
@@ -649,10 +703,14 @@ fn render_key_bar(w: &Workspace, narrow: bool, window: &Window, cx: &mut Context
                 )
                 .on_click(dispatch(&ToggleTerminal)),
         )
-        .child(key("key-new-folder", "New folder", &NewFolder, None).on_click(dispatch(&NewFolder)))
+        .child(
+            crate::ui::remote::off_if_refused(key("key-new-folder", "New folder", &NewFolder, None), w, &NewFolder)
+                .on_click(dispatch(&NewFolder)),
+        )
         .child(key("key-new-tab", "New tab", &NewTab, None).on_click(dispatch(&NewTab)))
         .child(div().ml_3().min_w_0().truncate().text_color(p.text).children(w.status.clone()))
         .when(crate::ui::fda::status_offers(w, cx), |d| d.child(crate::ui::fda::grant_button("status-fda").ghost().small().h(px(STATUS_H))))
+        .when(crate::ui::admin::status_offers(w), |d| d.child(crate::ui::admin::retry_button(w, cx).ghost().small().h(px(STATUS_H))))
         .child(div().flex_1())
         .when_some(w.clipboard.as_ref(), |d, c| {
             d.child(

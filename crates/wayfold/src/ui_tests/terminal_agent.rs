@@ -305,10 +305,10 @@ fn t5_a_shell_that_exits_at_once_keeps_its_tab_labelled_exited(cx: &mut gpui_kit
 }
 
 /// Resets the fake foreground even when the test fails.
-struct FakeAgent;
+pub(super) struct FakeAgent;
 
 impl FakeAgent {
-    fn new(fg: Option<ForegroundProcess>) -> Self {
+    pub(super) fn new(fg: Option<ForegroundProcess>) -> Self {
         *test_foreground::FAKE.lock().unwrap() = fg;
         Self
     }
@@ -326,7 +326,7 @@ fn samples(id: u64) -> usize {
 }
 
 /// One poll interval on the test clock; the sample itself runs on the real `wp-proc` thread.
-fn tick(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
+pub(super) fn tick(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
     cx.executor().advance_clock(Duration::from_secs(1));
     settle(ws, cx);
     std::thread::sleep(Duration::from_millis(20));
@@ -334,7 +334,7 @@ fn tick(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
 }
 
 /// Ticks the poll clock until `done` holds (at most 5 polls).
-fn tick_until(ws: &Entity<Workspace>, cx: &mut VisualTestContext, what: &str, done: impl Fn(&mut VisualTestContext) -> bool) {
+pub(super) fn tick_until(ws: &Entity<Workspace>, cx: &mut VisualTestContext, what: &str, done: impl Fn(&mut VisualTestContext) -> bool) {
     for _ in 0..5 {
         if done(cx) {
             return;

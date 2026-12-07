@@ -1,19 +1,30 @@
 //! Read-only filesystem access: entries, progressive listing, volumes, watching.
+//!
+//! Remote (SFTP) locations are virtual paths under `/.wayfold-sftp/<id>/` (see [`virtual_path`]). Only
+//! [`list_dir`] and [`stat_entry`] route them to their connection; any other `std::fs` use on a virtual
+//! path fails with `NotFound`, so features that need a local file must be switched off for them.
 
 pub mod cloud;
 mod list;
 mod resolve;
 pub mod size;
 pub mod tags;
+mod vfs;
 mod volumes;
 
 pub use list::{BATCH, list_dir, stat_entry};
 pub use resolve::resolve_links;
-pub use volumes::{Mount, free_space_at, free_spaces, is_network_path, mount_of, mounts, refresh_mounts, use_fixed_mounts};
+pub use vfs::{
+    FileSystem, Meta, NewFile, connected_fs, display_path, is_virtual, parent_dir, register_remote, same_connection, split_virtual,
+    unregister_remote, virtual_path,
+};
+pub use volumes::{Mount, free_space_at, free_spaces, is_mount_point, is_network_path, mount_of, mounts, refresh_mounts, use_fixed_mounts};
 
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::io;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
@@ -141,6 +152,17 @@ pub fn format_size_with(n: u64, base: SizeBase) -> String {
     } else {
         format!("{n} B")
     }
+}
+
+/// Opens a regular file for reading; anything else is `InvalidInput`.
+pub(crate) fn open_regular(path: &Path) -> io::Result<std::fs::File> {
+    // O_NONBLOCK: a FIFO swapped in after the caller's checks opens at once instead of waiting for a
+    // writer, and the type check below refuses it. Regular files ignore the flag.
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok(f)
 }
 
 #[cfg(test)]

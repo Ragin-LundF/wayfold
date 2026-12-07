@@ -2,12 +2,15 @@
 //! `servers.json`. Passwords never get in: a `user:password@` part is cut before an address is kept,
 //! and again when the file is read.
 
+use crate::net::display_name;
 use crate::platform::check_server_address;
 use crate::storage;
 use serde::{Deserialize, Serialize};
 
 /// Unsaved entries kept; saved ones never count against it.
 pub const MAX_RECENT: usize = 20;
+/// Longest own name of a server, in characters.
+pub const MAX_ALIAS: usize = 64;
 const FILE: &str = "servers";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,9 +22,23 @@ pub struct ServerEntry {
     pub last_used: u64,
     #[serde(default)]
     pub saved: bool,
+    /// The server's own name (T-389), e.g. "NAS" for an IP address. A label only, never part of an address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    /// The SFTP connection id (`user@host:port`) of the last connect, so a tab restored after a
+    /// restart finds its entry even when the address names an `~/.ssh/config` host. Only compared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
 }
 
-/// Entries in display order: saved first (by name), then the rest by last use, newest first.
+impl ServerEntry {
+    /// What the lists show: the server's own name, else its host.
+    pub fn label(&self) -> &str {
+        self.alias.as_deref().unwrap_or(&self.name)
+    }
+}
+
+/// Entries in display order: saved first (by label), then the rest by last use, newest first.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Servers {
     #[serde(default)]
@@ -55,7 +72,14 @@ impl Servers {
         let url = normalize(address)?;
         match self.entries.iter_mut().find(|e| e.url == url) {
             Some(e) => e.last_used = now,
-            None => self.entries.push(ServerEntry { name: host(&url).to_string(), url, last_used: now, saved: false }),
+            None => self.entries.push(ServerEntry {
+                name: host(&url).to_string(),
+                url,
+                last_used: now,
+                saved: false,
+                alias: None,
+                connection: None,
+            }),
         }
         self.tidy();
         Ok(())
@@ -79,12 +103,41 @@ impl Servers {
         self.tidy();
     }
 
+    /// The own name of the entry for `address`, if it has one.
+    pub fn alias_for(&self, address: &str) -> Option<&str> {
+        let url = normalize(address).ok()?;
+        self.entries.iter().find(|e| e.url == url)?.alias.as_deref()
+    }
+
+    /// Gives the entry for `address` its own name; a name that is empty after trimming removes it.
+    /// False when `address` is not in the list (nothing is added then).
+    pub fn set_alias(&mut self, address: &str, alias: &str) -> bool {
+        let Ok(url) = normalize(address) else { return false };
+        let Some(e) = self.entries.iter_mut().find(|e| e.url == url) else { return false };
+        e.alias = clean_alias(alias);
+        self.tidy();
+        true
+    }
+
+    /// Notes that `address` connected as SFTP connection `id`.
+    pub fn set_connection(&mut self, address: &str, id: &str) {
+        let Ok(url) = normalize(address) else { return };
+        if let Some(e) = self.entries.iter_mut().find(|e| e.url == url) {
+            e.connection = Some(id.to_owned());
+        }
+    }
+
+    /// The kept address that last connected as SFTP connection `id`.
+    pub fn address_for(&self, id: &str) -> Option<&str> {
+        self.entries.iter().find(|e| e.connection.as_deref() == Some(id)).map(|e| e.url.as_str())
+    }
+
     pub fn remove(&mut self, url: &str) {
         self.entries.retain(|e| e.url != url);
     }
 
     /// The file is not trusted: entries are checked against the allow-list and stripped again, names
-    /// come from the host, and entries that normalize to the same URL are merged.
+    /// come from the host, own names are cleaned, and entries that normalize to the same URL are merged.
     fn sanitized(self) -> Self {
         let mut out = Servers::default();
         for e in self.entries {
@@ -93,8 +146,13 @@ impl Servers {
                 Some(x) => {
                     x.saved |= e.saved;
                     x.last_used = x.last_used.max(e.last_used);
+                    x.alias = x.alias.take().or_else(|| e.alias.as_deref().and_then(clean_alias));
+                    x.connection = x.connection.take().or(e.connection);
                 }
-                None => out.entries.push(ServerEntry { name: host(&url).to_string(), url, ..e }),
+                None => {
+                    let alias = e.alias.as_deref().and_then(clean_alias);
+                    out.entries.push(ServerEntry { name: host(&url).to_string(), url, alias, ..e });
+                }
             }
         }
         out.tidy();
@@ -105,7 +163,7 @@ impl Servers {
         self.entries.sort_by(|a, b| {
             b.saved
                 .cmp(&a.saved)
-                .then_with(|| if a.saved { a.name.to_lowercase().cmp(&b.name.to_lowercase()) } else { b.last_used.cmp(&a.last_used) })
+                .then_with(|| if a.saved { a.label().to_lowercase().cmp(&b.label().to_lowercase()) } else { b.last_used.cmp(&a.last_used) })
         });
         let mut unsaved = 0;
         self.entries.retain(|e| {
@@ -140,6 +198,20 @@ fn normalize(address: &str) -> Result<String, String> {
         return Err("The server address has no host".into());
     }
     Ok(url.trim_end_matches('/').to_string())
+}
+
+/// A server's own name as kept: one line (line breaks and other control characters become spaces)
+/// without text-direction or invisible characters (they could make a label read as another host),
+/// trimmed, at most `MAX_ALIAS` characters; `None` when empty.
+fn clean_alias(alias: &str) -> Option<String> {
+    let one_line: String = alias.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect();
+    // ZWJ and ZWNJ stay: emoji sequences and some scripts need them.
+    let shown = display_name(&one_line).replace(['\u{200b}', '\u{2060}', '\u{feff}'], "");
+    // shortcut: the cap counts chars and may split a grapheme (an emoji sequence) at the end; count
+    // graphemes if long names with such sequences show up.
+    let alias: String = shown.trim().chars().take(MAX_ALIAS).collect();
+    let alias = alias.trim_end();
+    (!alias.is_empty()).then(|| alias.to_owned())
 }
 
 /// True when `host_port` has no port or only digits after the host's `:` (`[v6]:445` included).
@@ -283,6 +355,18 @@ mod tests {
     }
 
     #[test]
+    fn sftp_addresses_are_kept_without_the_password() {
+        let mut s = Servers::default();
+        s.record("sftp://me@Files.Example.com:2222", 1).unwrap();
+        s.record("sftp://me@[fe80::1]:22", 2).unwrap();
+        assert_eq!(urls(&s), ["sftp://me@[fe80::1]:22", "sftp://me@files.example.com:2222"]);
+        let json = r#"{"entries":[{"url":"sftp://user:pw@host","name":"x","last_used":3}]}"#;
+        let s = serde_json::from_str::<Servers>(json).unwrap().sanitized();
+        assert_eq!(urls(&s), ["sftp://user@host"]);
+        assert!(!serde_json::to_string(&s).unwrap().contains("pw"));
+    }
+
+    #[test]
     fn host_ignores_user_port_and_path() {
         assert_eq!(host("smb://me@nas.local:445/share"), "nas.local");
         assert_eq!(host("smb://[fe80::1]:445/x"), "fe80::1");
@@ -302,6 +386,63 @@ mod tests {
         assert!(!String::from_utf8_lossy(&bytes).contains("secret"));
         let back = serde_json::from_slice::<Servers>(&bytes).unwrap().sanitized();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn an_own_name_round_trips_and_an_old_file_without_one_loads_unchanged() {
+        let old = r#"{"entries":[{"url":"sftp://me@192.168.1.20:22","name":"192.168.1.20","last_used":4,"saved":true}]}"#;
+        let mut s = serde_json::from_str::<Servers>(old).unwrap().sanitized();
+        assert_eq!(s.entries()[0].alias, None);
+        assert_eq!(s.entries()[0].label(), "192.168.1.20");
+        assert!(!serde_json::to_string(&s).unwrap().contains("alias"), "nothing new is written for an entry without a name");
+
+        s.set_alias("SFTP://me@192.168.1.20:22/", "  NAS  ");
+        assert_eq!(s.alias_for("sftp://me@192.168.1.20:22"), Some("NAS"), "looked up by the normalized address");
+        assert_eq!(s.entries()[0].label(), "NAS");
+        assert_eq!(s.entries()[0].url, "sftp://me@192.168.1.20:22", "the address stays the real one");
+        let back = serde_json::from_str::<Servers>(&serde_json::to_string(&s).unwrap()).unwrap().sanitized();
+        assert_eq!(back, s);
+
+        s.set_alias("sftp://me@192.168.1.20:22", "   ");
+        assert_eq!(s.alias_for("sftp://me@192.168.1.20:22"), None, "a blank name clears it");
+        assert!(!s.set_alias("sftp://me@unknown.test:22", "Ghost"));
+        assert_eq!(s.entries().len(), 1, "a name for an address not in the list adds nothing");
+    }
+
+    #[test]
+    fn an_own_name_is_one_line_without_direction_marks_and_capped() {
+        let mut s = Servers::default();
+        s.record("sftp://me@nas.test", 1).unwrap();
+        s.set_alias("sftp://me@nas.test", "Home\nNAS\u{202e}txt.exe\t");
+        assert_eq!(s.alias_for("sftp://me@nas.test"), Some("Home NAStxt.exe"), "a line break becomes a space");
+        s.set_alias("sftp://me@nas.test", "A\u{2028}B\u{061c}C\u{200b}D\u{feff}");
+        assert_eq!(s.alias_for("sftp://me@nas.test"), Some("A BCD"), "line separators, bidi and zero-width marks");
+        s.set_alias("sftp://me@nas.test", &"x".repeat(MAX_ALIAS + 10));
+        assert_eq!(s.alias_for("sftp://me@nas.test").map(str::len), Some(MAX_ALIAS));
+
+        let json = r#"{"entries":[{"url":"sftp://me@nas.test","name":"n","alias":" \u0007\u202e "},{"url":"sftp://a@b.test","name":"b","alias":"B\nox"}]}"#;
+        let s = serde_json::from_str::<Servers>(json).unwrap().sanitized();
+        assert_eq!(s.alias_for("sftp://me@nas.test"), None, "a hand-edited name is cleaned on load");
+        assert_eq!(s.alias_for("sftp://a@b.test"), Some("B ox"));
+    }
+
+    #[test]
+    fn a_restored_connection_id_finds_its_entry_however_the_address_was_typed() {
+        let mut s = Servers::default();
+        for (address, id) in
+            [("sftp://mybox", "me@box.test:22"), ("sftp://me@nas", "me@nas:22"), ("sftp://me%40corp@srv.test", "me@corp@srv.test:22")]
+        {
+            s.record(address, 1).unwrap();
+            s.set_connection(address, id);
+        }
+        assert_eq!(s.address_for("me@box.test:22"), Some("sftp://mybox"), "an ~/.ssh/config host");
+        assert_eq!(s.address_for("me@nas:22"), Some("sftp://me@nas"), "the port-less form");
+        assert_eq!(s.address_for("me@corp@srv.test:22"), Some("sftp://me%40corp@srv.test"), "a %-escaped user");
+        assert_eq!(s.address_for("me@other.test:22"), None);
+
+        s.set_alias("sftp://me@nas", "NAS");
+        let back = serde_json::from_str::<Servers>(&serde_json::to_string(&s).unwrap()).unwrap().sanitized();
+        assert_eq!(back.address_for("me@nas:22").and_then(|address| back.alias_for(address)), Some("NAS"), "kept in servers.json");
     }
 
     #[test]

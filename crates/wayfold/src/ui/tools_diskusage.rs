@@ -1,22 +1,25 @@
 //! Disk usage dialog (P04): scan progress + Cancel, squarified treemap of the current node
 //! (plain absolutely positioned divs), breadcrumb drill-down, sortable list of children and
 //! a logical/allocated toggle. The scan runs on the pools; its tree lives only in this view.
-//! Right-click on a row or tile: show it in the browser, or move it to the Trash.
+//! Right-click on a row or tile: show it in the browser, or move it to the Trash. "Find Duplicates"
+//! swaps the treemap for the duplicate finder of the shown folder (`tools_duplicates`).
 
 use crate::ui::browser::icon;
 use crate::ui::fileops::{Segment, footer, segmented};
 use crate::ui::theme::{Palette, palette};
 use crate::ui::tools::table_cell;
+use crate::ui::tools_duplicates::DuplicatesView;
+use crate::ui::transfers::CountingBar;
 use crate::ui::workspace::{CancelGuard, Workspace};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{ContextMenu, ContextMenuExt, PopupMenuItem};
-use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use wayfold_core::diskusage::{self, UsageEvent, UsageNode, UsageReport, squarify};
 use wayfold_core::fs::format_size;
 use wayfold_core::ops::{self, ItemOutcome};
@@ -40,7 +43,8 @@ enum SortKey {
 
 pub struct DiskUsageView {
     root: PathBuf,
-    report: Option<UsageReport>,
+    /// Shared with the duplicate finder's worker while it collects its candidates.
+    report: Option<Arc<UsageReport>>,
     progress: (u64, u64),
     /// Child indices from the root to the shown node.
     drill: Vec<usize>,
@@ -51,6 +55,8 @@ pub struct DiskUsageView {
     workspace: WeakEntity<Workspace>,
     /// Last failed Move to Trash, shown until the next one.
     trash_error: Option<String>,
+    /// The duplicate finder, while it replaces the treemap and list.
+    pub(crate) dups: Option<Entity<DuplicatesView>>,
 }
 
 impl DiskUsageView {
@@ -68,7 +74,7 @@ impl DiskUsageView {
                     match last {
                         UsageEvent::Progress { items, allocated } => v.progress = (items, allocated),
                         UsageEvent::Done(report) => {
-                            v.report = Some(*report);
+                            v.report = Some(Arc::from(report));
                             v.running = false;
                         }
                     }
@@ -90,6 +96,7 @@ impl DiskUsageView {
             running: true,
             workspace,
             trash_error: None,
+            dups: None,
         }
     }
 
@@ -137,9 +144,14 @@ impl DiskUsageView {
         (!n.folded).then_some(path)
     }
 
-    /// Closes the dialog and shows the item in the browser (a file selected in its folder).
     fn reveal_child(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = self.child_path(ix) else { return };
+        if let Some(path) = self.child_path(ix) {
+            self.reveal_path(path, window, cx);
+        }
+    }
+
+    /// Closes the dialog and shows the item in the browser (a file selected in its folder).
+    pub(crate) fn reveal_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         window.close_dialog(cx);
         self.workspace
             .update(cx, |w, cx| {
@@ -175,6 +187,7 @@ impl DiskUsageView {
             .ok();
             workspace
                 .update(cx, |w, cx| {
+                    w.note_own_results(&results, undo.as_ref());
                     if let Some(u) = undo {
                         w.record_undo(u, cx);
                     }
@@ -188,8 +201,8 @@ impl DiskUsageView {
 
     /// Removes the node at `path` and subtracts its sizes from every ancestor. Walks by name, not
     /// index, because another trash may have shifted the indices since this one started.
-    fn remove_path(&mut self, path: &Path) {
-        let Some(report) = self.report.as_mut() else { return };
+    pub(crate) fn remove_path(&mut self, path: &Path) {
+        let Some(report) = self.report.as_mut().map(Arc::make_mut) else { return };
         let Ok(rel) = path.strip_prefix(&self.root) else { return };
         let names: Vec<&OsStr> = rel.iter().collect();
         let Some((last, parents)) = names.split_last() else { return };
@@ -223,6 +236,51 @@ impl DiskUsageView {
                 std::cmp::Ordering::Less => {}
             }
         }
+    }
+
+    /// Path of the shown node.
+    fn shown_path(&self) -> PathBuf {
+        let mut path = self.root.clone();
+        let Some(report) = &self.report else { return path };
+        let mut n = &report.root;
+        for &i in &self.drill {
+            n = &n.children[i];
+            path.push(&n.name);
+        }
+        path
+    }
+
+    /// The scan tree, for a worker, and `path` relative to its root.
+    pub(crate) fn shared_tree(&self, path: &Path) -> Option<(Arc<UsageReport>, PathBuf)> {
+        Some((self.report.clone()?, path.strip_prefix(&self.root).ok()?.to_path_buf()))
+    }
+
+    /// Opens the duplicate finder on the shown folder and starts its search with the default minimum size.
+    fn find_duplicates(&mut self, cx: &mut Context<Self>) {
+        let root = self.shown_path();
+        let Some(tree) = self.shared_tree(&root) else { return };
+        let (disk_usage, workspace) = (cx.entity().downgrade(), self.workspace.clone());
+        self.dups = Some(cx.new(|cx| DuplicatesView::new(root, tree, disk_usage, workspace, cx)));
+        cx.notify();
+    }
+
+    fn render_dups(&self, dups: Entity<DuplicatesView>, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let folder = self.shown_path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(Button::new("dups-back").xsmall().icon(icon("arrow-left")).label("Disk Usage").on_click(cx.listener(
+                        |v, _, _, cx| {
+                            v.dups = None;
+                            cx.notify();
+                        },
+                    )))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(format!("Duplicates in {folder}"))),
+            )
+            .child(dups)
     }
 
     #[cfg(test)]
@@ -397,8 +455,9 @@ impl Render for DiskUsageView {
             true => "Space the items really use on the volume (whole blocks, after compression).",
             false => "Sum of the file sizes as apps report them.",
         };
-        let body = match (self.running, self.node()) {
-            (true, _) => v_flex()
+        let body = match (self.running, self.node(), self.dups.clone()) {
+            (false, Some(_), Some(dups)) => self.render_dups(dups, p, cx).into_any_element(),
+            (true, _, _) => v_flex()
                 .gap_2()
                 .child(div().text_sm().child(format!(
                     "Scanning {} … {} items, {} on disk",
@@ -406,11 +465,20 @@ impl Render for DiskUsageView {
                     self.progress.0,
                     format_size(self.progress.1)
                 )))
-                .child(Progress::new("du-progress").loading(true))
+                .child(CountingBar { id: "du-progress".into() })
                 .into_any_element(),
-            (false, Some(node)) => v_flex()
+            (false, Some(node), None) => v_flex()
                 .gap_2()
-                .child(self.render_breadcrumb(p, cx))
+                .child(
+                    h_flex().gap_2().items_center().child(div().flex_1().min_w_0().child(self.render_breadcrumb(p, cx))).child(
+                        Button::new("du-find-dups")
+                            .small()
+                            .icon(icon("files"))
+                            .label("Find Duplicates")
+                            .tooltip("Find files with the same content in this folder")
+                            .on_click(cx.listener(|v, _, _, cx| v.find_duplicates(cx))),
+                    ),
+                )
                 .child(div().text_sm().text_color(p.muted).child(format!(
                     "{} logical · {} on disk · {} items",
                     format_size(node.logical),
@@ -420,7 +488,7 @@ impl Render for DiskUsageView {
                 .child(self.render_treemap(node, p, cx))
                 .child(self.render_list(p, cx))
                 .into_any_element(),
-            (false, None) => div().child("No data").into_any_element(),
+            (false, None, _) => div().child("No data").into_any_element(),
         };
         let report = self.report.as_ref();
         let cancelled = report.is_some_and(|r| r.cancelled);

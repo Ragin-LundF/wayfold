@@ -31,10 +31,11 @@ fn target_dir(w: &Workspace, first_source: &Path) -> PathBuf {
     }
 }
 
-pub fn open_compare(w: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
-    // Two selected folders: compare them. Else two panes: their folders. One pane: the folder and its parent.
+/// What Compare Folders compares: two selected folders, else the folders of both panes, else the
+/// folder and its parent.
+pub(crate) fn compared_folders(w: &Workspace) -> (PathBuf, PathBuf) {
     let selected = w.selected_entries();
-    let (left, right) = match (selected.as_slice(), w.panes.as_slice()) {
+    match (selected.as_slice(), w.panes.as_slice()) {
         ([a, b], _) if a.is_dir() && b.is_dir() => (a.path.clone(), b.path.clone()),
         (_, [a, b, ..]) => (a.tab().location.clone(), b.tab().location.clone()),
         _ => {
@@ -42,7 +43,11 @@ pub fn open_compare(w: &mut Workspace, window: &mut Window, cx: &mut Context<Wor
             let parent = here.parent().map(PathBuf::from).unwrap_or_else(|| here.clone());
             (here, parent)
         }
-    };
+    }
+}
+
+pub fn open_compare(w: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    let (left, right) = compared_folders(w);
     let workspace = cx.entity().downgrade();
     let view = cx.new(|cx| CompareView::new(left, right, workspace, window, cx));
     #[cfg(test)]

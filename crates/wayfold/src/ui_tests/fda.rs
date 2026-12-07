@@ -15,11 +15,11 @@ use wayfold_core::ops::TransferState;
 use wayfold_core::platform::{FULL_DISK_ACCESS_URL, script_test_fda, test_fda_opened};
 
 /// Restores the folder's mode on drop, so a failing assertion never leaves a locked temp folder.
-struct Locked(PathBuf);
+pub(super) struct Locked(PathBuf);
 
 impl Locked {
     /// `None` when the mode does not lock (running as root): the test then has nothing to prove.
-    fn new(dir: &Path, mode: u32) -> Option<Self> {
+    pub(super) fn new(dir: &Path, mode: u32) -> Option<Self> {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
         let locked = Self(dir.to_owned());
@@ -44,24 +44,24 @@ fn env_without_fda(files: &[&str]) -> Env {
     env
 }
 
-fn shown(cx: &mut VisualTestContext, id: &'static str) -> bool {
+pub(super) fn shown(cx: &mut VisualTestContext, id: &'static str) -> bool {
     cx.update(|window, cx| {
         window.render_frame(cx);
         window.try_find(id).is_some()
     })
 }
 
-fn click(ws: &Entity<Workspace>, cx: &mut VisualTestContext, id: &'static str) {
+pub(super) fn click(ws: &Entity<Workspace>, cx: &mut VisualTestContext, id: &'static str) {
     cx.update(|window, cx| window.click(id, cx));
     settle(ws, cx);
 }
 
-fn status(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> String {
+pub(super) fn status(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> String {
     ws.read_with(cx, |w, _| w.status.as_deref().unwrap_or_default().to_owned())
 }
 
 /// Pastes `work/a.txt` into the read-only `out` folder; transfer `ix` fails with "Permission denied".
-fn paste_denied(ws: &Entity<Workspace>, cx: &mut VisualTestContext, env: &Env, ix: usize) {
+pub(super) fn paste_denied(ws: &Entity<Workspace>, cx: &mut VisualTestContext, env: &Env, ix: usize) {
     put_on_clipboard(ws, cx, ClipMode::Copy, env.work().join("a.txt"));
     keys(ws, cx, "cmd-v");
     wait_state(ws, cx, ix, TransferState::Failed);

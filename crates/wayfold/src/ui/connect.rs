@@ -16,10 +16,18 @@ use gpui_kit::*;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use wayfold_core::platform;
+use wayfold_core::pool;
 use wayfold_core::servers::{ServerEntry, Servers};
+use wayfold_core::sftp::address as sftp;
+use wayfold_core::sftp::sshconfig;
 
-const HINT_EMPTY: &str = "For example smb://nas.local or afp://server";
-const KEYCHAIN_NOTE: &str = "Your password is never stored by WayFold. macOS asks for it and can keep it in your Keychain.";
+const PLACEHOLDER: &str = "smb://nas.local, sftp://me@server.com, or a name from ~/.ssh/config";
+const NAME_PLACEHOLDER: &str = "For example NAS, shown instead of the address";
+const HINT_EMPTY: &str = "For example smb://nas.local or sftp://me@server.com";
+/// macOS signs in to these servers itself.
+pub(crate) const KEYCHAIN_NOTE: &str = "Your password is never stored by WayFold. macOS asks for it and can keep it in your Keychain.";
+/// SFTP (and a bare `~/.ssh/config` name) signs in through WayFold's own sheet.
+pub(crate) const SFTP_NOTE: &str = "WayFold checks the server's key first. Passwords are kept in your Keychain only if you ask.";
 
 /// The app's one list of recent and saved servers, loaded at start.
 pub struct ServerStore(pub Servers);
@@ -46,6 +54,8 @@ pub fn record_connect(address: &str, cx: &mut App) {
 pub struct ConnectView {
     workspace: WeakEntity<Workspace>,
     input: Entity<InputState>,
+    /// The SFTP server's own name (T-389), kept once it connects; empty keeps the one it has.
+    name: Entity<InputState>,
     /// What the user typed; a row click fills the field without narrowing the list.
     filter: String,
     _subscription: Subscription,
@@ -53,7 +63,8 @@ pub struct ConnectView {
 
 impl ConnectView {
     pub fn new(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).default_value("smb://"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(PLACEHOLDER).default_value("smb://"));
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder(NAME_PLACEHOLDER));
         // Return reaches `connect` through the dialog's `on_ok` (its Enter binding wins over the field).
         let subscription = cx.subscribe(&input, |this, input, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -61,23 +72,55 @@ impl ConnectView {
                 cx.notify();
             }
         });
-        Self { workspace, input, filter: String::new(), _subscription: subscription }
+        Self { workspace, input, name, filter: String::new(), _subscription: subscription }
     }
 
     pub fn address_focus(&self, cx: &App) -> FocusHandle {
         self.input.focus_handle(cx)
     }
 
-    /// Hands a valid address to the workspace, which mounts it, and closes the dialog so macOS's
-    /// sign-in and volume picker are not hidden behind it. A bad address keeps the dialog open.
+    /// Hands a valid address to the workspace and closes the dialog, so macOS's sign-in and volume
+    /// picker are not hidden behind it; an `sftp://` address opens WayFold's own SFTP sheet instead.
+    /// A bad address keeps the dialog open. A bare name that `~/.ssh/config` has a `Host` line for
+    /// connects as `sftp://name`.
     pub fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let address = self.input.read(cx).value().to_string();
-        if let Err(e) = platform::check_server_address(&address) {
+        let name = address.trim().to_owned();
+        if !name.contains("://") && sftp::valid_host(&name) {
+            return self.connect_alias(name, address, window, cx);
+        }
+        self.connect_checked(address, window, cx);
+    }
+
+    /// Reads the config on a worker; a name it does not have gets the usual address error. Nothing
+    /// opens when the focus left the field Return came from meanwhile: Escape closed the dialog, or
+    /// an earlier Return's sheet took over (a second Return starts no second sheet).
+    fn connect_alias(&mut self, name: String, typed: String, window: &mut Window, cx: &mut Context<Self>) {
+        let alias = name.clone();
+        let lookup = pool::local().run(move || sshconfig::load_default().is_ok_and(|text| sshconfig::names_host(&alias, &text)));
+        let asked_from = window.focused(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let address = if lookup.await == Some(true) { format!("sftp://{name}") } else { typed };
+            let _ = this.update_in(cx, |v, window, cx| {
+                if asked_from.is_some_and(|focus| focus.is_focused(window)) {
+                    v.connect_checked(address, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn connect_checked(&mut self, address: String, window: &mut Window, cx: &mut Context<Self>) {
+        let checked = platform::check_server_address(&address)
+            .and_then(|address| if sftp::is_sftp(address) { sftp::parse(address).map(drop) } else { Ok(()) });
+        if let Err(e) = checked {
             window.push_notification(e, cx);
             return;
         }
-        let _ = self.workspace.update(cx, |w, cx| w.connect_server(&address, cx));
+        let name = self.name.read(cx).value().to_string();
+        // Closed first: the SFTP sheet is a dialog of its own.
         window.close_dialog(cx);
+        let _ = self.workspace.update(cx, |w, cx| w.connect_named(&address, name, window, cx));
     }
 
     #[cfg(test)]
@@ -90,13 +133,13 @@ impl ConnectView {
         self.input.read(cx).value().to_string()
     }
 
-    /// Entries whose name or URL contains the typed text; a bare `scheme://` filters nothing.
+    /// Entries whose name, own name or URL contains the typed text; a bare `scheme://` filters nothing.
     fn visible(&self, cx: &App) -> Vec<ServerEntry> {
         let filter = match self.filter.split_once("://") {
             Some((_, "")) => "",
             _ => self.filter.as_str(),
         };
-        let hit = |e: &ServerEntry| e.name.to_lowercase().contains(filter) || e.url.to_lowercase().contains(filter);
+        let hit = |e: &ServerEntry| [e.name.as_str(), e.label(), &e.url].iter().any(|text| text.to_lowercase().contains(filter));
         cx.global::<ServerStore>().0.entries().iter().filter(|e| hit(e)).cloned().collect()
     }
 
@@ -131,21 +174,21 @@ impl ConnectView {
                 icon_button(
                     format!("server-star-{}", e.url),
                     if e.saved { "star-fill" } else { "star" },
-                    label_star(&e.name, e.saved),
+                    label_star(e.label(), e.saved),
                     tip,
                     cx,
                     move |_, _window, cx| update_servers(cx, |s| s.toggle_saved(&star_url, now_secs())),
                 )
                 .text_color(if e.saved { p.accent } else { p.muted }),
             )
-            .child(div().w(px(130.)).truncate().text_color(p.text).child(e.name.clone()))
+            .child(div().w(px(130.)).truncate().text_color(p.text).child(e.label().to_owned()))
             .child(div().flex_1().min_w_0().truncate().text_color(p.muted).child(e.url.clone()))
             .child(div().text_color(p.muted).child(when))
             .child(
                 icon_button(
                     format!("server-remove-{}", e.url),
                     "x",
-                    label_remove_server(&e.name),
+                    label_remove_server(e.label()),
                     "Remove from this list",
                     cx,
                     move |this, window, cx| {
@@ -163,11 +206,16 @@ impl ConnectView {
 impl Render for ConnectView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
+        let typed = self.input.read(cx).value();
+        let typed = typed.trim();
+        let sftp_like = if typed.contains("://") { sftp::is_sftp(typed) } else { !typed.is_empty() };
+        let note = if sftp_like { SFTP_NOTE } else { KEYCHAIN_NOTE };
         let now = now_secs();
         let rows: Vec<_> = self.visible(cx).into_iter().map(|e| self.row(e, now, &p, cx)).collect();
         v_flex()
             .gap_2()
             .child(field("Server address", Input::new(&self.input)))
+            .when(sftp_like, |d| d.child(field("Name (optional)", Input::new(&self.name).aria_label("Server name"))))
             .when(cx.global::<ServerStore>().0.entries().is_empty(), |d| {
                 d.child(div().id("server-hint").test_support().text_sm().text_color(p.muted).child(HINT_EMPTY))
             })
@@ -185,7 +233,7 @@ impl Render for ConnectView {
                         .test_support(),
                 )
             })
-            .child(div().mt_2().text_sm().text_color(p.muted).child(KEYCHAIN_NOTE))
+            .child(div().id("server-note").aria_label(note).mt_2().text_sm().text_color(p.muted).child(note).test_support())
     }
 }
 
@@ -236,7 +284,8 @@ pub(crate) fn last_used_text(last_used: u64, now: u64) -> String {
 }
 
 pub(crate) fn label_server_row(e: &ServerEntry, when: &str) -> String {
-    if e.saved { format!("{}, {}, saved", e.name, e.url) } else { format!("{}, {}, not saved, last used {when}", e.name, e.url) }
+    let name = e.label();
+    if e.saved { format!("{name}, {}, saved", e.url) } else { format!("{name}, {}, not saved, last used {when}", e.url) }
 }
 
 pub(crate) fn label_star(name: &str, saved: bool) -> String {

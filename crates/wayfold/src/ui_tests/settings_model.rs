@@ -102,8 +102,8 @@ fn changed_settings_are_saved_and_restored_on_the_next_start(cx: &mut TestAppCon
     settle_until(&ws, cx, "settings saved", |_| storage::load::<Settings>("settings") == expected);
 
     let (_reopened, cx) = open(cx, &env);
-    // A start with a settings file is not a first start, so the key preset prompt counts as asked (FW-26).
-    assert_eq!(cx.read(|cx| cx.global::<Settings>().clone()), Settings { key_preset_asked: true, ..expected.clone() });
+    // A start with a settings file is not a first start: the key preset prompt counts as asked (FW-26), the welcome as shown (NW-71).
+    assert_eq!(cx.read(|cx| cx.global::<Settings>().clone()), Settings { key_preset_asked: true, welcome_shown: true, ..expected.clone() });
     assert!(expected.light_theme, "the seeded value survives later saves");
 }
 
@@ -114,6 +114,15 @@ fn scroll_bars_are_shown_by_default_also_for_files_without_the_field() {
     assert!(old.show_scrollbars, "a settings file from before T-240 shows the bars");
 
     let off = Settings { show_scrollbars: false, ..Settings::default() };
+    assert_eq!(serde_json::from_str::<Settings>(&serde_json::to_string(&off).unwrap()).unwrap(), off);
+}
+
+#[test]
+fn git_status_is_shown_by_default_also_for_files_without_the_field() {
+    let old: Settings = serde_json::from_str(r#"{"light_theme":true}"#).unwrap();
+    assert!(old.show_git_status, "a settings file from before NW-08 shows the badges");
+
+    let off = Settings { show_git_status: false, ..Settings::default() };
     assert_eq!(serde_json::from_str::<Settings>(&serde_json::to_string(&off).unwrap()).unwrap(), off);
 }
 

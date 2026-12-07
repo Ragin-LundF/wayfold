@@ -1,22 +1,23 @@
 //! Compare folders dialog (F07): two paths, mode, streamed virtualized diff table with a
 //! direction per row, plan preview and apply through the transfer queue (which revalidates
-//! and asks on conflicts). Nothing is ever deleted.
+//! and asks on conflicts). A one-way sync (T-362) only sets the row directions for Apply. Nothing is
+//! ever deleted.
 
 use crate::ui::browser::icon;
 use crate::ui::fileops::{Segment, field, footer, segmented};
 use crate::ui::theme::{Palette, palette};
 use crate::ui::tools::table_cell;
+use crate::ui::transfers::CountingBar;
 use crate::ui::workspace::{CancelGuard, Workspace};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::progress::Progress;
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::PathBuf;
-use wayfold_core::compare::{self, CompareEvent, CompareMode, CopyStep, DiffRow, DiffStatus, Direction};
+use wayfold_core::compare::{self, CompareEvent, CompareMode, CopyStep, DiffRow, DiffStatus, Direction, SyncPlan};
 use wayfold_core::fs::format_size;
 use wayfold_core::ops::TransferMode;
 
@@ -41,7 +42,11 @@ pub struct CompareView {
     scan: Option<(CancelGuard, Task<()>)>,
     pub(crate) running: bool,
     cancelled: bool,
-    show_plan: bool,
+    pub(crate) show_plan: bool,
+    /// What the last sync button chose; cleared when a row's direction is changed by hand.
+    sync: Option<SyncPlan>,
+    /// Items the last Apply queued; the rows are cleared until the next compare.
+    queued: Option<usize>,
 }
 
 impl CompareView {
@@ -62,6 +67,8 @@ impl CompareView {
             running: false,
             cancelled: false,
             show_plan: false,
+            sync: None,
+            queued: None,
         }
     }
 
@@ -72,6 +79,8 @@ impl CompareView {
         self.visible.clear();
         self.cancelled = false;
         self.show_plan = false;
+        self.sync = None;
+        self.queued = None;
         self.roots = Some((left.clone(), right.clone()));
         let handle = compare::start_compare(left, right, self.mode);
         let events = handle.events.clone();
@@ -128,6 +137,21 @@ impl CompareView {
         cx.notify();
     }
 
+    /// Directs every row the sync copies to `dir` and all others to Skip, replacing earlier choices,
+    /// and shows the plan. Nothing is copied before Apply.
+    fn sync(&mut self, dir: Direction, cx: &mut Context<Self>) {
+        let plan = compare::sync_plan(self.rows.iter().map(|(row, _)| row), dir);
+        for (_, d) in &mut self.rows {
+            *d = Direction::Skip;
+        }
+        for &ix in &plan.copy {
+            self.rows[ix].1 = dir;
+        }
+        self.sync = Some(plan);
+        self.show_plan = true;
+        cx.notify();
+    }
+
     fn plan(&self) -> Vec<CopyStep> {
         match &self.roots {
             Some((l, r)) => compare::copy_plan(l, r, &self.rows),
@@ -140,7 +164,7 @@ impl CompareView {
         if plan.is_empty() {
             return;
         }
-        window.close_dialog(cx);
+        let queued = plan.iter().map(|step| step.sources.len()).sum();
         self.workspace
             .update(cx, |w, cx| {
                 for step in plan {
@@ -148,6 +172,13 @@ impl CompareView {
                 }
             })
             .ok();
+        // The rows are stale now: the dialog stays open so the result can be compared again (T-362 R6).
+        self.rows.clear();
+        self.visible.clear();
+        self.sync = None;
+        self.show_plan = false;
+        self.queued = Some(queued);
+        cx.notify();
     }
 
     fn render_row(&self, ix: usize, p: Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -167,6 +198,7 @@ impl CompareView {
                 .disabled(!row.allows(d))
                 .on_click(cx.listener(move |v, _, _, cx| {
                     v.rows[ix].1 = d;
+                    v.sync = None;
                     cx.notify();
                 }))
         };
@@ -225,6 +257,22 @@ impl CompareView {
     }
 }
 
+/// The line under the sync buttons: what the last sync chose or how many items Apply queued.
+fn sync_status(sync: Option<&SyncPlan>, queued: Option<usize>) -> Option<String> {
+    if let Some(n) = queued {
+        return Some(format!("Queued {n} item(s) for copying. Compare again when the copies are done."));
+    }
+    sync.map(|s| {
+        format!(
+            "{} to copy, {} skipped: target newer, {} skipped: unclear, {} only on target (kept)",
+            s.copy.len(),
+            s.target_newer,
+            s.undecided,
+            s.extras
+        )
+    })
+}
+
 fn status_style(s: &DiffStatus, p: Palette) -> (SharedString, &'static str, Hsla) {
     match s {
         DiffStatus::LeftOnly => ("Only left".into(), "arrow-left", p.accent),
@@ -259,6 +307,26 @@ impl Render for CompareView {
                 cx.notify();
             }),
         );
+        let can_sync = !running && !self.rows.is_empty();
+        let sync_button = |id: &'static str, label: &'static str, dir: Direction, cx: &mut Context<Self>| {
+            Button::new(id).small().label(label).disabled(!can_sync).on_click(cx.listener(move |v, _, _, cx| v.sync(dir, cx)))
+        };
+        let sync_row = h_flex()
+            .gap_2()
+            .items_center()
+            .child(sync_button("cmp-sync-right", "Sync → (new and newer)", Direction::LeftToRight, cx))
+            .child(sync_button("cmp-sync-left", "← Sync (new and newer)", Direction::RightToLeft, cx))
+            .children(sync_status(self.sync.as_ref(), self.queued).map(|text| {
+                let text = SharedString::from(text);
+                div()
+                    .id("cmp-sync-status")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(text.clone())
+                    .text_sm()
+                    .text_color(p.muted)
+                    .child(text)
+            }));
         let planned = self.rows.iter().filter(|(r, d)| *d != Direction::Skip && r.allows(*d)).count();
         let list = uniform_list(
             "cmp-rows",
@@ -291,10 +359,13 @@ impl Render for CompareView {
                     )
                     .child(match running {
                         true => Button::new("cmp-cancel").label("Stop").on_click(cx.listener(|v, _, _, cx| v.cancel(cx))),
-                        false => Button::new("cmp-start").primary().label("Compare").on_click(cx.listener(|v, _, _, cx| v.start(cx))),
+                        false => Button::new("cmp-start")
+                            .primary()
+                            .label(if self.queued.is_some() { "Compare again" } else { "Compare" })
+                            .on_click(cx.listener(|v, _, _, cx| v.start(cx))),
                     }),
             )
-            .when(running, |d| d.child(Progress::new("cmp-progress").loading(true)))
+            .when(running, |d| d.child(CountingBar { id: "cmp-progress".into() }))
             .child(
                 h_flex()
                     .text_sm()
@@ -302,6 +373,7 @@ impl Render for CompareView {
                     .child(summary)
                     .when(self.cancelled, |d| d.child(div().ml_2().text_color(p.warning).child("· Stopped: results are incomplete"))),
             )
+            .child(sync_row)
             .child(
                 v_flex()
                     .border_1()

@@ -16,7 +16,7 @@ pub const QUIET_AFTER: Duration = Duration::from_secs(10 * 60);
 /// Executable name and display name of each known agent; T1 saw both as native binaries.
 // shortcut: an npm-installed agent runs as `node`, and a wrapper script named `claude` runs as its
 // shell (e.g. `bash`); neither is detected. Add an argv check (sysctl KERN_PROCARGS2) when seen.
-const AGENTS: [(&str, &str); 2] = [("claude", "Claude Code"), ("codex", "Codex")];
+pub const AGENTS: [(&str, &str); 2] = [("claude", "Claude Code"), ("codex", "Codex")];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentActivity {
@@ -30,6 +30,14 @@ pub enum AgentActivity {
     /// A turn completed; the user is next.
     Finished,
     Error,
+}
+
+impl AgentActivity {
+    /// T364-Q3: changes in the agent's folder may be its own while it works, runs without a status yet or
+    /// waits on the user mid-turn; Ready, Finished and Error end its active period.
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Working | Self::Running | Self::Waiting(_))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

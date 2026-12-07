@@ -25,8 +25,12 @@ impl PathCompletion {
     }
 }
 
-/// Split typed text into the folder to list and the name prefix to match.
+/// Split typed text into the folder to list and the name prefix to match. In a server folder the
+/// typed text is a path on the server, so the local disk is never listed for it.
 pub fn split_query(query: &str, base: &Path, home: &Path) -> (PathBuf, String) {
+    if wayfold_core::fs::is_virtual(base) {
+        return (base.to_path_buf(), query.to_string());
+    }
     if query.is_empty() || query.ends_with('/') {
         return (resolve_input(if query.is_empty() { "." } else { query }, base, home), String::new());
     }
@@ -39,6 +43,10 @@ pub fn split_query(query: &str, base: &Path, home: &Path) -> (PathBuf, String) {
 
 /// Matching subfolders, at most 50, sorted. Blocking.
 pub fn matches(dir: &Path, prefix: &str, show_hidden: bool) -> Vec<PathBuf> {
+    // shortcut: no completion in remote folders (NW-97); list through `fs::list_dir` if users ask.
+    if wayfold_core::fs::is_virtual(dir) {
+        return vec![];
+    }
     let p = prefix.to_lowercase();
     let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
     let mut v: Vec<PathBuf> = rd
@@ -141,6 +149,8 @@ mod tests {
         assert_eq!(split_query("~/Doc", Path::new("/x"), home), (PathBuf::from("/Users/me"), "Doc".into()));
         assert_eq!(split_query("/usr/", Path::new("/x"), home), (PathBuf::from("/usr"), String::new()));
         assert_eq!(split_query("sub", Path::new("/x"), home), (PathBuf::from("/x"), "sub".into()));
+        let remote = wayfold_core::fs::virtual_path("me@h:22", Path::new("/srv"));
+        assert_eq!(split_query("/usr/", &remote, home).0, remote, "a server folder never lists the local /usr");
         let t = tempfile::tempdir().unwrap();
         for d in ["Projects", "Pictures", "Public", ".hidden"] {
             std::fs::create_dir(t.path().join(d)).unwrap();

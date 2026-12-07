@@ -56,6 +56,11 @@ pub fn write_file_urls(paths: &[PathBuf]) -> Option<i64> {
     pb.writeObjects(&array).then(|| pb.changeCount() as i64)
 }
 
+/// Empties the pasteboard; returns the change count afterwards.
+pub fn clear() -> Option<i64> {
+    Some(pasteboard().clearContents() as i64)
+}
+
 pub fn change_count() -> Option<i64> {
     Some(pasteboard().changeCount() as i64)
 }

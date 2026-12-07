@@ -41,6 +41,8 @@ pub struct Settings {
     pub terminal_shell: Option<PathBuf>,
     /// Spec 08 R4: the bound browser pane opens the folder of a coding agent that starts in a terminal.
     pub open_agent_folder: bool,
+    /// NW-40: watch an active agent's folder and note which files change meanwhile (memory only).
+    pub track_agent_changes: bool,
     /// FW-09: app bundle for `Open in <Editor>`; `None` hides the command.
     pub external_editor: Option<PathBuf>,
     /// FW-09: app bundle for `Open in <Terminal>`; `None` hides the command.
@@ -49,6 +51,11 @@ pub struct Settings {
     pub show_recent_folders: bool,
     /// T-240: an always-visible vertical bar in browser views and the sidebar, the hint that more follows.
     pub show_scrollbars: bool,
+    /// NW-08: git status letters in the list and columns views; off starts no `git status` at all.
+    pub show_git_status: bool,
+    /// NW-37: rows changed within this window get a history icon and a highlighted time (T364-Q2: 15 min, on).
+    #[serde(deserialize_with = "known_or_default")]
+    pub recent_changes: RecentChanges,
     /// FW-24: how new copies and moves check their targets; opt-in (FW-Q4).
     #[serde(deserialize_with = "known_or_default")]
     pub transfer_verify: Verify,
@@ -59,8 +66,12 @@ pub struct Settings {
     pub sidebar_collapsed: Vec<SidebarSection>,
     /// FW-26: extra keys over the defaults; a user `keymap.json` still wins.
     pub key_preset: KeyPreset,
-    /// FW-26: the preset question was shown (on the first start); it never shows again.
+    /// Unused since NW-72 (the welcome sheet replaced the preset question); kept so old files load.
     pub key_preset_asked: bool,
+    /// T-369: the one-time tip about folder sync was shown (existing users get it too); it never shows again.
+    pub sync_tip_shown: bool,
+    /// NW-71: the welcome sheet was shown (on the first start); it never shows by itself again.
+    pub welcome_shown: bool,
 }
 
 impl Default for Settings {
@@ -80,16 +91,21 @@ impl Default for Settings {
             terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE,
             terminal_shell: None,
             open_agent_folder: true,
+            track_agent_changes: true,
             external_editor: None,
             external_terminal: None,
             show_network_devices: true,
             show_recent_folders: true,
             show_scrollbars: true,
+            show_git_status: true,
+            recent_changes: RecentChanges::default(),
             transfer_verify: Verify::Off,
             sidebar_order: SidebarSection::ALL.to_vec(),
             sidebar_collapsed: Vec::new(),
             key_preset: KeyPreset::default(),
             key_preset_asked: false,
+            sync_tip_shown: false,
+            welcome_shown: false,
         }
     }
 }
@@ -147,6 +163,32 @@ pub enum Accent {
     Yellow,
     Green,
     Graphite,
+}
+
+/// NW-37: how long a change counts as recent; `Off` marks nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecentChanges {
+    Off,
+    Min5,
+    #[default]
+    Min15,
+    Min60,
+    Hour4,
+    Hour24,
+}
+
+impl RecentChanges {
+    pub fn minutes(self) -> Option<u64> {
+        match self {
+            Self::Off => None,
+            Self::Min5 => Some(5),
+            Self::Min15 => Some(15),
+            Self::Min60 => Some(60),
+            Self::Hour4 => Some(4 * 60),
+            Self::Hour24 => Some(24 * 60),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,8 +361,9 @@ fn stored() -> bool {
 pub fn init(cx: &mut App) -> io::Result<()> {
     let existing_user = stored();
     let (mut settings, seed_saved) = Settings::load();
-    // FW-26: the key preset is offered on the first start only, not to users who started before it existed.
+    // `key_preset_asked` is unused since NW-72; still seeded so a saved file keeps its value.
     settings.key_preset_asked |= existing_user;
+    settings.welcome_shown |= existing_user;
     set_size_base(settings.size_base);
     cx.set_global(settings);
     crate::ui::theme::apply(cx);

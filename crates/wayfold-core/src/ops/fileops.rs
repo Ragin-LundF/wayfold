@@ -46,11 +46,12 @@ pub fn rename(path: &Path, new_name: &OsStr) -> io::Result<UndoAction> {
     }
 }
 
-/// Duplicates next to the original ("name copy", "name copy 2"); folders copy recursively.
-/// Never verified: a same-volume duplicate needs no transfer check.
-pub fn duplicate(path: &Path) -> TransferHandle {
-    let dest_dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
-    start_transfer(TransferRequest { mode: TransferMode::Copy, sources: vec![path.to_path_buf()], dest_dir, verify: Default::default() })
+/// Duplicates the items of `dir` next to their originals ("name copy", "name copy 2") in one transfer,
+/// so one undo step covers them; folders copy recursively. Never verified: a same-volume duplicate
+/// needs no transfer check.
+pub fn duplicate(dir: &Path, sources: Vec<PathBuf>) -> TransferHandle {
+    debug_assert!(sources.iter().all(|s| s.parent() == Some(dir)), "duplicates go next to their originals");
+    start_transfer(TransferRequest { mode: TransferMode::Copy, sources, dest_dir: dir.to_path_buf(), verify: Default::default() })
 }
 
 /// The undo action covers only the items that reached the Trash; `None` when none did.
@@ -89,7 +90,7 @@ pub fn restore(item: &TrashedItem) -> ItemResult {
     }
 }
 
-fn child(parent: &Path, name: &OsStr) -> io::Result<PathBuf> {
+pub(super) fn child(parent: &Path, name: &OsStr) -> io::Result<PathBuf> {
     validate_name(name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid name"))?;
     Ok(parent.join(name))
 }

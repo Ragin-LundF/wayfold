@@ -1,12 +1,15 @@
 //! Mutating file operations: create/rename/trash (F02), transfers (F03), batch rename (F04)
-//! and undo. Every mutation writes a journal intent first (see `journal`), never overwrites
-//! silently (`RENAME_EXCL`) and never deletes permanently (replace goes to the trash).
+//! and undo of the reversible ones (see `undo`). Every mutation writes a journal intent first
+//! (see `journal`), never overwrites silently (`RENAME_EXCL`) and never deletes permanently
+//! (replace goes to the trash). A server has neither journal nor Trash: see `remote_files`.
 //!
 //! All functions here block on I/O: call them from `pool::for_path(..)`, never the UI thread.
 
 mod batch_rename;
 mod fileops;
 pub mod journal;
+pub mod remote_files;
+mod stamp;
 mod transfer;
 mod trash;
 pub use trash::use_test_trash;
@@ -14,11 +17,12 @@ mod undo;
 
 pub use batch_rename::{CaseRule, RenameProblem, RenameRow, RenameRules, Sequence, apply_batch_rename, plan_batch_rename};
 pub use fileops::{create_file, create_folder, create_symlink, duplicate, rename, restore, trash};
+pub use stamp::TreeStamp;
 pub use transfer::{
-    ConflictAction, ConflictResolution, TransferEvent, TransferHandle, TransferMode, TransferRequest, TransferState, Verify, VerifyProblem,
-    slow_test_transfers, start_transfer, test_before_verify,
+    ConflictAction, ConflictResolution, MOVE_ACROSS, TransferEvent, TransferHandle, TransferMode, TransferRequest, TransferState, Verify,
+    VerifyProblem, slow_test_transfers, start_transfer, test_before_verify, test_exdev_once,
 };
-pub use undo::{CreatedItem, RenamedItem, TrashedItem, UndoAction, undo};
+pub use undo::{CopiedItem, CreatedItem, MovedAcrossItem, PermissionsItem, RenamedItem, TrashedItem, UndoAction, move_back_requests, undo};
 
 use std::ffi::{CString, OsStr, OsString};
 use std::io;
@@ -93,25 +97,36 @@ pub fn is_case_sensitive(dir: &Path) -> bool {
 
 /// Free name for "keep both": `name 2.ext`, `name 3.ext`, ...
 pub fn unique_name(dir: &Path, name: &OsStr) -> PathBuf {
-    first_free(dir, name, 2, |stem, n| [stem, format!(" {n}").as_bytes()].concat())
+    unique_name_in(dir, name, exists)
+}
+
+/// `unique_name` where `taken` tells which paths exist (another file system).
+pub(crate) fn unique_name_in(dir: &Path, name: &OsStr, taken: impl Fn(&Path) -> bool) -> PathBuf {
+    first_free(dir, name, 2, |stem, n| [stem, format!(" {n}").as_bytes()].concat(), taken)
 }
 
 /// Free name for duplicates: `name copy.ext`, `name copy 2.ext`, ...
 pub fn copy_name(dir: &Path, name: &OsStr) -> PathBuf {
-    first_free(dir, name, 1, |stem, n| match n {
-        1 => [stem, b" copy"].concat(),
-        n => [stem, format!(" copy {n}").as_bytes()].concat(),
-    })
+    copy_name_in(dir, name, exists)
 }
 
-fn first_free(dir: &Path, name: &OsStr, first: u32, stem_for: impl Fn(&[u8], u32) -> Vec<u8>) -> PathBuf {
+/// `copy_name` where `taken` tells which paths exist (another file system).
+pub(crate) fn copy_name_in(dir: &Path, name: &OsStr, taken: impl Fn(&Path) -> bool) -> PathBuf {
+    let stem_for = |stem: &[u8], n| match n {
+        1 => [stem, b" copy"].concat(),
+        n => [stem, format!(" copy {n}").as_bytes()].concat(),
+    };
+    first_free(dir, name, 1, stem_for, taken)
+}
+
+fn first_free(dir: &Path, name: &OsStr, first: u32, stem_for: impl Fn(&[u8], u32) -> Vec<u8>, taken: impl Fn(&Path) -> bool) -> PathBuf {
     let b = name.as_bytes();
     // A leading dot is part of the stem (".zshrc" has no extension).
     let split = b.iter().rposition(|&c| c == b'.').filter(|&i| i > 0).unwrap_or(b.len());
     let (stem, ext) = b.split_at(split);
     (first..)
         .map(|n| dir.join(OsString::from_vec([stem_for(stem, n).as_slice(), ext].concat())))
-        .find(|p| std::fs::symlink_metadata(p).is_err())
+        .find(|p| !taken(p))
         .expect("unbounded search finds a free name")
 }
 

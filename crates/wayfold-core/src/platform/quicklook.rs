@@ -73,7 +73,7 @@ pub fn quick_look_thumbnail(path: &Path, size: u32, out_dir: &Path, cancel: &Can
 }
 
 /// Waits for `child`; kills and reaps it when `cancel` is set or after `patience` (then `None`).
-fn wait_or_kill(mut child: Child, cancel: &CancelToken, patience: Duration) -> io::Result<Option<ExitStatus>> {
+pub(crate) fn wait_or_kill(mut child: Child, cancel: &CancelToken, patience: Duration) -> io::Result<Option<ExitStatus>> {
     let deadline = Instant::now() + patience;
     loop {
         if let Some(status) = child.try_wait()? {

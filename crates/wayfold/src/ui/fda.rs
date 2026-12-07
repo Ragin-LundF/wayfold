@@ -15,7 +15,7 @@ use wayfold_core::platform;
 
 const GRANT_LABEL: &str = "Grant Full Disk Access…";
 const POLL: Duration = Duration::from_secs(2);
-const WHY: &str =
+pub(crate) const WHY: &str =
     "macOS keeps WayFold out of protected folders such as Desktop, Documents and Downloads until you grant it Full Disk Access.";
 
 /// Session state, in memory only: the last probe's answer and whether the card was offered yet.
@@ -66,9 +66,15 @@ pub(crate) fn status_offers(w: &Workspace, cx: &App) -> bool {
     w.status.is_some() && w.status_fda == w.status && !granted(cx)
 }
 
-/// Whether a listing error shows the grant button.
-pub(crate) fn error_offers(error: &str, cx: &App) -> bool {
-    platform::is_permission_error(error) && !granted(cx)
+/// Whether `error` on `path` is macOS's privacy protection or a file permission. Never for a remote
+/// (SFTP) path: Full Disk Access cannot open a folder on a server.
+pub(crate) fn denied(error: &str, path: &Path) -> bool {
+    !wayfold_core::fs::is_virtual(path) && platform::is_permission_error(error)
+}
+
+/// Whether a listing error of `path` shows the grant button.
+pub(crate) fn error_offers(error: &str, path: &Path, cx: &App) -> bool {
+    denied(error, path) && !granted(cx)
 }
 
 /// The "Grant Full Disk Access…" button; it opens the help card.

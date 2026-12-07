@@ -3,6 +3,7 @@
 //! blocks on the shell.
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
@@ -17,7 +18,7 @@ use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::term::{Config, Osc52, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
-use portable_pty::{MasterPty, PtySize, native_pty_system};
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use super::osc::{OscScanner, ShellEvent};
 use super::process::{ForegroundProcess, ForegroundQuery, foreground_pgrp};
@@ -30,6 +31,8 @@ pub const SCROLLBACK_LINES: usize = 10_000;
 const POLL_SLICE_MS: libc::c_int = 200;
 /// Agent statuses kept until taken; older ones are dropped first, so a session nobody reads stays bounded.
 const MAX_PENDING_STATUSES: usize = 64;
+/// Why a [`SessionConfig::program`] session has no follow mode or "Sync now".
+pub const NO_SYNC_IN_PROGRAM: &str = "Folder sync works only in a local shell";
 
 pub struct SessionConfig {
     pub cwd: PathBuf,
@@ -37,6 +40,9 @@ pub struct SessionConfig {
     pub shell: Option<PathBuf>,
     /// The user's opt-in for OSC 7 / OSC 133 shell integration.
     pub shell_integration: bool,
+    /// argv of a program to run instead of the shell (T-390: ssh to a server). It gets no shell
+    /// integration, so nothing of WayFold's (hooks, nonce, folder-sync `cd`) reaches it.
+    pub program: Option<Vec<OsString>>,
     pub rows: u16,
     pub cols: u16,
 }
@@ -52,6 +58,7 @@ pub struct Session {
     stop: Arc<AtomicBool>,
     foreground: ForegroundQuery,
     signals: Arc<ScreenSignals>,
+    shell_pid: Option<libc::pid_t>,
 }
 
 struct Shared {
@@ -113,9 +120,11 @@ impl Dimensions for GridSize {
 
 impl Session {
     pub fn spawn(config: SessionConfig) -> io::Result<Self> {
-        let shell = resolve_shell(config.shell);
         let nonce = new_nonce();
-        let (mut command, integration) = shell_command(&shell, config.shell_integration, &nonce);
+        let (mut command, integration) = match config.program {
+            Some(argv) => (CommandBuilder::from_argv(argv), Integration::Unsupported(NO_SYNC_IN_PROGRAM.into())),
+            None => shell_command(&resolve_shell(config.shell), config.shell_integration, &nonce),
+        };
         let cwd = start_dir(&config.cwd);
         // Shells keep a matching $PWD as the logical path, so OSC 7 reports the browser's path.
         command.env("PWD", &cwd);
@@ -179,7 +188,7 @@ impl Session {
             let _ = changed_tx.try_send(());
         })?;
 
-        Ok(Self { shared, input, master: pair.master, integration, changed, stop, foreground, signals })
+        Ok(Self { shared, input, master: pair.master, integration, changed, stop, foreground, signals, shell_pid })
     }
 
     /// Fires (coalesced) whenever the screen, shell events or exit state changed.
@@ -189,6 +198,11 @@ impl Session {
 
     pub fn integration(&self) -> &Integration {
         &self.integration
+    }
+
+    /// The shell's pid; compare with [`ForegroundProcess::pid`] to know the shell itself is in front.
+    pub fn shell_pid(&self) -> Option<libc::pid_t> {
+        self.shell_pid
     }
 
     /// Sends input bytes; jumps back to the live screen if scrolled into history.
@@ -252,6 +266,21 @@ impl Session {
     /// [`ForegroundQuery`]), so not for the UI thread: poll [`Self::foreground_query`] on a worker.
     pub fn foreground(&self) -> Option<ForegroundProcess> {
         self.foreground.foreground()
+    }
+
+    /// True while a program, not the shell, holds the terminal in non-canonical mode (less, vim, an
+    /// agent CLI): it reads every key itself, so typed keys never reach the shell's next prompt. At
+    /// the prompt the shell's own line editor is in front, and a canonical program (`sleep`) leaves
+    /// keys queued for the shell: both are false. Two syscalls that never touch the disk, so cheap
+    /// enough for every key on the UI thread.
+    pub fn program_reads_keys(&self) -> bool {
+        let pty = &self.foreground.0;
+        // SAFETY: termios is plain data; all zeroes is a valid value.
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: tcgetattr on an open descriptor only writes into the termios we own.
+        let read = unsafe { libc::tcgetattr(pty.as_raw_fd(), &mut termios) } == 0;
+        let non_canonical = read && termios.c_lflag & libc::ICANON == 0;
+        non_canonical && program_in_foreground(foreground_pgrp(pty), self.shell_pid)
     }
 
     /// A `Send` handle for [`Self::foreground`], for polling on a worker.
@@ -440,8 +469,14 @@ mod tests {
     }
 
     fn spawn(shell: &str, cwd: &Path, integration: bool) -> Session {
-        let config =
-            SessionConfig { cwd: cwd.to_path_buf(), shell: Some(shell.into()), shell_integration: integration, rows: 24, cols: 80 };
+        let config = SessionConfig {
+            cwd: cwd.to_path_buf(),
+            shell: Some(shell.into()),
+            shell_integration: integration,
+            program: None,
+            rows: 24,
+            cols: 80,
+        };
         Session::spawn(config).expect("spawn shell")
     }
 
@@ -457,6 +492,24 @@ mod tests {
         assert_eq!(session.snapshot().rows[0].len(), 40);
         session.write(b"exit\r".to_vec());
         wait_for(&session, "exit", |snap| snap.exited);
+    }
+
+    #[test]
+    fn a_program_gets_its_arguments_as_they_are_and_none_of_the_shell_integration() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Only the integration's own variables: the test process sets others (WAYFOLD_DATA_DIR, a
+        // ZDOTDIR) that every child inherits. The integration's ZDOTDIR is its `zsh` folder.
+        let integration_vars = "^(WAYFOLD_NONCE|WAYFOLD_USER_ZDOTDIR)=|^ZDOTDIR=.*/zsh$";
+        let script = format!(r#"printf 'args=%s|%s\n' "$1" "$2"; printf 'integration=%s\n' "$(env | grep -c -E '{integration_vars}')""#);
+        let program = ["/bin/sh", "-c", &script, "sh", "a  b", "'; $(id)"].map(OsString::from).to_vec();
+        let config =
+            SessionConfig { cwd: dir.path().into(), shell: None, shell_integration: true, program: Some(program), rows: 24, cols: 80 };
+        let session = Session::spawn(config).expect("spawn program");
+        assert!(matches!(session.integration(), Integration::Unsupported(reason) if reason == NO_SYNC_IN_PROGRAM));
+        let screen =
+            wait_for(&session, "program output", |snap| snap.text_lines().iter().any(|line| line.starts_with("integration="))).text_lines();
+        assert!(screen.iter().any(|line| line == "args=a  b|'; $(id)"), "{screen:?}");
+        assert!(screen.iter().any(|line| line == "integration=0"), "no nonce or hook variable: {screen:?}");
     }
 
     fn pid_in(file: &Path) -> Option<libc::pid_t> {
@@ -491,6 +544,7 @@ mod tests {
             }
         }
         let _shell = KillShell(shell);
+        assert_eq!(session.shell_pid(), Some(shell));
 
         let changes = session.changes();
         drop(session);
@@ -609,6 +663,37 @@ mod tests {
         assert_eq!(session.integration(), &login_integration);
     }
 
+    fn wait_until(what: &str, condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// T-376: the follow controller drops keys only while this is true.
+    #[test]
+    fn only_a_program_in_non_canonical_mode_reads_the_keys() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let session = {
+            // SAFETY: test-only; an empty ZDOTDIR keeps the user's config out of this spawn.
+            unsafe { std::env::set_var("ZDOTDIR", root.path()) };
+            spawn("/bin/zsh", root.path(), false)
+        };
+        session.write(b"echo pro''mpt\r".to_vec());
+        wait_for(&session, "prompt", |snap| snap.text_lines().iter().any(|line| line == "prompt"));
+        assert!(!session.program_reads_keys(), "zsh's own line editor is raw, but it is the shell");
+
+        session.write(b"sleep 1; echo slept\r".to_vec());
+        wait_until("sleep in front", || session.foreground().is_some_and(|program| program.name == "sleep"));
+        assert!(!session.program_reads_keys(), "sleep leaves keys queued for the shell");
+        wait_for(&session, "sleep end", |snap| snap.text_lines().iter().any(|line| line == "slept"));
+
+        session.write(b"/bin/sh -c 'stty -icanon; echo re''ady; sleep 5'\r".to_vec());
+        wait_for(&session, "raw program", |snap| snap.text_lines().iter().any(|line| line == "ready"));
+        assert!(session.program_reads_keys());
+    }
+
     #[test]
     fn zsh_integration_reports_cwd_and_prompt() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -667,5 +752,117 @@ mod tests {
             follow.on_shell_event(event);
         }
         assert_eq!(follow.cwd(), Some(target.as_path()));
+    }
+
+    /// T-376 review, with real zsh: keys a raw program leaves unread come back in the next line, so
+    /// the queued cd must wait; keys the program read (a pager's `q`) must not hold it back.
+    #[test]
+    fn zsh_confirms_the_line_before_a_cd_follows_keys_typed_into_a_raw_program() {
+        use super::super::follow::{FollowController, PromptState};
+        let root = tempfile::tempdir().expect("tempdir");
+        let (first, second) = (root.path().join("first"), root.path().join("second"));
+        std::fs::create_dir(&first).expect("first");
+        std::fs::create_dir(&second).expect("second");
+        let session = {
+            // SAFETY: test-only; an empty ZDOTDIR keeps the user's config out of this spawn.
+            unsafe { std::env::set_var("ZDOTDIR", root.path()) };
+            spawn("/bin/zsh", root.path(), true)
+        };
+        let mut follow = FollowController::new(session.integration());
+        let mut cds = 0;
+        let mut pump_until = |follow: &mut FollowController, what: &str, done: &dyn Fn(&FollowController) -> bool| {
+            pump_follow(&session, follow, &mut cds, what, done)
+        };
+        let type_keys = |follow: &mut FollowController, keys: &[u8]| {
+            follow.on_user_input(keys, session.program_reads_keys());
+            session.write(keys.to_vec());
+        };
+        let idle = |follow: &FollowController| follow.prompt_state() == PromptState::Idle;
+        let busy = |follow: &FollowController| follow.prompt_state() == PromptState::Busy;
+
+        pump_until(&mut follow, "first prompt", &idle);
+        type_keys(&mut follow, b"/bin/sh -c 'stty -icanon; echo re''ady; sleep 1'\r");
+        pump_until(&mut follow, "raw program", &busy);
+        wait_for(&session, "ready", |snap| snap.text_lines().iter().any(|line| line == "ready"));
+        type_keys(&mut follow, b"echo TYPED_");
+        assert_eq!(follow.request_cd(first.clone()), None);
+        pump_until(&mut follow, "zsh reports the queued keys", &|follow| idle(follow) && follow.line_dirty());
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(pump_until(&mut follow, "settled prompt", &idle), 0, "no cd typed after unread keys");
+        assert_eq!(follow.queued(), Some(first.as_path()));
+
+        type_keys(&mut follow, b"\x03");
+        pump_until(&mut follow, "cd after Ctrl-C", &|follow| follow.cwd() == Some(first.as_path()) && idle(follow));
+        assert!(!session.snapshot().text_lines().iter().any(|line| line.contains("TYPED_cd")));
+
+        type_keys(&mut follow, b"/bin/sh -c 'stty -icanon -echo; echo pag''er; dd bs=1 count=1 2>/dev/null; stty icanon echo'\r");
+        pump_until(&mut follow, "pager", &busy);
+        wait_for(&session, "pager", |snap| snap.text_lines().iter().any(|line| line == "pager"));
+        assert_eq!(follow.request_cd(second.clone()), None);
+        type_keys(&mut follow, b"q");
+        pump_until(&mut follow, "cd after the pager quits", &|follow| follow.cwd() == Some(second.as_path()));
+        assert_eq!(cds, 2);
+    }
+
+    /// T-376 review, with real zsh: `print -z` puts text into the next line before the line editor
+    /// starts; a cd flushed at the prompt marker would be glued onto it and run as `echo GLUED_cd …`.
+    #[test]
+    fn zsh_holds_the_cd_while_print_z_put_text_into_the_line() {
+        use super::super::follow::{FollowController, PromptState};
+        let root = tempfile::tempdir().expect("tempdir");
+        let target = root.path().join("target");
+        std::fs::create_dir(&target).expect("target");
+        let session = {
+            // SAFETY: test-only; an empty ZDOTDIR keeps the user's config out of this spawn.
+            unsafe { std::env::set_var("ZDOTDIR", root.path()) };
+            spawn("/bin/zsh", root.path(), true)
+        };
+        let mut follow = FollowController::new(session.integration());
+        let mut cds = 0;
+        let idle = |follow: &FollowController| follow.prompt_state() == PromptState::Idle;
+        let glued = |session: &Session| session.snapshot().text_lines().iter().any(|line| line.contains("GLUED_cd"));
+
+        pump_follow(&session, &mut follow, &mut cds, "first prompt", &|follow| idle(follow) && !follow.line_dirty());
+        thread::sleep(Duration::from_millis(100));
+        pump_follow(&session, &mut follow, &mut cds, "line report", &idle);
+        let keys = b"print -z 'echo GLUED_'\r";
+        follow.on_user_input(keys, false);
+        session.write(keys.to_vec());
+        assert_eq!(follow.request_cd(target.clone()), None);
+        pump_follow(&session, &mut follow, &mut cds, "zsh reports the restored text", &|follow| idle(follow) && follow.line_dirty());
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(pump_follow(&session, &mut follow, &mut cds, "settled prompt", &idle), 0, "no cd typed onto the text");
+        assert_eq!(follow.queued(), Some(target.as_path()));
+
+        follow.on_user_input(b"\x03", false);
+        session.write(b"\x03".to_vec());
+        pump_follow(&session, &mut follow, &mut cds, "cd after Ctrl-C", &|follow| follow.cwd() == Some(target.as_path()) && idle(follow));
+        assert_eq!(cds, 1);
+        assert!(!glued(&session), "{:#?}", session.snapshot().text_lines());
+    }
+
+    /// Feeds the shell's events to `follow` and writes the cds it asks for until `done`; returns
+    /// the number of cds written so far.
+    fn pump_follow(
+        session: &Session,
+        follow: &mut super::super::follow::FollowController,
+        cds: &mut usize,
+        what: &str,
+        done: &dyn Fn(&super::super::follow::FollowController) -> bool,
+    ) -> usize {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            for event in session.take_events() {
+                if let Some(bytes) = follow.on_shell_event(event).write {
+                    *cds += 1;
+                    session.write(bytes);
+                }
+            }
+            if done(follow) {
+                return *cds;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}: {:#?}", session.snapshot().text_lines());
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }

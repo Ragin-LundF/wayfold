@@ -33,7 +33,9 @@ fn fw25_cmd_d_rebound_to_new_folder_creates_a_folder_and_no_longer_duplicates(cx
 
     keys(&ws, cx, "down cmd-d");
     assert_eq!(*ran.borrow(), [SelectNext.name(), NewFolder.name()]);
-    settle_until(&ws, cx, "new folder created", |cx| dialog_open(cx) && names(&ws, cx).contains(&"untitled folder".to_string()));
+    assert!(dialog_open(cx), "the New Folder dialog opened");
+    keys(&ws, cx, "enter");
+    settle_until(&ws, cx, "new folder created", |cx| names(&ws, cx).contains(&"untitled folder".to_string()));
     assert_eq!(problems(cx), ["keymap.json entry 2: unknown action \"Nope\""]);
     assert!(cx.read(|cx| keymap_notice(cx).is_some()), "Settings lists the skipped entry");
 }

@@ -25,7 +25,7 @@ pub struct ForegroundProcess {
 /// hung network share holding the cwd or executable: never call it on the UI thread. The worker
 /// drops its clone when the session ends, since a live clone keeps the PTY master open.
 #[derive(Clone)]
-pub struct ForegroundQuery(Arc<File>);
+pub struct ForegroundQuery(pub(super) Arc<File>);
 
 impl ForegroundQuery {
     /// `pty` is a descriptor of the session's PTY master of its own; it stays open while a clone lives.

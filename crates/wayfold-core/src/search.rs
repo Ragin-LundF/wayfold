@@ -13,8 +13,6 @@ pub struct ScanOptions {
     pub max_results: usize,
     /// Directory names never descended into.
     pub exclude_dirs: Vec<String>,
-    /// Report files only; folders are still descended into (flat view).
-    pub files_only: bool,
 }
 
 impl Default for ScanOptions {
@@ -23,7 +21,6 @@ impl Default for ScanOptions {
             include_hidden: false,
             max_results: 5_000,
             exclude_dirs: [".git", "node_modules", "target", ".Trash"].map(String::from).to_vec(),
-            files_only: false,
         }
     }
 }
@@ -88,10 +85,7 @@ pub fn find_names(
     let mut batch = Vec::new();
     let mut n = 0;
     let mut truncated = false;
-    walk(root, opts, cancel, &mut report, |p, md| {
-        if opts.files_only && md.is_dir() {
-            return true;
-        }
+    walk(root, opts, cancel, &mut report, |p, _| {
         let name = p.file_name().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
         if name.contains(&needle) {
             batch.push(p.to_path_buf());
@@ -270,17 +264,6 @@ mod tests {
         let opts = ScanOptions { max_results: 1, ..Default::default() };
         let r = find_names(t.path(), "", &opts, &CancelToken::new(), |_| {});
         assert!(r.truncated);
-    }
-
-    #[test]
-    fn fw21_files_only_lists_every_file_but_no_folder() {
-        let t = fixture();
-        let opts = ScanOptions { files_only: true, ..Default::default() };
-        let mut found = vec![];
-        find_names(t.path(), "", &opts, &CancelToken::new(), |b| found.extend(b));
-        found.sort();
-        // `a/loop` is a link to a folder: not followed, listed like a file.
-        assert_eq!(found, [t.path().join("a/b/Report.md"), t.path().join("a/loop"), t.path().join("a/report.bin")]);
     }
 
     #[test]

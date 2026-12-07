@@ -2,12 +2,12 @@
 //! scan, content/regex. A new query drops the previous task, which cancels its worker.
 
 use crate::app::state::TabId;
-use crate::ui::browser::{entry_context_menu, entry_icon, format_time, select_for_context, size_text, tag_dots};
+use crate::ui::browser::{entry_context_menu, entry_icon, format_time, select_for_context, size_cell, tag_dots};
 use crate::ui::fileops::{field, footer};
 use crate::ui::keyboard_menu::{anchor_path, is_anchor, record_row};
 use crate::ui::theme::{PANE_HEADER_H, ROW_H, palette};
 use crate::ui::workspace::{CancelGuard, Workspace};
-use gpui_kit::base::ElementExt as _;
+use gpui_kit::base::{ElementExt as _, TestTextExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Selectable as _, Sizable as _};
@@ -60,8 +60,6 @@ pub struct SearchState {
     pub scope: Scope,
     pub regex: bool,
     pub extensions: String,
-    /// Folder whose files the flat view (FW-21) lists; `None` for any other search.
-    pub flat_root: Option<PathBuf>,
     /// Bumped whenever `results` changes; keys the preview's selection summary.
     pub(crate) version: u64,
     task: Option<Task<()>>,
@@ -83,26 +81,6 @@ impl SearchState {
     pub fn active_for(&self, tab: TabId) -> bool {
         self.tab == Some(tab)
     }
-
-    pub fn flat_view_for(&self, tab: TabId) -> bool {
-        self.active_for(tab) && self.flat_root.is_some()
-    }
-}
-
-/// Row cap of the flat view; the "result limit reached" note tells when it was hit.
-const FLAT_VIEW_CAP: usize = 100_000;
-
-#[cfg(test)]
-thread_local! {
-    pub(crate) static TEST_FLAT_VIEW_CAP: Cell<Option<usize>> = const { Cell::new(None) };
-}
-
-fn flat_view_cap() -> usize {
-    #[cfg(test)]
-    if let Some(cap) = TEST_FLAT_VIEW_CAP.get() {
-        return cap;
-    }
-    FLAT_VIEW_CAP
 }
 
 enum Hit {
@@ -206,8 +184,13 @@ pub fn open_search_dialog(w: &mut Workspace, window: &mut Window, cx: &mut Conte
 }
 
 pub(crate) fn run_search(w: &mut Workspace, query: String, cx: &mut Context<Workspace>) {
+    let (scope, root) = (w.search.scope, w.tab().location.clone());
+    run_search_with(w, query, scope, root, cx);
+}
+
+/// NW-04: a search with its own scope and root (palette rows); the ⌘F dialog's remembered scope stays as it is.
+pub(crate) fn run_search_with(w: &mut Workspace, query: String, scope: Scope, root: PathBuf, cx: &mut Context<Workspace>) {
     w.leave_overview(cx);
-    let scope = w.search.scope;
     w.tag_filter = None;
     if scope == Scope::Filter || query.is_empty() {
         w.search.clear();
@@ -216,7 +199,6 @@ pub(crate) fn run_search(w: &mut Workspace, query: String, cx: &mut Context<Work
         return;
     }
     w.tab_mut().filter.clear();
-    let root = w.tab().location.clone();
     let title = format!("{}: {query}", scope.label());
     let opts = ScanOptions { include_hidden: w.filters.show_hidden, ..Default::default() };
     let content = ContentQuery {
@@ -232,20 +214,18 @@ pub(crate) fn run_search(w: &mut Workspace, query: String, cx: &mut Context<Work
             .collect(),
         max_file_bytes: 20 << 20,
     };
-    start(w, title, cx, move |cancel, tx| match scope {
-        Scope::Spotlight => {
-            let r = spotlight::run(&spotlight::name_query(&query), &root, cancel, 5_000, |b| tx.send_blocking(Hit::Paths(b)).is_ok());
-            match r {
-                Ok(()) => None,
-                Err(e) => {
-                    // Fallback when Spotlight is unavailable for this location.
-                    let rep = search::find_names(&root, &query, &opts, cancel, |b| {
-                        let _ = tx.send_blocking(Hit::Paths(b));
-                    });
-                    Some((format!("{e}; used a recursive scan instead"), rep))
-                }
+    let job_root = root.clone();
+    start(w, &job_root, title, cx, move |cancel, tx| match scope {
+        Scope::Spotlight => match spotlight_names(&query, &root, cancel, |b| tx.send_blocking(Hit::Paths(b)).is_ok()) {
+            Ok(()) => None,
+            Err(e) => {
+                // Fallback when Spotlight is unavailable for this location.
+                let rep = search::find_names(&root, &query, &opts, cancel, |b| {
+                    let _ = tx.send_blocking(Hit::Paths(b));
+                });
+                Some((format!("{e}; used a recursive scan instead"), rep))
             }
-        }
+        },
         Scope::Recursive => Some((
             String::new(),
             search::find_names(&root, &query, &opts, cancel, |b| {
@@ -262,30 +242,15 @@ pub(crate) fn run_search(w: &mut Workspace, query: String, cx: &mut Context<Work
     });
 }
 
-/// FW-21: lists every file below the tab's folder as search results, or ends the flat view when it is shown.
-pub fn toggle_flat_view(w: &mut Workspace, cx: &mut Context<Workspace>) {
-    w.leave_overview(cx);
-    if w.search.flat_view_for(w.tab().id) {
-        w.search.clear();
-        cx.notify();
-        return;
-    }
-    w.tag_filter = None;
-    w.tab_mut().filter.clear();
-    let root = w.tab().location.clone();
-    let opts = ScanOptions { include_hidden: w.filters.show_hidden, max_results: flat_view_cap(), exclude_dirs: vec![], files_only: true };
-    let scan_root = root.clone();
-    start(w, "Flat view".into(), cx, move |cancel, tx| {
-        #[cfg(test)]
-        crate::ui::fileops::test_size_hold::wait(cancel);
-        let report = search::find_names(&scan_root, "", &opts, cancel, |b| {
-            let _ = tx.send_blocking(Hit::Paths(b));
-        });
-        #[cfg(test)]
-        crate::ui::fileops::test_size_hold::finished(cancel);
-        Some((String::new(), report))
-    });
-    w.search.flat_root = Some(root);
+#[cfg(not(test))]
+fn spotlight_names(query: &str, root: &Path, cancel: &CancelToken, on_batch: impl FnMut(Vec<PathBuf>) -> bool) -> Result<(), String> {
+    spotlight::run(&spotlight::name_query(query), root, cancel, 5_000, on_batch)
+}
+
+/// Tests never run the real Spotlight (it does not index temp dirs): the error drives the scan fallback over the same root, for every UI test.
+#[cfg(test)]
+fn spotlight_names(_: &str, _: &Path, _: &CancelToken, _: impl FnMut(Vec<PathBuf>) -> bool) -> Result<(), String> {
+    Err("Spotlight is off in tests".into())
 }
 
 /// Tag sidebar filter: Spotlight metadata query in the home folder, scan fallback (v0.3).
@@ -293,7 +258,8 @@ pub fn start_tag_search(w: &mut Workspace, tag: String, cx: &mut Context<Workspa
     let root = w.home.clone();
     let standard = w.standard_tag(&tag).cloned();
     let local = w.tag_label(&tag);
-    start(w, format!("Tag: {local}"), cx, move |cancel, tx| {
+    let tab_folder = w.tab().location.clone();
+    start(w, &tab_folder, format!("Tag: {local}"), cx, move |cancel, tx| {
         let is_tag = |t: &Tag| tag_matches(standard.as_ref(), &tag, t);
         let names: Vec<&str> = if local == tag { vec![&tag] } else { vec![&local, &tag] };
         match spotlight::run(&spotlight::tag_query(&names), &root, cancel, 5_000, |b| tx.send_blocking(Hit::Paths(b)).is_ok()) {
@@ -400,13 +366,13 @@ type Job = Box<dyn FnOnce(&CancelToken, &async_channel::Sender<Hit>) -> Option<(
 
 fn start(
     w: &mut Workspace,
+    root: &Path,
     title: String,
     cx: &mut Context<Workspace>,
     job: impl FnOnce(&CancelToken, &async_channel::Sender<Hit>) -> Option<(String, search::ScanReport)> + Send + 'static,
 ) {
     let job: Job = Box::new(job);
     let tab = w.tab().id;
-    let root = w.tab().location.clone();
     w.search.clear();
     w.search.tab = Some(tab);
     w.search.title = title;
@@ -415,8 +381,8 @@ fn start(
     let (done_tx, done_rx) = async_channel::bounded(1);
     let cancel = CancelToken::new();
     let c2 = cancel.clone();
-    // Hits lie under `root`: a stalled share holds only its own pool, also when stating them.
-    let stat_pool = w.pool_for(&root);
+    // The job and its stats run on the pool of the searched `root`, so a stalled share holds only its own pool.
+    let stat_pool = w.pool_for(root);
     w.search.pool = Some(stat_pool);
     stat_pool.execute(move || {
         let r = job(&c2, &tx);
@@ -478,7 +444,8 @@ fn start(
 pub fn render_results(w: &Workspace, ix: usize, room: Pixels, cx: &mut Context<Workspace>) -> AnyElement {
     let p = palette(cx);
     let s = &w.search;
-    let count = s.results.len();
+    // The tab's rows, not `results`: the agent filter drops results the selection never sees.
+    let count = w.rows_for(w.panes[ix].tab()).len();
     let header = h_flex()
         .debug_selector(|| "search-results-header".into())
         .h(px(PANE_HEADER_H))
@@ -489,11 +456,10 @@ pub fn render_results(w: &Workspace, ix: usize, room: Pixels, cx: &mut Context<W
         .border_b_1()
         .border_color(p.line)
         .child(div().font_weight(FontWeight::SEMIBOLD).child(SharedString::from(s.title.clone())))
-        .child(
-            div()
-                .text_color(p.muted)
-                .child(SharedString::from(format!("{count} result(s){}", if s.running { " · searching…" } else { "" }))),
-        )
+        .child({
+            let text = SharedString::from(format!("{count} result(s){}", if s.running { " · searching…" } else { "" }));
+            div().text_color(p.muted).child(text.clone()).test_text(text)
+        })
         .when_some(s.note.clone(), |d, n| d.child(div().text_color(p.warning).truncate().child(SharedString::from(n))))
         .child(div().flex_1())
         .when(s.running, |d| {
@@ -515,18 +481,12 @@ pub fn render_results(w: &Workspace, ix: usize, room: Pixels, cx: &mut Context<W
             let p = palette(cx);
             let sel = w.panes[ix].tab().selection.clone();
             let anchor = anchor_path(w, ix);
-            w.search.results[range.start.min(count)..range.end.min(w.search.results.len())]
+            let rows = w.rows_for(w.panes[ix].tab());
+            rows[range.start.min(rows.len())..range.end.min(rows.len())]
                 .iter()
-                .map(|e| {
+                .map(|&e| {
                     let path = e.path.clone();
-                    let parent = match &w.search.flat_root {
-                        // The folder relative to the flat-view root; top-level files get ".".
-                        Some(root) => match e.path.parent().and_then(|d| d.strip_prefix(root).ok()) {
-                            Some(d) if !d.as_os_str().is_empty() => d.display().to_string(),
-                            _ => ".".to_string(),
-                        },
-                        None => e.path.parent().map(|d| d.display().to_string()).unwrap_or_default(),
-                    };
+                    let parent = e.path.parent().map(|d| d.display().to_string()).unwrap_or_default();
                     let snippet = w.search.snippets.get(&e.path).map(|(l, t)| format!("{l}: {t}"));
                     let is_sel = sel.contains(&e.path);
                     let entry = e.clone();
@@ -552,7 +512,7 @@ pub fn render_results(w: &Workspace, ix: usize, room: Pixels, cx: &mut Context<W
                                 .child(h_flex().gap_2().child(div().truncate().child(e.display_name())).child(tag_dots(e)))
                                 .child(div().text_xs().text_color(p.muted).truncate().child(SharedString::from(snippet.unwrap_or(parent)))),
                         )
-                        .child(div().w(px(90.)).text_color(p.muted).child(size_text(w, e)))
+                        .child(div().w(px(90.)).text_color(p.muted).child(size_cell(w, e, &p)))
                         .child(div().w(px(130.)).text_color(p.muted).child(format_time(e.modified)))
                         .when(is_anchor(&anchor, &e.path), |d| d.on_prepaint(record_row(w, ix, &e.path)))
                         .on_click(cx.listener(move |w, ev: &ClickEvent, window, cx| {

@@ -1,12 +1,16 @@
 //! FW-05 "Calculate all sizes": the per-folder toggle sizes every subfolder, stops on toggle off or
 //! navigation, and is remembered per folder across starts.
 
-use super::harness::{Env, open, settle, settle_until};
+use super::harness::{Env, keys, open, redraws_over_frames, settle, settle_until};
 use crate::app::actions::{ToggleAllSizes, ToggleSplit};
+use crate::ui::browser::LABEL_CALCULATING;
 use crate::ui::fileops::{SizeState, test_size_hold};
 use crate::ui::workspace::{Prefs, Workspace};
-use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use gpui_kit::base::test_support::texts;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{Bounds, Entity, Pixels, SharedString, TestAppContext, VisualTestContext};
 use std::path::PathBuf;
+use wayfold_core::fs::format_size;
 use wayfold_core::storage;
 
 const DIRS: [&str; 3] = ["d1", "d2", "d3"];
@@ -159,4 +163,39 @@ fn fw05_stopping_running_jobs_cancels_their_workers(cx: &mut TestAppContext) {
     settle_until(&ws, cx, "workers cancelled on pane switch", |_| test_size_hold::cancelled() == 2);
     ws.update_in(cx, |w, window, cx| w.activate_pane(0, window, cx));
     assert!(ws.read_with(cx, |w, _| w.all_sizes.is_some()));
+}
+
+/// T-379: a folder being sized shows a labelled spinner with the bytes so far in its size cell; it goes when done.
+/// The spinner turns in the scene: it never asks the Workspace to re-render on each frame.
+#[gpui_kit::test]
+fn t379_the_size_cell_shows_a_spinner_while_the_folder_is_counted(cx: &mut TestAppContext) {
+    let env = env();
+    let (ws, cx) = open(cx, &env);
+    keys(&ws, cx, "cmd-2");
+    let d1 = env.work().join("d1");
+    let spinner = SharedString::from(format!("size-spinner-{}", d1.display()));
+    let spinner_label = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.try_find(spinner.clone()).map(|e| e.label().map(str::to_owned))
+        })
+    };
+
+    let hold = test_size_hold::hold();
+    ws.update(cx, |w, cx| w.compute_size(d1.clone(), cx));
+    settle_until(&ws, cx, "d1 counting", |cx| matches!(size(&ws, cx, &d1), Some(SizeState::Calculating(_))));
+    assert_eq!(spinner_label(cx), Some(Some(LABEL_CALCULATING.to_owned())));
+    let Some(SizeState::Calculating(so_far)) = size(&ws, cx, &d1) else { unreachable!() };
+    let beside_spinner = cx.update(|window, _| {
+        let spin = window.find(spinner.clone()).bounds();
+        let in_row = |b: Bounds<Pixels>| b.left() >= spin.right() && spin.top() <= b.center().y && b.center().y <= spin.bottom();
+        texts(window).iter().filter(|t| in_row(t.bounds())).map(|t| t.text().to_owned()).collect::<Vec<_>>()
+    });
+    assert!(beside_spinner.contains(&format_size(so_far.bytes)), "the bytes so far show beside the spinner: {beside_spinner:?}");
+    redraws_over_frames(&ws, cx, 2);
+    assert_eq!(redraws_over_frames(&ws, cx, 10), 0, "the spinner turns without re-rendering the Workspace");
+
+    drop(hold);
+    settle_until(&ws, cx, "d1 sized", |cx| done_bytes(&ws, cx, &d1).is_some());
+    assert_eq!(spinner_label(cx), None, "the size replaces the spinner");
 }

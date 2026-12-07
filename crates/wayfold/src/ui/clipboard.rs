@@ -1,10 +1,11 @@
-//! Internal file clipboard (F01). Copy/cut also writes file URLs to the system pasteboard;
-//! when the pasteboard changes externally, the marks are invalidated.
+//! Internal file clipboard (F01). Copy/cut also writes file URLs to the system pasteboard; for
+//! items on a server it empties it (NW-98); when the pasteboard changes externally, the marks are invalidated.
 
 use crate::ui::workspace::Workspace;
 use gpui_kit::*;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use wayfold_core::fs::is_virtual;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClipMode {
@@ -43,7 +44,14 @@ impl Workspace {
             self.notify_status("Select items to copy or cut", cx);
             return;
         }
-        let change = wayfold_core::platform::clipboard::write_file_urls(&paths);
+        // Items on a server have no file URL: they stay on WayFold's own clipboard only. The
+        // pasteboard is emptied, so neither another app nor another window pastes an older item;
+        // its change count still lets a later copy in another app replace them.
+        let change = if paths.iter().any(|p| is_virtual(p)) {
+            wayfold_core::platform::clipboard::clear()
+        } else {
+            wayfold_core::platform::clipboard::write_file_urls(&paths)
+        };
         let revision = self.clipboard.as_ref().map_or(1, |c| c.revision + 1);
         let n = paths.len();
         self.clipboard = Some(FileClipboard { mode, sources: paths.into_iter().collect(), revision, pasteboard_change: change });
@@ -65,7 +73,8 @@ impl Workspace {
             self.clipboard = None;
             return;
         }
-        c.sources.retain(|p| p.symlink_metadata().is_ok());
+        // Every frame: no network check for items on a server (a transfer reports them missing).
+        c.sources.retain(|p| is_virtual(p) || p.symlink_metadata().is_ok());
         if c.sources.is_empty() {
             self.clipboard = None;
         }

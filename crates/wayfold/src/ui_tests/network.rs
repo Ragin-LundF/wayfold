@@ -45,7 +45,7 @@ fn share(name: &str, source: &str) -> Mount {
 }
 
 fn entry(url: &str, saved: bool) -> ServerEntry {
-    ServerEntry { url: url.into(), name: wayfold_core::servers::host(url).into(), last_used: 1, saved }
+    ServerEntry { url: url.into(), name: wayfold_core::servers::host(url).into(), last_used: 1, saved, alias: None, connection: None }
 }
 
 fn names(rows: &[NetworkRow]) -> Vec<&str> {

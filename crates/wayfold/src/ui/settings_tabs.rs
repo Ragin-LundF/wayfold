@@ -4,13 +4,15 @@
 use crate::app::actions::choose_key_preset;
 use crate::app::keymap::KeymapProblems;
 use crate::app::settings_model::{
-    Accent, DEFAULT_TERMINAL_FONT_SIZE, Destination, FolderClick, KeyPreset, MAX_TERMINAL_FONT_SIZE, MIN_TERMINAL_FONT_SIZE, Settings,
-    StartMode, UiSize, app_display_name,
+    Accent, DEFAULT_TERMINAL_FONT_SIZE, Destination, FolderClick, KeyPreset, MAX_TERMINAL_FONT_SIZE, MIN_TERMINAL_FONT_SIZE, RecentChanges,
+    Settings, StartMode, UiSize, app_display_name,
 };
 use crate::terminal_view::app_terminal_font;
 use crate::ui::browser::icon;
 use crate::ui::fileops::{Segment, segmented};
+use crate::ui::recent_changes::window_words;
 use crate::ui::theme::{self, palette};
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
@@ -40,6 +42,14 @@ const VERIFY_MODES: [Segment<Verify>; 3] = [
     ("settings-verify-size", "Size", Verify::Size),
     ("settings-verify-checksum", "Checksum", Verify::Checksum),
 ];
+const RECENT_CHANGES: [Segment<RecentChanges>; 6] = [
+    ("settings-recent-off", "Off", RecentChanges::Off),
+    ("settings-recent-5", "5 min", RecentChanges::Min5),
+    ("settings-recent-15", "15 min", RecentChanges::Min15),
+    ("settings-recent-60", "1 h", RecentChanges::Min60),
+    ("settings-recent-4h", "4 h", RecentChanges::Hour4),
+    ("settings-recent-24h", "24 h", RecentChanges::Hour24),
+];
 const KEY_PRESETS: [Segment<KeyPreset>; 2] =
     [("settings-keys-finder", "Finder", KeyPreset::Finder), ("settings-keys-commander", "Commander", KeyPreset::Commander)];
 const THEMES: [Segment<bool>; 2] = [("settings-theme-dark", "Dark", false), ("settings-theme-light", "Light", true)];
@@ -49,7 +59,7 @@ const UI_SIZES: [Segment<UiSize>; 3] = [
     ("settings-ui-large", "Large", UiSize::Large),
 ];
 /// RD-03: System first, then the presets in the order of the spec's table.
-const ACCENTS: [Segment<Accent>; 9] = [
+pub(crate) const ACCENTS: [Segment<Accent>; 9] = [
     ("settings-accent-system", "System", Accent::System),
     ("settings-accent-blue", "Blue", Accent::Blue),
     ("settings-accent-purple", "Purple", Accent::Purple),
@@ -71,6 +81,9 @@ pub(crate) const START_FOLDER_MISSING: &str = "⚠ This folder does not exist. W
 pub(crate) const LABEL_FOLDER_CLICK: &str = "Right-click on a folder, extra menu item";
 pub(crate) const LABEL_SIZE_BASE: &str = "File size units";
 pub(crate) const LABEL_VERIFY: &str = "Check copies";
+pub(crate) const LABEL_RECENT_CHANGES: &str = "Changed recently";
+const GIT_HINT: &str =
+    "Marks changed files with a letter (M, A, D, ?) in Git folders. Needs Git installed; other folders are never touched.";
 pub(crate) const LABEL_THEME: &str = "Theme";
 pub(crate) const LABEL_ACCENT: &str = "Highlight color";
 pub(crate) const LABEL_UI_SIZE: &str = "Interface text size";
@@ -109,7 +122,7 @@ pub(crate) fn section(title: &'static str, icon_name: &str, cx: &App) -> Div {
     section_with_icon(title, icon(icon_name).text_color(palette(cx).muted), cx)
 }
 
-fn section_with_icon(title: &'static str, icon: Icon, cx: &App) -> Div {
+pub(crate) fn section_with_icon(title: &'static str, icon: Icon, cx: &App) -> Div {
     let p = palette(cx);
     v_flex().gap_2().p_3().bg(p.panel).border_1().border_color(p.line).rounded_lg().child(
         h_flex()
@@ -125,7 +138,7 @@ fn group(label: &'static str, buttons: impl IntoElement) -> Stateful<Div> {
     h_flex().id(label).role(Role::Group).aria_label(label).child(buttons)
 }
 
-fn hint(text: impl Into<SharedString>, cx: &App) -> Div {
+pub(crate) fn hint(text: impl Into<SharedString>, cx: &App) -> Div {
     div().text_sm().text_color(palette(cx).muted).child(text.into())
 }
 
@@ -187,6 +200,13 @@ pub(crate) fn browser_tab(cx: &App) -> Vec<AnyElement> {
         |_| false,
         |verify, _, cx| Settings::update(cx, |s| s.transfer_verify = *verify),
     );
+    let recent = segmented(
+        "settings-recent-changes",
+        &RECENT_CHANGES,
+        settings.recent_changes,
+        |_| false,
+        |recent, _, cx| Settings::update(cx, |s| s.recent_changes = *recent),
+    );
     vec![
         section("Right-click on a folder", "mouse-pointer-click", cx)
             .child(h_flex().gap_2().child(div().text_sm().child("Extra menu item:")).child(group(LABEL_FOLDER_CLICK, folder_click)))
@@ -203,6 +223,28 @@ pub(crate) fn browser_tab(cx: &App) -> Vec<AnyElement> {
                     .checked(settings.show_scrollbars)
                     .on_click(|checked, _, cx| Settings::update(cx, |s| s.show_scrollbars = *checked)),
             )
+            .into_any_element(),
+        section(LABEL_RECENT_CHANGES, "clock", cx)
+            .child(group(LABEL_RECENT_CHANGES, recent))
+            .child(hint(
+                match settings.recent_changes.minutes() {
+                    None => "Recently changed items are not marked.".to_owned(),
+                    Some(minutes) => format!(
+                        "Items changed in the last {} get a history icon and a highlighted time. Uses the modification time.",
+                        window_words(minutes)
+                    ),
+                },
+                cx,
+            ))
+            .into_any_element(),
+        section("Git", "git-branch", cx)
+            .child(
+                Checkbox::new("settings-git-status")
+                    .label("Show Git status")
+                    .checked(settings.show_git_status)
+                    .on_click(|checked, _, cx| Settings::update(cx, |s| s.show_git_status = *checked)),
+            )
+            .child(hint(GIT_HINT, cx).test_text(GIT_HINT))
             .into_any_element(),
         section("Copy and move", "copy-check", cx)
             .child(h_flex().gap_2().child(div().text_sm().child(format!("{LABEL_VERIFY}:"))).child(group(LABEL_VERIFY, verify)))
@@ -221,13 +263,18 @@ pub(crate) fn browser_tab(cx: &App) -> Vec<AnyElement> {
 /// General tab: Finder or Commander keys (FW-26); a change applies at once.
 pub(crate) fn key_preset_section(cx: &App) -> impl IntoElement {
     let preset = cx.global::<Settings>().key_preset;
-    let presets = segmented("settings-key-preset", &KEY_PRESETS, preset, |_| false, |p, _, cx| choose_key_preset(*p, cx));
     let text = match preset {
         KeyPreset::Finder => "The keys of the macOS Finder.",
         KeyPreset::Commander => COMMANDER_KEYS,
     };
-    let section = section(LABEL_KEY_PRESET, "keyboard", cx).child(group(LABEL_KEY_PRESET, presets)).child(hint(text, cx));
+    let section = section(LABEL_KEY_PRESET, "keyboard", cx).child(key_preset_control(cx)).child(hint(text, cx));
     section.when(preset == KeyPreset::Commander, |s| s.child(hint(FN_KEYS_HINT, cx)))
+}
+
+/// Finder / Commander keys; shared by Settings and the welcome sheet.
+pub(crate) fn key_preset_control(cx: &App) -> impl IntoElement {
+    let preset = cx.global::<Settings>().key_preset;
+    group(LABEL_KEY_PRESET, segmented("settings-key-preset", &KEY_PRESETS, preset, |_| false, |p, _, cx| choose_key_preset(*p, cx)))
 }
 
 const FN_KEYS_HINT: &str = "On a Mac keyboard F5–F8 may need the Fn key, or turn on \"Use F1, F2, etc. keys as standard function keys\" in System Settings > Keyboard.";
@@ -277,12 +324,7 @@ pub(crate) fn sidebar_section(cx: &App) -> impl IntoElement {
 pub(crate) fn terminal_section(shells: Option<&[PathBuf]>, cx: &App) -> impl IntoElement {
     let settings = cx.global::<Settings>();
     section("Terminal", "square-terminal", cx)
-        .child(
-            Checkbox::new("settings-shell-integration")
-                .label("Folder sync (shell integration)")
-                .checked(settings.shell_integration)
-                .on_click(|checked, _, cx| Settings::update(cx, |s| s.shell_integration = *checked)),
-        )
+        .child(folder_sync_checkbox(cx))
         .child(hint("The terminal follows the folder you browse.", cx))
         .child(
             Checkbox::new("settings-open-agent-folder")
@@ -291,13 +333,48 @@ pub(crate) fn terminal_section(shells: Option<&[PathBuf]>, cx: &App) -> impl Int
                 .on_click(|checked, _, cx| Settings::update(cx, |s| s.open_agent_folder = *checked)),
         )
         .child(hint("When Claude Code or Codex starts in a terminal. Turn off to keep the browser where it is.", cx))
+        .child(
+            Checkbox::new("settings-track-agent-changes")
+                .label("Track agent changes")
+                .checked(settings.track_agent_changes)
+                .on_click(|checked, _, cx| Settings::update(cx, |s| s.track_agent_changes = *checked)),
+        )
+        .child(hint("Notes which files change in the agent's folder while it works: time and folder only, never saved.", cx))
         .child(shell_row(shells, cx))
         .child(hint("Used by new terminal sessions.", cx))
+}
+
+/// The folder sync opt-in; shared by Settings and the welcome sheet.
+pub(crate) fn folder_sync_checkbox(cx: &App) -> Checkbox {
+    Checkbox::new("settings-shell-integration")
+        .label("Folder sync (shell integration)")
+        .checked(cx.global::<Settings>().shell_integration)
+        .on_click(|checked, _, cx| Settings::update(cx, |s| s.shell_integration = *checked))
 }
 
 /// General tab (FDA-4): whether WayFold has Full Disk Access, as of the last check (opening the
 /// dialog, showing General, window activation).
 pub(crate) fn full_disk_access_section(cx: &App) -> impl IntoElement {
+    let (pill, header_icon) = fda_status(cx);
+    section_with_icon("Full Disk Access", header_icon, cx)
+        .child(
+            h_flex().gap_2().items_center().child(pill).child(
+                Button::new("settings-fda-open")
+                    .label("Open System Settings")
+                    .accessibility_label("Open System Settings at Full Disk Access")
+                    .on_click(|_, window, cx| {
+                        if let Err(e) = wayfold_core::platform::open_full_disk_access_settings() {
+                            window.push_notification(e.to_string(), cx);
+                        }
+                    }),
+            ),
+        )
+        .child(hint("Needed for protected folders such as Desktop, Documents and Downloads. Reopen WayFold after granting.", cx))
+}
+
+/// The Full Disk Access state pill ("Granted" / "Not granted", as of the last check) and the matching
+/// section icon; shared by Settings and the welcome sheet.
+pub(crate) fn fda_status(cx: &App) -> (impl IntoElement + use<>, Icon) {
     let p = palette(cx);
     let (state, icon_name, header_color, color) = if crate::ui::fda::granted(cx) {
         ("Granted", "shield-check", p.muted, p.success)
@@ -318,20 +395,7 @@ pub(crate) fn full_disk_access_section(cx: &App) -> impl IntoElement {
         .child(icon(icon_name).small())
         .child(state)
         .test_support();
-    section_with_icon("Full Disk Access", icon(icon_name).text_color(header_color), cx)
-        .child(
-            h_flex().gap_2().items_center().child(pill).child(
-                Button::new("settings-fda-open")
-                    .label("Open System Settings")
-                    .accessibility_label("Open System Settings at Full Disk Access")
-                    .on_click(|_, window, cx| {
-                        if let Err(e) = wayfold_core::platform::open_full_disk_access_settings() {
-                            window.push_notification(e.to_string(), cx);
-                        }
-                    }),
-            ),
-        )
-        .child(hint("Needed for protected folders such as Desktop, Documents and Downloads. Reopen WayFold after granting.", cx))
+    (pill, icon(icon_name).text_color(header_color))
 }
 
 /// FW-09: the apps behind `Open in <Editor>` and `Open in <Terminal>`; "None" hides the command.
@@ -509,7 +573,7 @@ pub(crate) fn appearance_tab(cx: &App) -> Vec<AnyElement> {
     vec![
         section("Theme", "sun-moon", cx).child(group(LABEL_THEME, theme)).into_any_element(),
         section(LABEL_ACCENT, "palette", cx)
-            .child(accent_swatches(settings.accent, !settings.light_theme, cx))
+            .child(accent_swatches(settings.accent, cx))
             .child(hint("Marks the selection, the active pane and focus. Light and dark keep their own shade.", cx))
             .into_any_element(),
         section("Interface text size", "a-large-small", cx)
@@ -527,7 +591,7 @@ fn accent_name(accent: Accent) -> &'static str {
 
 /// RD-03: one round swatch per highlight color; the chosen one wears a 2-pt ring in the text color.
 /// RD-20: the chosen color's name stands beside the row; System names the macOS color it follows.
-fn accent_swatches(active: Accent, dark: bool, cx: &App) -> impl IntoElement {
+fn accent_swatches(active: Accent, cx: &App) -> impl IntoElement {
     let p = palette(cx);
     let size = rems(22. / theme::BASE_FONT_SIZE);
     let system = theme::resolve_accent(Accent::System, cx);
@@ -538,16 +602,16 @@ fn accent_swatches(active: Accent, dark: bool, cx: &App) -> impl IntoElement {
     let swatches = base::RadioGroup::new("settings-accent").axis(Axis::Horizontal).aria_label(LABEL_ACCENT).flex().gap_2().children(
         ACCENTS.iter().enumerate().map(move |(ix, &(id, name, accent))| {
             let on = accent == active;
-            let dot = |rgb_value: u32| div().size_full().bg(rgb(rgb_value));
-            // System shows the light and dark shade of the macOS accent side by side; a preset shows the shade of the current mode.
-            let fill = if accent == Accent::System {
-                h_flex()
+            // T-375: every swatch shows its light and dark shade side by side; System shows the macOS accent's.
+            let shades = if accent == Accent::System { system } else { accent };
+            let half = |dark: bool| {
+                let rgb_hex = theme::accent_rgb(shades, dark);
+                div()
+                    .debug_selector(move || format!("{id}-{}-{rgb_hex:06x}", if dark { "dark" } else { "light" }))
                     .size_full()
-                    .child(dot(theme::accent_rgb(system, false)).rounded_l_full())
-                    .child(dot(theme::accent_rgb(system, true)).rounded_r_full())
-            } else {
-                dot(theme::accent_rgb(accent, dark)).rounded_full()
+                    .bg(rgb(rgb_hex))
             };
+            let fill = h_flex().size_full().child(half(false).rounded_l_full()).child(half(true).rounded_r_full());
             base::Radio::new(id)
                 .checked(on)
                 .set_position(ix + 1, ACCENTS.len())

@@ -9,7 +9,7 @@ use crate::ui::clipboard::{ClipMode, FileClipboard};
 use crate::ui::preview::preview_size;
 use crate::ui::settings::{SettingsTab, label_tab};
 use crate::ui::settings_tabs::{
-    AUTOMATIC_SHELL, LABEL_FOLDER_CLICK, LABEL_SIZE_BASE, LABEL_TERMINAL_FONT, LABEL_TERMINAL_RESET, LABEL_THEME, LABEL_UI_SIZE,
+    ACCENTS, AUTOMATIC_SHELL, LABEL_FOLDER_CLICK, LABEL_SIZE_BASE, LABEL_TERMINAL_FONT, LABEL_TERMINAL_RESET, LABEL_THEME, LABEL_UI_SIZE,
     chosen_shell_label, label_accent, label_terminal_larger, label_terminal_smaller, size_example,
 };
 use crate::ui::theme::{self, BASE_FONT_SIZE, Palette, ROW_H, STATUS_H, palette, ui_scale};
@@ -112,6 +112,29 @@ fn rd03_highlight_swatch_click_recolors_and_saves(cx: &mut TestAppContext) {
     click(&ws, cx, "settings-theme-light");
     assert_eq!(cx.read(|cx| palette(cx).accent), rgb(theme::accent_rgb(Accent::Purple, false)).into());
     assert!(dialog_open(cx), "a change keeps Settings open");
+}
+
+/// T-375: every swatch, not only System, shows its light shade on the left half and its dark shade on the right.
+/// Each half's debug selector carries the colour it paints, so the test sees the two halves differ.
+#[gpui_kit::test]
+fn t375_every_highlight_swatch_shows_a_light_and_a_dark_half(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    keys(&ws, cx, "cmd-, cmd-4");
+    cx.update(|window, cx| window.render_frame(cx));
+    let system = cx.read(|cx| theme::resolve_accent(Accent::System, cx));
+    for (id, name, accent) in ACCENTS {
+        let shades = if accent == Accent::System { system } else { accent };
+        let (light_rgb, dark_rgb) = (theme::accent_rgb(shades, false), theme::accent_rgb(shades, true));
+        assert_ne!(light_rgb, dark_rgb, "{name}: the halves show two shades");
+        let mut half = |shade: &str, rgb_hex: u32| {
+            let selector: &'static str = Box::leak(format!("{id}-{shade}-{rgb_hex:06x}").into_boxed_str());
+            cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} not painted"))
+        };
+        let (light, dark) = (half("light", light_rgb), half("dark", dark_rgb));
+        assert!(light.origin.x < dark.origin.x, "{name}: light half sits left of the dark half");
+        assert!((light.size.width - dark.size.width).abs() <= px(1.), "{name}: halves share the swatch evenly");
+    }
 }
 
 /// RD-20: the chosen color's name stands beside the swatches; System names the macOS color it follows.

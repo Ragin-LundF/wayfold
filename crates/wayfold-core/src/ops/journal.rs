@@ -10,13 +10,14 @@ use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// Name prefix of transfer temp copies; recovery deletes only paths with this prefix.
-pub(crate) const TEMP_PREFIX: &str = ".wayfold-tmp-";
+pub const TEMP_PREFIX: &str = ".wayfold-tmp-";
 /// Name prefix of rename hops; these hold user data and are renamed back, never deleted.
-pub(crate) const HOP_PREFIX: &str = ".wayfold-rn-";
+pub const HOP_PREFIX: &str = ".wayfold-rn-";
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -74,6 +75,11 @@ pub struct JournalLock {
 static LOCK: Mutex<()> = Mutex::new(());
 
 const JOURNAL_FILE: &str = "journal.jsonl";
+
+/// `open` flag from the macOS SDK (sys/fcntl.h, `O_CLOFORK`): forked children do not inherit the
+/// descriptor. Without it a child between fork and exec shares the lock's open file description
+/// and keeps the `flock` alive after this instance released it. The libc crate lacks it.
+const O_CLOFORK: libc::c_int = 0x0800_0000;
 
 fn journal_path() -> PathBuf {
     data_dir().join(JOURNAL_FILE)
@@ -136,7 +142,7 @@ pub fn lock_and_recover() -> Option<JournalLock> {
 
 fn lock_and_recover_in(dir: &Path) -> io::Result<(JournalLock, Option<RecoveryReport>)> {
     fs::create_dir_all(dir)?;
-    let file = OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("journal.lock"))?;
+    let file = OpenOptions::new().create(true).truncate(false).write(true).custom_flags(O_CLOFORK).open(dir.join("journal.lock"))?;
     let fd = file.as_raw_fd();
     // SAFETY: fd is a valid open descriptor owned by `file`.
     let alone = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0;
@@ -365,5 +371,32 @@ mod tests {
         drop(second);
         let (_third, report) = lock_and_recover_in(t.path()).unwrap();
         assert_eq!(report.unwrap().removed_temp, vec![live_temp]);
+    }
+
+    #[test]
+    fn forked_child_does_not_keep_a_released_lock_alive() {
+        let t = tempfile::tempdir().unwrap();
+        let (lock, _) = lock_and_recover_in(t.path()).unwrap();
+        let mut pipe = [0; 2];
+        // SAFETY: plain syscalls; the child only calls async-signal-safe close/read/_exit.
+        let child = unsafe {
+            assert_eq!(libc::pipe(pipe.as_mut_ptr()), 0);
+            let pid = libc::fork();
+            if pid == 0 {
+                libc::close(pipe[1]);
+                libc::read(pipe[0], [0u8; 1].as_mut_ptr().cast(), 1);
+                libc::_exit(0);
+            }
+            libc::close(pipe[0]);
+            pid
+        };
+        drop(lock);
+        let recovered = lock_and_recover_in(t.path()).unwrap().1.is_some();
+        // SAFETY: closing the write end lets the child's read return; then reap it.
+        unsafe {
+            libc::close(pipe[1]);
+            libc::waitpid(child, std::ptr::null_mut(), 0);
+        }
+        assert!(recovered, "a child that has not exec'd yet must not hold the journal lock");
     }
 }

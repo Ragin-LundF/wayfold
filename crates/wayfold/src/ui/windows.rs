@@ -1,7 +1,7 @@
 //! Main windows (spec 10, R28): opening one, which Workspace gets folders macOS asks to open, and
 //! who saves the session once the primary window has closed or the app quits.
 
-use crate::app::actions::NewWindow;
+use crate::app::actions::{MinimizeWindow, NewWindow, ToggleFullScreen, ZoomWindow};
 use crate::ui::workspace::{Prefs, Start, Workspace, save_job};
 use gpui_kit::*;
 use std::path::PathBuf;
@@ -15,7 +15,7 @@ impl Global for LastActive {}
 
 /// App-wide window handling:
 /// - when the primary window closes, the last active window (else the first) takes the session;
-/// - "New Window" is handled here, deferred until after dispatch;
+/// - "New Window" and the Window menu are handled here, deferred until after dispatch;
 /// - quit saves at once, so a debounced save is not lost, and closes the Quick Look panel.
 ///
 /// Like Finder the app keeps running with no window (OQ-S12); a closing window writes its pending
@@ -32,12 +32,22 @@ pub fn init(cx: &mut App) {
     .detach();
     // Deferred: during dispatch the window is leased, so it would be missing from `cx.windows()`.
     cx.on_action(|_: &NewWindow, cx| cx.defer(new_window));
+    // App-wide, so they work in every window and with a dialog open (T-382).
+    cx.on_action(|_: &MinimizeWindow, cx| cx.defer(|cx| with_active_window(cx, Window::minimize_window)));
+    cx.on_action(|_: &ZoomWindow, cx| cx.defer(|cx| with_active_window(cx, Window::zoom_window)));
+    cx.on_action(|_: &ToggleFullScreen, cx| cx.defer(|cx| with_active_window(cx, Window::toggle_fullscreen)));
     cx.on_app_quit(|cx| {
         save_now(cx);
         wayfold_core::platform::close_quick_look();
         async {}
     })
     .detach();
+}
+
+fn with_active_window(cx: &mut App, act: fn(&Window)) {
+    if let Some(window) = cx.active_window() {
+        let _ = window.update(cx, |_, window, _| act(window));
+    }
 }
 
 /// Writes the shared prefs, the primary window's session and the folder history on this thread.
@@ -87,13 +97,24 @@ pub fn open_main_window(cx: &mut App, start: Start) -> (AnyWindowHandle, Entity<
     let cascade = px(CASCADE * (main_workspaces(cx).len() % 10) as f32);
     let mut bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
     bounds.origin += point(cascade, cascade);
-    let options = WindowOptions {
+    gpui_kit::open_window(main_window_options(bounds), cx, |window, cx| cx.new(|cx| Workspace::new(start, window, cx)))
+        .expect("open main window")
+}
+
+/// NW-05: the toolbar is the title bar (`component::TitleBar` drags and zooms); the title stays for the
+/// Window menu and Mission Control, macOS hides its text. The lights centre in the 44 pt bar.
+fn main_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
+    let titlebar = TitlebarOptions {
+        title: Some("WayFold".into()),
+        traffic_light_position: Some(point(px(16.), px(15.))),
+        ..component::TitleBar::title_bar_options()
+    };
+    WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(760.), px(500.))),
-        titlebar: Some(TitlebarOptions { title: Some("WayFold".into()), ..Default::default() }),
-        ..Default::default()
-    };
-    gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Workspace::new(start, window, cx))).expect("open main window")
+        titlebar: Some(titlebar),
+        ..component::TitleBar::window_options()
+    }
 }
 
 /// Called by a Workspace whose window became active.
@@ -127,4 +148,21 @@ pub fn main_workspaces(cx: &App) -> Vec<Entity<Workspace>> {
         root.view().clone().downcast::<Workspace>().ok()
     };
     cx.windows().into_iter().filter_map(workspace_of).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: the glob of gpui_kit brings its own `test` macro, which shadows the built-in one.
+    use super::main_window_options;
+    use gpui_kit::{Bounds, point, px, size};
+
+    #[test]
+    fn the_main_window_draws_its_own_title_bar_and_moves_the_lights_into_it() {
+        let options = main_window_options(Bounds::new(point(px(0.), px(0.)), size(px(1200.), px(800.))));
+        assert!(options.app_owns_titlebar_drag, "AppKit must not drag or zoom on its own");
+        let titlebar = options.titlebar.expect("title bar options");
+        assert!(titlebar.appears_transparent);
+        assert_eq!(titlebar.title.as_deref(), Some("WayFold"), "the Window menu and Mission Control name the window");
+        assert_eq!(titlebar.traffic_light_position, Some(point(px(16.), px(15.))));
+    }
 }

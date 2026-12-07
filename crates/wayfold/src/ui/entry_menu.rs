@@ -56,6 +56,7 @@ pub fn entry_menu(selection: &[Entry], clipboard_has_items: bool, folder_click: 
         ],
         vec![
             Some(item(if any_dir { "Get Info / Folder Size" } else { "Get Info" }, "info", GetInfo)),
+            Some(item("Permissions…", "lock", EditPermissions)),
             Some(item("Compress…", "package", CreateArchive)),
             single_archive.then(|| item("Extract…", "package-open", ExtractArchive)),
             (count == 2 && all_dirs).then(|| item("Compare Folders…", "git-compare", CompareFolders)),
@@ -149,7 +150,7 @@ mod tests {
                 vec!["Copy", "Cut", "Paste"],
                 vec!["Copy Path", "Copy Quoted Path", "Copy File URL", "Copy Relative Path", "Copy Name"],
                 vec!["Rename", "Duplicate", "Make Alias", "Tags…", "Add to Favorites", "Add to Shelf"],
-                vec!["Get Info / Folder Size", "Compress…", "Analyze Disk Usage…"],
+                vec!["Get Info / Folder Size", "Permissions…", "Compress…", "Analyze Disk Usage…"],
                 vec!["Move to Trash"],
             ]
         );
@@ -165,7 +166,7 @@ mod tests {
                 vec!["Copy", "Cut"],
                 vec!["Copy Path", "Copy Quoted Path", "Copy File URL", "Copy Relative Path", "Copy Name"],
                 vec!["Rename", "Duplicate", "Make Alias", "Tags…", "Add to Shelf"],
-                vec!["Get Info", "Compress…"],
+                vec!["Get Info", "Permissions…", "Compress…"],
                 vec!["Move to Trash"],
             ]
         );
@@ -255,7 +256,7 @@ mod tests {
         let apps =
             Settings { external_editor: Some("/A/Ed.app".into()), external_terminal: Some("/A/Term.app".into()), ..Settings::default() };
         let mut icons: Vec<&str> = menus.iter().flatten().flatten().map(|(_, icon, _)| *icon).collect();
-        icons.extend(external_app_commands(&apps).into_iter().map(|(_, icon, _)| icon));
+        icons.extend(external_app_commands(&apps, None).into_iter().map(|(_, icon, _)| icon));
         assert!(icons.contains(&"folder-open") && icons.contains(&"square-arrow-out-up-right"), "folder and file Open icons");
         for icon in icons {
             let shipped = gpui_kit::assets::AllAssets.load(&format!("icons/{icon}.svg")).ok().flatten();

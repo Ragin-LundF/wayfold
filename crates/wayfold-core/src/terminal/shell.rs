@@ -80,24 +80,8 @@ fn is_executable(path: &Path) -> bool {
 }
 
 fn account_shell() -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut result = std::ptr::null_mut();
-    let mut buf = vec![0 as libc::c_char; 4096];
-    loop {
-        // SAFETY: all pointers are valid; on success the strings point into `buf`.
-        let rc = unsafe { libc::getpwuid_r(libc::getuid(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result) };
-        if rc != libc::ERANGE || buf.len() >= 1 << 20 {
-            break;
-        }
-        buf.resize(buf.len() * 2, 0);
-    }
-    if result.is_null() || pwd.pw_shell.is_null() {
-        return None;
-    }
-    // SAFETY: pw_shell is a NUL-terminated string inside `buf`, which is still alive.
-    let bytes = unsafe { std::ffi::CStr::from_ptr(pwd.pw_shell) }.to_bytes();
-    (!bytes.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    use std::os::unix::ffi::OsStringExt;
+    crate::platform::account_field(crate::platform::AccountField::Shell).map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes)))
 }
 
 /// The full line typed at an idle prompt to change directory, including Enter.
@@ -228,9 +212,17 @@ if [[ -o interactive ]]; then
     local k=$_wayfold_nonce
     _wayfold_urlencode "$PWD"
     printf '\e]133;D;k=%s\a\e]7;k=%s;file://%s%s\a\e]133;A;k=%s\a\e]133;B;k=%s\a' "$k" "$k" "$HOST" "$REPLY" "$k" "$k"
+    # Every prompt, after the user's startup files: puts the hook back if something rebound
+    # zle-line-init; keeps the user's widget and adds ours only once.
+    add-zle-hook-widget line-init _wayfold_line_init
   }
   _wayfold_preexec() { printf '\e]133;C;k=%s\a' "$_wayfold_nonce" }
-  autoload -Uz add-zsh-hook
+  # Text in the new line or keys still queued for it (typed while a program held the terminal).
+  _wayfold_line_init() {
+    emulate -L zsh
+    printf '\e]133;L;%s;k=%s\a' $(( $#BUFFER + PENDING )) "$_wayfold_nonce"
+  }
+  autoload -Uz add-zsh-hook add-zle-hook-widget
   add-zsh-hook precmd _wayfold_precmd
   add-zsh-hook preexec _wayfold_preexec
 fi

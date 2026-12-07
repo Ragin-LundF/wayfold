@@ -9,9 +9,11 @@
 
 use super::{ConflictAction, Control, TransferEvent, TransferMode, TransferRequest, TransferState, Tuning, Verify, VerifyProblem};
 use crate::ops::journal::{self, JournalOp, TEMP_PREFIX, journaled};
+use crate::ops::stamp::{TreeStamp, tree_stamp};
 use crate::ops::trash::move_to_trash;
 use crate::ops::{
-    FileIdentity, ItemOutcome, ItemResult, RenamedItem, UndoAction, copy_name, cstr, exists, identity, rename_excl, unique_name,
+    CopiedItem, FileIdentity, ItemOutcome, ItemResult, MovedAcrossItem, RenamedItem, UndoAction, copy_name, cstr, exists, identity,
+    rename_excl, unique_name,
 };
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -84,6 +86,8 @@ pub(super) struct Worker {
     copied: Vec<Copied>,
     moved: Vec<PathBuf>,
     renamed: Vec<RenamedItem>,
+    copied_undo: Vec<CopiedItem>,
+    moved_undo: Vec<MovedAcrossItem>,
     verify_problems: Vec<VerifyProblem>,
     verified_any: bool,
     failed: bool,
@@ -116,6 +120,8 @@ impl Worker {
             copied: Vec::new(),
             moved: Vec::new(),
             renamed: Vec::new(),
+            copied_undo: Vec::new(),
+            moved_undo: Vec::new(),
             verify_problems: Vec::new(),
             verified_any: false,
             failed: false,
@@ -132,6 +138,14 @@ impl Worker {
         if !self.renamed.is_empty() {
             let renamed = std::mem::take(&mut self.renamed);
             self.send(TransferEvent::Undo(UndoAction::Renamed(renamed)));
+        }
+        if !self.copied_undo.is_empty() {
+            let copied = std::mem::take(&mut self.copied_undo);
+            self.send(TransferEvent::Undo(UndoAction::Copied(copied)));
+        }
+        if !self.moved_undo.is_empty() {
+            let moved = std::mem::take(&mut self.moved_undo);
+            self.send(TransferEvent::Undo(UndoAction::MovedAcross(moved)));
         }
         if self.verified_any {
             let problems = std::mem::take(&mut self.verify_problems);
@@ -354,6 +368,7 @@ impl Worker {
             }
         };
         self.copied.clear();
+        let problems_before = self.problems;
         let mut result = self.copy_entry(src, &temp);
         // A locked (`uchg`/`uappnd`) item cannot be renamed: unlock the temp, lock it again once published.
         let locked = if result.is_ok() { unlock(&temp) } else { None };
@@ -375,6 +390,10 @@ impl Worker {
         {
             set_flags(&to, flags).unwrap_or_else(|e| tracing::warn!("cannot lock {} again: {e}", to.display()));
         }
+        // Stamped right at publish: an edit while verifying must not become the state undo trusts.
+        let copy_stamp = (result.is_ok() && self.req.mode == TransferMode::Copy && replace.is_none() && self.merge_depth == 0)
+            .then(|| identity(&to).ok().zip(tree_stamp(&to, self.tuning.stamp_max)))
+            .flatten();
         match result {
             Ok(()) => {
                 let kept = if self.req.mode == TransferMode::Move { "; the original was kept" } else { "" };
@@ -391,7 +410,7 @@ impl Worker {
                     let why = format!("copied to {}, but {problems} item(s) failed verification{kept}{trashed}", to.display());
                     self.item(ItemResult::failed(src, why));
                 } else if self.req.mode != TransferMode::Move {
-                    self.item(ItemResult::new(src, ItemOutcome::Done(to)));
+                    self.item(ItemResult::new(src, ItemOutcome::Done(to.clone())));
                 } else if let Err(e) = sync_dir(to.parent().unwrap_or(&self.req.dest_dir)) {
                     // Deleting the source before the copy is durable could lose the only copy.
                     let why = format!("copied to {}, but it could not be saved safely; the original was kept: {e}", to.display());
@@ -399,6 +418,7 @@ impl Worker {
                 } else {
                     self.remove_sources(src, &to);
                 }
+                self.record_undo(src, &to, replace.is_some(), problems_before, copy_stamp);
                 journal::done(&jid);
                 Ok(())
             }
@@ -412,6 +432,37 @@ impl Worker {
                         self.item(ItemResult::failed(src, e));
                         Ok(())
                     }
+                }
+            }
+        }
+    }
+
+    /// Records a top-level copy or move to another volume for undo, but only when it finished with
+    /// no problem reported since `problems_before` (verify, below-folder or source-removal failures
+    /// all report one) and replaced nothing. A copy is recorded with `copy_stamp`, its identity and
+    /// stamp taken at publish; copies over the stamp cap have none and are not recorded.
+    fn record_undo(
+        &mut self,
+        src: &Path,
+        to: &Path,
+        replaced: bool,
+        problems_before: usize,
+        copy_stamp: Option<(FileIdentity, TreeStamp)>,
+    ) {
+        if replaced || self.merge_depth > 0 || self.problems != problems_before {
+            return;
+        }
+        match self.req.mode {
+            TransferMode::Copy => {
+                if let Some((identity, stamp)) = copy_stamp {
+                    self.copied_undo.push(CopiedItem { path: to.to_path_buf(), identity, stamp });
+                }
+            }
+            // Renamed by Keep both: moving it back would need a rename too (T370-Q4).
+            TransferMode::Move if to.file_name() != src.file_name() => {}
+            TransferMode::Move => {
+                if let Ok(identity) = identity(to) {
+                    self.moved_undo.push(MovedAcrossItem { from: src.to_path_buf(), to: to.to_path_buf(), identity });
                 }
             }
         }

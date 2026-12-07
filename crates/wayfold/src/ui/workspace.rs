@@ -5,10 +5,12 @@ use crate::app::listing::ListingCache;
 use crate::app::settings_model::{Settings, StartMode};
 use crate::app::state::*;
 use crate::terminal_view::{StatusBadge, TerminalPanel, TerminalPanelEvent};
+use crate::ui::agent_marks::AgentMarks;
 use crate::ui::theme;
 use gpui_kit::Focusable as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -172,7 +174,8 @@ pub struct FolderPref {
 }
 
 // Listing versions come from the `ListingCache` clock, so they are unique across folders.
-type RowKey = (u64, u64, Sort, Filters);
+/// The last part is the change log's version while the agent filter is on (NW-41).
+type RowKey = (u64, u64, Sort, Filters, Option<u64>);
 /// One folder's sorted/filtered row order, tagged with the key it was computed for and the walk
 /// that last used it.
 struct LevelRows {
@@ -213,6 +216,16 @@ pub struct Workspace {
     /// Each pane slot's Overview (RD-19), to see when its focused card goes away with it.
     pub(crate) overview_focus: [FocusHandle; 2],
     pub scroll: HashMap<TabId, UniformListScrollHandle>,
+    /// T-377: per tab, the folder its `scroll` offset belongs to, to notice when it shows another one.
+    pub(crate) scroll_shown: HashMap<TabId, PathBuf>,
+    /// T-377: per tab, the offset each folder was left at (in the view it was left in), for Back, Forward
+    /// and Up to show it there again. Only folders in the tab's history or above its location are kept.
+    pub(crate) scroll_left: HashMap<(TabId, PathBuf), (ViewMode, Point<Pixels>)>,
+    /// T-377: tabs whose location changed by Back or Forward since the last frame.
+    pub(crate) scroll_restore: HashSet<TabId>,
+    /// T-377: tabs whose cursor row is to be scrolled into view once it is listed (after showing
+    /// another folder, or a reveal). A cell, as the Columns view resolves it while drawing.
+    pub(crate) scroll_reveal: std::cell::RefCell<HashSet<TabId>>,
     /// Columns view: the current folder's column handle per tab, from the last render (keyboard scrolling).
     pub(crate) column_scroll: std::cell::RefCell<HashMap<TabId, (PathBuf, UniformListScrollHandle)>>,
     pub path_input: Entity<InputState>,
@@ -251,11 +264,19 @@ pub struct Workspace {
     pub status: Option<SharedString>,
     /// The status text that carries the "Grant Full Disk Access…" button (FDA-2); any other status hides it.
     pub(crate) status_fda: Option<SharedString>,
+    /// The status text that carries "Retry as administrator…", with the operations it retries.
+    pub(crate) status_admin: Option<(SharedString, Vec<wayfold_core::platform::admin::AdminOp>)>,
     /// The status text the running clear timer was started for; a new text restarts the timer.
     status_timed: Option<SharedString>,
     status_clear: Option<Task<()>>,
     pub(crate) watched: HashSet<PathBuf>,
+    /// NW-02: git HEAD of each shown folder (`None` outside a repository), for the pane footer.
+    pub(crate) git: HashMap<PathBuf, Option<wayfold_core::git::Head>>,
+    /// NW-07: git status badges of the visible folders.
+    pub(crate) git_status: crate::ui::git_status::GitStatusCache,
     pub(crate) folder_watch: crate::ui::folder_watch::FolderWatch,
+    /// NW-39/40: agent windows, their watchers and the changes logged while agents worked.
+    pub(crate) agent_watch: crate::ui::agent_watch::AgentWatch,
     pub(crate) expand_all: crate::ui::expand_all::ExpandAll,
     pub home: PathBuf,
     pub clipboard: Option<crate::ui::clipboard::FileClipboard>,
@@ -286,6 +307,8 @@ pub struct Workspace {
     /// FW-11: ⌘ has been held long enough to show key badges on the buttons.
     pub(crate) key_badges: bool,
     pub(crate) key_badge_timer: Option<Task<()>>,
+    /// NW-37: when the shown rows were last checked for "changed recently" marks that came or went.
+    pub(crate) recent_checked: std::time::SystemTime,
     _tasks: Vec<Task<()>>,
     pub(crate) _subscriptions: Vec<Subscription>,
     /// The view of the last tool or batch-rename dialog, so tests reach the view the action opened.
@@ -410,6 +433,7 @@ impl Workspace {
         let mut subs = vec![cx.subscribe_in(&path_input, window, Self::on_path_input)];
 
         let watch_task = Self::start_watcher(cx);
+        let agent_watch = crate::ui::agent_watch::AgentWatch::new(cx);
         let mut this = Self {
             pane_focus: panes.iter().map(|_| cx.focus_handle()).collect(),
             selection_bar_focus: cx.focus_handle(),
@@ -421,6 +445,10 @@ impl Workspace {
             cache: ListingCache::new(CACHE_ENTRIES),
             loads: HashMap::new(),
             scroll: HashMap::new(),
+            scroll_shown: HashMap::new(),
+            scroll_left: HashMap::new(),
+            scroll_restore: HashSet::new(),
+            scroll_reveal: Default::default(),
             column_scroll: Default::default(),
             path_input,
             path_list,
@@ -447,8 +475,12 @@ impl Workspace {
             status_timed: None,
             status_clear: None,
             status_fda: None,
+            status_admin: None,
             watched: HashSet::new(),
+            git: HashMap::new(),
+            git_status: Default::default(),
             folder_watch: Default::default(),
+            agent_watch,
             expand_all: Default::default(),
             home,
             clipboard: None,
@@ -470,6 +502,7 @@ impl Workspace {
             share_anchor: Default::default(),
             key_badges: false,
             key_badge_timer: None,
+            recent_checked: crate::ui::recent_changes::now(),
             _tasks: vec![],
             _subscriptions: vec![],
             #[cfg(test)]
@@ -489,6 +522,7 @@ impl Workspace {
                 crate::ui::fda::recheck(cx);
                 crate::ui::theme::follow_system_accent(cx);
                 w.check_modified(true, cx);
+                w.recheck_git(cx);
                 cx.notify();
             }
         }));
@@ -516,6 +550,8 @@ impl Workspace {
         subs.push(cx.observe_global::<Settings>(|w, cx| {
             w.sync_discovery(cx);
             w.sync_shell_integration(cx);
+            w.sync_git_status(cx);
+            w.sync_agent_tracking(cx);
         }));
         subs.push(Self::hide_key_badges_on_keystroke(cx));
         subs.push(cx.observe_self(Self::time_status));
@@ -559,7 +595,9 @@ impl Workspace {
             return Vec::new();
         }
         if self.search.active_for(tab.id) {
-            return self.search.results.iter().map(|entry| TreeRow { entry, depth: 0 }).collect();
+            let agent = AgentMarks::filtering(self, &tab.location);
+            let kept = self.search.results.iter().filter(|e| agent.as_ref().is_none_or(|m| m.marks(e)));
+            return kept.map(|entry| TreeRow { entry, depth: 0 }).collect();
         }
         let mut cache = self.row_cache.borrow_mut();
         let tab_rows = cache.entry(tab.id).or_default();
@@ -583,7 +621,8 @@ impl Workspace {
         let Some(l) = self.cache.get(dir) else { return 0 };
         // The effective sort is part of the key, so toggling the global pref invalidates cached rows.
         let sort = self.effective_sort(tab.sort);
-        let key = (l.version, l.generation, sort, self.filters);
+        // shortcut: no window state in the key, so a future-modified row stays filtered in after its run ends until reload.
+        let key = (l.version, l.generation, sort, self.filters, self.agent_watch.filter.then(|| self.agent_watch.log.version()));
         let walk = cache.walk;
         let ix = match cache.levels.get_mut(dir) {
             Some(level) if level.key == key => {
@@ -591,7 +630,9 @@ impl Workspace {
                 level.ix.clone()
             }
             _ => {
-                let ix = std::rc::Rc::new(visible_indices(&l.entries, self.filters, &tab.filter, sort));
+                let agent = AgentMarks::filtering(self, dir);
+                let keep = |e: &Entry| agent.as_ref().is_none_or(|m| m.keeps(e));
+                let ix = std::rc::Rc::new(visible_indices(&l.entries, self.filters, &tab.filter, sort, keep));
                 cache.levels.insert(dir.to_path_buf(), LevelRows { key, walk, ix: ix.clone() });
                 ix
             }
@@ -658,9 +699,17 @@ impl Workspace {
 
     /// Folders currently on screen: active tab of each pane plus Miller column ancestors.
     pub(crate) fn visible_dirs(&self) -> HashSet<PathBuf> {
+        self.dirs_of_tabs(|_| true)
+    }
+
+    /// Visible folders that may carry git badges and a branch: an Overview tab shows neither.
+    pub(crate) fn git_dirs(&self) -> HashSet<PathBuf> {
+        self.dirs_of_tabs(|t| !t.overview)
+    }
+
+    fn dirs_of_tabs(&self, keep: impl Fn(&Tab) -> bool) -> HashSet<PathBuf> {
         let mut s = HashSet::new();
-        for p in &self.panes {
-            let t = p.tab();
+        for t in self.panes.iter().map(|p| p.tab()).filter(|t| keep(t)) {
             s.extend(t.tree_dirs().cloned());
             if t.view == ViewMode::Columns {
                 s.extend(crate::ui::browser::column_dirs(&t.location));
@@ -688,6 +737,12 @@ impl Workspace {
         self.cache.evict(&dirs);
         self.resolve_visible_tabs(cx);
         self.update_watches(&dirs);
+        self.detect_new_git_repos(cx);
+    }
+
+    /// The folder each pane shows (no Overview), whose footer may carry a git branch.
+    pub(crate) fn shown_dirs(&self) -> Vec<PathBuf> {
+        self.panes.iter().map(|p| p.tab()).filter(|t| !t.overview).map(|t| t.location.clone()).collect()
     }
 
     /// Start a progressive listing on the worker pool. Replacing an older load for the same
@@ -696,6 +751,7 @@ impl Workspace {
         if !dir.is_absolute() {
             return;
         }
+        crate::ui::remote::touch(&dir, cx);
         let generation = self.cache.begin(&dir);
         let (tx, rx) = async_channel::bounded::<Vec<Entry>>(16);
         let (done_tx, done_rx) = async_channel::bounded::<(Option<String>, Option<SystemTime>)>(1);
@@ -723,13 +779,18 @@ impl Workspace {
             }
             let (error, modified) = done_rx.recv().await.unwrap_or_default();
             this.update(cx, |w, cx| {
+                // The idle time counts from the end of a listing, so a long one is never cut off.
+                crate::ui::remote::touch(&path, cx);
                 w.cache.set_modified(&path, generation, modified);
-                let denied = error.as_deref().is_some_and(wayfold_core::platform::is_permission_error);
+                let denied = error.as_deref().is_some_and(|e| crate::ui::fda::denied(e, &path));
                 // Only the watches follow a pruned folder here; a full `refresh_visible` per finished listing costs too much.
                 if w.cache.finish(&path, generation, error) {
                     crate::ui::fda::offer(w, denied, cx);
                     if w.reconcile_tabs(&path) {
                         w.update_watches(&w.visible_dirs());
+                    }
+                    if w.git_dirs().contains(&path) {
+                        w.detect_git(path.clone(), cx);
                     }
                 }
                 w.continue_expand_all(cx);
@@ -739,6 +800,15 @@ impl Workspace {
             .ok();
         });
         self.loads.insert(dir, task);
+    }
+
+    /// Connection `id` was closed or opened again: its running listings are cancelled, its cached
+    /// ones forgotten, and its shown folders listed anew (a closed one lists the not-connected error).
+    pub(crate) fn reload_remote(&mut self, id: &str, cx: &mut Context<Self>) {
+        // A forgotten folder that is shown is listed anew, which drops (cancels) its running load.
+        self.cache.forget_below(&wfs::virtual_path(id, Path::new("/")));
+        self.refresh_visible(cx);
+        cx.notify();
     }
 
     /// For every tab that shows `dir`: drops selected paths that are no longer shown, and expanded
@@ -863,6 +933,9 @@ impl Workspace {
         } else if let Some(parent) = target.parent().filter(|_| target.exists()) {
             self.navigate(parent.to_path_buf(), cx);
             self.tab_mut().select_only(&target);
+            // The folder may already be shown: then no location change asks for the row.
+            let id = self.tab().id;
+            self.scroll_reveal.get_mut().insert(id);
         } else {
             return false;
         }
@@ -959,6 +1032,7 @@ impl Workspace {
         self.path_editing = false;
         self.refresh_visible(cx);
         let loc = self.tab().location.clone();
+        crate::ui::remote::touch(&loc, cx);
         if let Some(term) = &self.terminal {
             term.update(cx, |t, cx| t.browser_location_changed(loc, cx));
         }
@@ -980,7 +1054,9 @@ impl Workspace {
 
     /// Opens a file with its default application; an archive opens the Extract dialog.
     pub(crate) fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if wayfold_core::archive::ArchiveFormat::detect(&path).is_some() {
+        if wfs::is_virtual(&path) {
+            self.notify_status(crate::ui::remote::NEEDS_DOWNLOAD, cx);
+        } else if wayfold_core::archive::ArchiveFormat::detect(&path).is_some() {
             crate::ui::tools::open_extract_dialog(self, path, window, cx);
         } else {
             self.pool_for(&path).execute(move || {
@@ -1018,8 +1094,20 @@ impl Workspace {
         match ev {
             InputEvent::PressEnter { .. } => {
                 let text = input.read(cx).value().to_string();
-                let target = resolve_input(&text, &self.tab().location, &self.home);
-                if self.reveal(target.clone(), cx) {
+                let location = &self.tab().location;
+                // In a server folder the field shows and takes paths on that server.
+                let target = match wfs::split_virtual(location) {
+                    Some((id, remote)) => wfs::virtual_path(&id, &resolve_input(&text, &remote, &crate::ui::remote::known(&id, cx).home)),
+                    None => resolve_input(&text, location, &self.home),
+                };
+                // A server path is not checked here: its listing tells whether it exists.
+                let shown = if wfs::is_virtual(&target) {
+                    self.navigate(target.clone(), cx);
+                    true
+                } else {
+                    self.reveal(target.clone(), cx)
+                };
+                if shown {
                     self.focus_browser(window, cx);
                 } else {
                     self.status = Some(format!("No such folder: {}", target.display()).into());
@@ -1035,7 +1123,8 @@ impl Workspace {
     }
 
     pub fn start_path_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let loc = self.tab().location.display().to_string();
+        let location = &self.tab().location;
+        let loc = wfs::split_virtual(location).map_or_else(|| location.display().to_string(), |(_, remote)| remote.display().to_string());
         let (base, hidden) = (self.tab().location.clone(), self.filters.show_hidden);
         self.path_list.update(cx, |l, _| {
             let d = l.delegate_mut();
@@ -1120,7 +1209,7 @@ impl Workspace {
     }
 
     /// Clears a status message after `STATUS_FOR`, unless a newer one replaced it or it carries
-    /// the "Grant Full Disk Access…" button. A note ending in "…" ("Connecting to office…") tells
+    /// the "Grant Full Disk Access…" or "Retry as administrator…" button. A note ending in "…" ("Connecting to office…") tells
     /// of work still running and stays until its owner clears it. Runs on every notify, so every
     /// way of setting the status counts.
     fn time_status(&mut self, cx: &mut Context<Self>) {
@@ -1132,7 +1221,7 @@ impl Workspace {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(STATUS_FOR).await;
                 this.update(cx, |w, cx| {
-                    if !crate::ui::fda::status_offers(w, cx) {
+                    if !crate::ui::fda::status_offers(w, cx) && !crate::ui::admin::status_offers(w) {
                         w.status = None;
                         cx.notify();
                     }
@@ -1160,16 +1249,18 @@ impl Workspace {
         };
         el.on_action(cx.listener(|w, _: &GoBack, _, cx| {
             if w.tab_mut().go_back() {
+                w.scroll_restore.insert(w.tab().id);
                 w.after_location_change(cx);
             }
         }))
         .on_action(cx.listener(|w, _: &GoForward, _, cx| {
             if w.tab_mut().go_forward() {
+                w.scroll_restore.insert(w.tab().id);
                 w.after_location_change(cx);
             }
         }))
         .on_action(cx.listener(|w, _: &GoUp, _, cx| {
-            if let Some(p) = w.tab().location.parent().map(Path::to_path_buf) {
+            if let Some(p) = wfs::parent_dir(&w.tab().location).map(Path::to_path_buf) {
                 w.navigate(p, cx);
             }
         }))
@@ -1184,6 +1275,8 @@ impl Workspace {
             for dir in w.tab().tree_dirs().cloned().collect::<Vec<_>>() {
                 w.load(dir, cx);
             }
+            // A commit in the own terminal only writes inside `.git`, which the watcher ignores.
+            w.request_all_git_status(cx);
         }))
         .on_action(cx.listener(|w, _: &NewTab, _, cx| {
             w.panes[w.active_pane].new_tab();
@@ -1229,11 +1322,6 @@ impl Workspace {
         .on_action(cx.listener(|w, _: &SortByModified, _, cx| w.set_sort(SortKey::Modified, cx)))
         .on_action(cx.listener(|w, _: &ToggleHidden, _, cx| {
             w.filters.show_hidden = !w.filters.show_hidden;
-            // The flat view applies the hidden filter at scan start, so rescan.
-            if w.search.flat_view_for(w.tab().id) {
-                w.search.clear();
-                crate::ui::search::toggle_flat_view(w, cx);
-            }
             w.save_session(cx);
             cx.notify();
         }))
@@ -1253,11 +1341,10 @@ impl Workspace {
         .on_action(cx.listener(|w, _: &ClosePanels, _, cx| {
             if w.preview_open {
                 w.set_preview_open(false, cx);
-            } else if !w.tab().filter.is_empty() || w.tag_filter.is_some() {
+            } else if !w.tab().filter.is_empty() || w.tag_filter.is_some() || w.agent_watch.filter {
                 w.tab_mut().filter.clear();
                 w.tag_filter = None;
-            } else if w.search.flat_view_for(w.tab().id) {
-                w.search.clear();
+                w.agent_watch.filter = false;
             } else if w.clipboard.is_some() {
                 w.clipboard = None;
             }
@@ -1300,6 +1387,7 @@ impl Workspace {
         .on_action(cx.listener(|w, _: &OpenInNewWindow, window, cx| w.open_in_new_window(window, cx)))
         .on_action(cx.listener(|w, _: &OpenCommandPalette, window, cx| w.open_palette(window, cx)))
         .on_action(cx.listener(|w, _: &ShowShortcuts, window, cx| w.open_shortcuts(window, cx)))
+        .on_action(cx.listener(|_, _: &ShowWelcome, window, cx| crate::ui::welcome::open_welcome(cx.entity().downgrade(), window, cx)))
         .on_action(cx.listener(|_, _: &ClearFolderHistory, _, cx| crate::ui::folder_history::clear(cx)))
         .on_action(cx.listener(|w, _: &OpenContextMenu, window, cx| crate::ui::keyboard_menu::open_context_menu(w, window, cx)))
         .on_action(cx.listener(|w, _: &AddFavorite, _, cx| w.add_favorite(cx)))
@@ -1339,7 +1427,8 @@ impl Workspace {
         }))
         .on_action(cx.listener(|w, _: &ToggleSizeColumn, _, cx| w.toggle_column("Size", cx)))
         .on_action(cx.listener(|w, _: &ToggleAllSizes, _, cx| w.toggle_all_sizes(cx)))
-        .on_action(cx.listener(|w, _: &ToggleFlatView, _, cx| crate::ui::search::toggle_flat_view(w, cx)))
+        .on_action(cx.listener(|w, _: &ToggleAgentFilter, _, cx| w.toggle_agent_filter(cx)))
+        .on_action(cx.listener(|w, _: &ShowAgentChanges, window, cx| w.agent_changes_dialog(window, cx)))
         .on_action(cx.listener(|w, _: &ToggleKindColumn, _, cx| w.toggle_column("Kind", cx)))
         .on_action(cx.listener(|w, _: &ToggleModifiedColumn, _, cx| w.toggle_column("Modified", cx)))
         .on_action(cx.listener(|w, _: &OpenSettings, window, cx| crate::ui::settings::open_settings(w, window, cx)))
@@ -1462,15 +1551,27 @@ impl Workspace {
                     }
                 }
                 TerminalPanelEvent::ShowFolder(p) => w.navigate(p.clone(), cx),
+                TerminalPanelEvent::ShowAgentChanges => w.agent_changes_dialog(window, cx),
                 // An automatic jump never throws away a search the user is in.
                 TerminalPanelEvent::AgentFolder(p) => {
                     if !w.search.active_for(w.tab().id) {
                         w.navigate(p.clone(), cx);
                     }
                 }
+                TerminalPanelEvent::AgentSession { session, agent } => w.on_agent_session(*session, agent.as_ref(), cx),
                 TerminalPanelEvent::AgentBadge(badge) => {
                     w.terminal_badge.clone_from(badge);
                     cx.notify();
+                }
+                // Marked when shown, like the key preset question: once ever, also after a restart.
+                // Stays until dismissed: a tip that hides after 5 s is easily missed.
+                TerminalPanelEvent::SyncTip { integration_on } => {
+                    if !cx.global::<Settings>().sync_tip_shown {
+                        Settings::update(cx, |s| s.sync_tip_shown = true);
+                        let text =
+                            if *integration_on { crate::terminal_view::SYNC_TIP_INDEPENDENT } else { crate::terminal_view::SYNC_TIP };
+                        window.push_notification(Notification::new().message(text).autohide(false), cx);
+                    }
                 }
             }));
             let integration = cx.global::<Settings>().shell_integration;
@@ -1591,7 +1692,7 @@ impl Workspace {
             ViewMode::Icons => self.move_cursor(dir, false, cx),
             ViewMode::Columns => {
                 if dir < 0 {
-                    if let Some(p) = self.tab().location.parent().map(Path::to_path_buf) {
+                    if let Some(p) = wfs::parent_dir(&self.tab().location).map(Path::to_path_buf) {
                         self.navigate(p, cx);
                     }
                 } else if let Some(e) = self.focused_entry().filter(|e| e.is_dir()) {
@@ -1613,6 +1714,23 @@ impl Workspace {
             ViewMode::Icons => ix / self.icons_per_row.get(),
             ViewMode::Columns => ix,
             _ => crate::ui::browser::display_index(&self.tree_rows_for(tab), tab.sort.group_kind, ix),
+        }
+    }
+
+    /// T-377: scrolls a tab's cursor row into view with `handle` when a reveal is pending. The reveal
+    /// waits while the row is not listed yet, and ends without a cursor or once the folder is listed.
+    pub(crate) fn reveal_pending_cursor(&self, t: &Tab, handle: &UniformListScrollHandle) {
+        if !self.scroll_reveal.borrow().contains(&t.id) {
+            return;
+        }
+        let row = t.cursor.as_ref().and_then(|c| self.rows_for(t).iter().position(|e| &e.path == c));
+        if let Some(ix) = row {
+            // Runs at layout, after any restored offset: a row already in view stays where it is.
+            handle.scroll_to_item(self.scroll_item(t, ix), ScrollStrategy::Nearest);
+        }
+        let loading = self.cache.get(&t.location).is_none_or(|l| l.loading);
+        if row.is_some() || t.cursor.is_none() || !loading {
+            self.scroll_reveal.borrow_mut().remove(&t.id);
         }
     }
 
@@ -1684,7 +1802,8 @@ impl Workspace {
 
     /// Whether a picked history folder is still a folder; one that is not is forgotten with a notice.
     pub(crate) fn history_folder_exists(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
-        if path.is_dir() {
+        // A server folder is checked by its listing, not here.
+        if wfs::is_virtual(path) || path.is_dir() {
             return true;
         }
         crate::ui::folder_history::forget(path, cx);
@@ -1693,22 +1812,27 @@ impl Workspace {
     }
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::ui::browser::{MENU_HEADER_MAX_CHARS, shorten_middle};
         use crate::ui::folder_history::{commands_first, palette_hits};
+        use crate::ui::search::Scope;
         use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
         enum Pick {
             Command(usize),
             Folder(PathBuf),
+            /// NW-04: a file name search, `Recursive` in the tab's folder or `Spotlight` in home.
+            Search(Scope),
         }
         let state = cx.new(|cx| CommandState::new(window, cx));
-        let external = external_app_commands(cx.global::<Settings>());
+        let external = external_app_commands(cx.global::<Settings>(), crate::ui::remote::ssh_label(self.tab(), cx));
         let commands: Vec<(SharedString, Box<dyn Action>)> = palette_commands()
             .into_iter()
-            .map(|(label, action)| (label.into(), action))
+            .map(|(label, action)| (crate::ui::remote::trash_item_label(self.tab(), label.into(), action.as_ref()), action))
             .chain(external.into_iter().map(|(label, _, action)| (label, action)))
             .collect();
         let labels: std::rc::Rc<Vec<SharedString>> = std::rc::Rc::new(commands.iter().map(|(l, _)| l.clone()).collect());
         let actions: std::rc::Rc<Vec<Box<dyn Action>>> = std::rc::Rc::new(commands.into_iter().map(|(_, a)| a).collect());
         let focus = self.pane_focus[self.active_pane].clone();
+        let folder: SharedString = display_name(&self.tab().location).into();
         let workspace = cx.entity().downgrade();
         let first = std::cell::Cell::new(true);
         window.open_dialog(cx, move |dialog, window, cx| {
@@ -1720,21 +1844,43 @@ impl Workspace {
             let labels = labels.clone();
             let actions = actions.clone();
             let focus = focus.clone();
+            let folder = folder.clone();
             let workspace = workspace.clone();
             dialog.close_button(false).p_0().w(px(520.)).content(move |content, _, cx| {
                 // Filtered here, not by the palette: folder hits match fuzzily, commands by plain text.
-                let query = state.read(cx).query(cx).trim().to_lowercase();
+                let typed = state.read(cx).query(cx).trim().to_owned();
+                let query = typed.to_lowercase();
                 let matched: Vec<usize> = (0..labels.len()).filter(|&i| labels[i].to_lowercase().contains(&query)).collect();
                 let folders: Vec<Pick> = palette_hits(&query, cx).into_iter().map(Pick::Folder).collect();
+                let searches: Vec<Pick> =
+                    if typed.is_empty() { vec![] } else { vec![Pick::Search(Scope::Recursive), Pick::Search(Scope::Spotlight)] };
+                let shown_query = shorten_middle(&typed, MENU_HEADER_MAX_CHARS);
                 let label = |pick: &Pick| -> SharedString {
                     match pick {
                         Pick::Command(i) => labels[*i].clone(),
-                        Pick::Folder(path) => path.to_string_lossy().into_owned().into(),
+                        Pick::Folder(path) => wfs::display_path(path).into(),
+                        Pick::Search(Scope::Spotlight) => format!("Files named “{shown_query}” everywhere").into(),
+                        Pick::Search(_) => format!("Files named “{shown_query}” in {folder}").into(),
                     }
                 };
-                let item = |pick: &Pick| CommandItem::new().label(label(pick));
+                let item = |pick: &Pick| {
+                    let text = label(pick);
+                    let item = CommandItem::new().label(text.clone());
+                    if !matches!(pick, Pick::Search(Scope::Spotlight)) {
+                        return item;
+                    }
+                    item.child(move |_, cx| {
+                        let hint = div().flex_none().text_color(theme::palette(cx).muted).child("Spotlight");
+                        gpui_kit::component::h_flex()
+                            .flex_1()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().truncate().child(text.clone()))
+                            .child(hint)
+                    })
+                };
                 let mut palette = Command::new(&state).bordered(false).filterable(false).placeholder("Type a command or folder…");
-                let picks: Vec<Vec<Pick>> = if folders.is_empty() {
+                let picks: Vec<Vec<Pick>> = if folders.is_empty() && searches.is_empty() {
                     let commands: Vec<Pick> = matched.into_iter().map(Pick::Command).collect();
                     palette = palette.items(commands.iter().map(item));
                     vec![commands]
@@ -1746,6 +1892,8 @@ impl Workspace {
                     if !commands_lead {
                         groups.reverse();
                     }
+                    // Last whatever leads, so Return on a typed command or folder is never taken over.
+                    groups.push(("Search", searches));
                     groups.retain(|(_, picks)| !picks.is_empty());
                     for (heading, picks) in &groups {
                         palette = palette.group(CommandGroup::new().label(*heading).items(picks.iter().map(item)));
@@ -1765,6 +1913,13 @@ impl Workspace {
                         Pick::Folder(path) => {
                             let path = path.clone();
                             let _ = workspace.update(cx, |w, cx| w.go_to_history_folder(path, cx));
+                        }
+                        Pick::Search(scope) => {
+                            let (scope, query) = (*scope, typed.clone());
+                            let _ = workspace.update(cx, |w, cx| {
+                                let root = if scope == Scope::Spotlight { w.home.clone() } else { w.tab().location.clone() };
+                                crate::ui::search::run_search_with(w, query, scope, root, cx);
+                            });
                         }
                     }
                 }))

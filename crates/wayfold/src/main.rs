@@ -44,14 +44,14 @@ fn main() {
         cx.on_action(|_: &app::actions::Quit, cx| cx.quit());
         ui::windows::init(cx);
 
-        let (window, _) = open_main_window(cx, Start::Restore);
+        let (window, workspace) = open_main_window(cx, Start::Restore);
         // Startup benchmark (T-155): main() to the first drawn scene (about one vsync late; dyld time not counted).
         let _ = window.update(cx, |_, window, _| {
             window.on_next_frame(move |_, _| tracing::info!(startup_ms = launched.elapsed().as_millis() as u64, "first frame"));
         });
         demo::run_startup_actions(window, cx);
         if !demo::is_active() {
-            let _ = window.update(cx, |_, window, cx| ui::shortcuts::offer_key_preset(window, cx));
+            let _ = window.update(cx, |_, window, cx| ui::welcome::offer_welcome(&workspace, window, cx));
         }
         if seed_saved.is_err() {
             app::settings_model::report_save_failure(cx);

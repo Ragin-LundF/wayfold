@@ -24,6 +24,7 @@ use wayfold_core::net::{self, NetworkServer, Protocol, ServerEvent};
 use wayfold_core::platform::{self, ConnectOutcome};
 use wayfold_core::pool::{self, CancelToken, Pool};
 use wayfold_core::servers::{self, ServerEntry};
+use wayfold_core::sftp::address::is_sftp;
 
 /// Wait before browsing again after the mDNS daemon went away.
 const RETRY_AFTER: Duration = Duration::from_secs(5);
@@ -101,7 +102,7 @@ pub fn network_rows<'a>(
     let mut rows = vec![];
     for (key, shares) in &groups {
         let mut server = if let Some(e) = saved.iter().find(|e| saved_key(e) == *key) {
-            NetworkRow::new(e.name.clone(), NetworkRowKind::Saved { url: e.url.clone() })
+            NetworkRow::new(e.label().to_owned(), NetworkRowKind::Saved { url: e.url.clone() })
         } else if let Some(s) = discovered.iter().find(|s| found_on(s, key)) {
             discovered_row(s)
         } else {
@@ -119,7 +120,7 @@ pub fn network_rows<'a>(
     let saved: Vec<&ServerEntry> = saved.into_iter().filter(|e| !mounted.contains(&saved_key(e))).collect();
     let shown: HashSet<String> = mounted.into_iter().cloned().chain(saved.iter().map(|e| saved_key(e))).collect();
     rows.extend(discovered.iter().filter(|s| !shown.iter().any(|key| found_on(s, key))).map(|s| discovered_row(s)));
-    rows.extend(saved.iter().map(|e| NetworkRow::new(e.name.clone(), NetworkRowKind::Saved { url: e.url.clone() })));
+    rows.extend(saved.iter().map(|e| NetworkRow::new(e.label().to_owned(), NetworkRowKind::Saved { url: e.url.clone() })));
     rows
 }
 
@@ -683,35 +684,50 @@ fn full_name_tooltip(name: SharedString) -> impl Fn(&mut Window, &mut App) -> An
 }
 
 /// A server row: a click connects (not while connecting; with shares mounted macOS offers the
-/// others); right-click offers Connect (not while connecting), Copy Address and, for a saved one, Remove from Saved (R26).
+/// others); right-click offers Connect (not while connecting), Copy Address and, for a saved one,
+/// Rename… (SFTP only, T-389) and Remove from Saved (R26). A saved row's tooltip adds its address,
+/// so a server's own name never hides which host it is.
 fn server_item(id: String, row: &NetworkRow, saved: bool, p: &Palette, cx: &mut Context<Workspace>) -> AnyElement {
     let (name, connecting) = (SharedString::from(row.name.clone()), row.connecting);
+    let address = match &row.kind {
+        NetworkRowKind::Saved { url } => Some(SharedString::from(url.clone())),
+        _ => None,
+    };
+    let tip = address.as_ref().map_or_else(|| name.clone(), |url| format!("{name}, {url}").into());
     let selector = id.clone();
     let item = sidebar_item(id.into(), icon("network"), name.clone(), false, p)
+        .test_support()
         .when(row.mounted == 0, |d| d.text_color(p.muted))
         .aria_label(label_network_row(row))
+        .when_some(address, |d, url| d.aria_description(url))
         .debug_selector(move || selector.clone())
-        .tooltip(full_name_tooltip(name))
+        .tooltip(full_name_tooltip(tip))
         .when(saved, |d| d.child(icon("star").xsmall().text_color(p.muted)))
         .when(connecting, |d| d.child(div().flex_none().text_xs().child("Connecting…")));
     let Some(url) = row.url().map(str::to_owned) else { return item.into_any_element() };
     let ws = cx.entity().downgrade();
     let click_url = url.clone();
-    item.when(!connecting, |d| d.on_click(cx.listener(move |w, _, _, cx| w.connect_server(&click_url, cx))))
+    item.when(!connecting, |d| d.on_click(cx.listener(move |w, _, window, cx| w.connect_address(&click_url, window, cx))))
         .context_menu(move |menu, _, cx| {
             // Read when the menu opens: the row may have started connecting since it was drawn.
             let connecting = ws.upgrade().is_some_and(|w| w.read(cx).discovery.connecting.contains(&url));
-            let (connect_ws, copy_ws) = (ws.clone(), ws.clone());
-            let (connect_url, copy_url, unsave_url) = (url.clone(), url.clone(), url.clone());
+            let (connect_ws, copy_ws, rename_ws) = (ws.clone(), ws.clone(), ws.clone());
+            let (connect_url, copy_url, unsave_url, rename_url) = (url.clone(), url.clone(), url.clone(), url.clone());
+            let shown = name.to_string();
             menu.when(!connecting, |m| {
-                m.item(PopupMenuItem::new("Connect").on_click(move |_, _, cx| {
-                    let _ = connect_ws.update(cx, |w, cx| w.connect_server(&connect_url, cx));
+                m.item(PopupMenuItem::new("Connect").on_click(move |_, window, cx| {
+                    let _ = connect_ws.update(cx, |w, cx| w.connect_address(&connect_url, window, cx));
                 }))
             })
             .item(PopupMenuItem::new("Copy Address").on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
                 let _ = copy_ws.update(cx, |w, cx| w.notify_status("Address copied", cx));
             }))
+            .when(saved && is_sftp(&url), |m| {
+                m.item(PopupMenuItem::new("Rename…").on_click(move |_, window, cx| {
+                    let _ = rename_ws.update(cx, |w, cx| w.rename_server(rename_url.clone(), shown.clone(), window, cx));
+                }))
+            })
             .when(saved, |m| {
                 m.separator().item(
                     PopupMenuItem::new("Remove from Saved")
