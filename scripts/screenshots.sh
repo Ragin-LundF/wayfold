@@ -21,7 +21,7 @@
 # write_prefs and may set OPEN to actions run after start, e.g. OPEN="wayfold::OpenSettings".
 #
 # Needs: macOS with Xcode command line tools (swiftc), a display of at least 1200x800 points
-# (Retina gives 2400x1600 pixel images), and Screen Recording permission for the app that runs
+# (Retina gives 2400x1602 pixel images), and Screen Recording permission for the app that runs
 # this script (Terminal, iTerm, the IDE), which `screencapture` uses. Nothing is written outside
 # target/ and docs/screenshots/; the app's HOME, data, Trash, pasteboard and network are redirected.
 set -euo pipefail
@@ -363,7 +363,8 @@ capture_scene() {
   quit_app
   size="$(sips -g pixelWidth -g pixelHeight "$out/$name.png" | awk '/pixel/ { printf "%s ", $2 }')"
   echo "$out/$name.png: ${size% }"
-  [ "$size" = "2400 1600 " ] || echo "  warning: expected 2400 1600 (1200x800 window on a Retina display)" >&2
+  # The window is 1200x800 points; screencapture -l adds one point of window edge to its height.
+  [ "$size" = "2400 1602 " ] || echo "  warning: expected 2400 1602 (1200x800 window on a Retina display)" >&2
 }
 
 build=1

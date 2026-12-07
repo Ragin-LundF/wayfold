@@ -1098,7 +1098,11 @@ impl Workspace {
                 // In a server folder the field shows and takes paths on that server.
                 let target = match wfs::split_virtual(location) {
                     Some((id, remote)) => wfs::virtual_path(&id, &resolve_input(&text, &remote, &crate::ui::remote::known(&id, cx).home)),
-                    None => resolve_input(&text, location, &self.home),
+                    // Demo mode shows and takes shown paths.
+                    None => {
+                        let (base, home) = (crate::demo::shown_location(location), crate::demo::shown_location(&self.home));
+                        crate::demo::real_location(&resolve_input(&text, &base, &home))
+                    }
                 };
                 // A server path is not checked here: its listing tells whether it exists.
                 let shown = if wfs::is_virtual(&target) {
@@ -1110,7 +1114,7 @@ impl Workspace {
                 if shown {
                     self.focus_browser(window, cx);
                 } else {
-                    self.status = Some(format!("No such folder: {}", target.display()).into());
+                    self.status = Some(format!("No such folder: {}", crate::demo::shown_path(&target)).into());
                     cx.notify();
                 }
             }
@@ -1124,7 +1128,8 @@ impl Workspace {
 
     pub fn start_path_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let location = &self.tab().location;
-        let loc = wfs::split_virtual(location).map_or_else(|| location.display().to_string(), |(_, remote)| remote.display().to_string());
+        let loc =
+            wfs::split_virtual(location).map_or_else(|| crate::demo::shown_path(location), |(_, remote)| remote.display().to_string());
         let (base, hidden) = (self.tab().location.clone(), self.filters.show_hidden);
         self.path_list.update(cx, |l, _| {
             let d = l.delegate_mut();
@@ -1858,7 +1863,7 @@ impl Workspace {
                 let label = |pick: &Pick| -> SharedString {
                     match pick {
                         Pick::Command(i) => labels[*i].clone(),
-                        Pick::Folder(path) => wfs::display_path(path).into(),
+                        Pick::Folder(path) => wfs::display_path(&crate::demo::shown_location(path)).into(),
                         Pick::Search(Scope::Spotlight) => format!("Files named “{shown_query}” everywhere").into(),
                         Pick::Search(_) => format!("Files named “{shown_query}” in {folder}").into(),
                     }

@@ -11,7 +11,7 @@ use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 mod status_cache;
@@ -34,13 +34,24 @@ pub enum Head {
     Detached(String),
 }
 
-/// The nearest repository at or above `dir`; `None` outside any repository, for a broken or unreadable
-/// `.git` file, and for network paths (never touched).
+/// Set in demo mode: no repository above this folder is found.
+static CEILING: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+/// Demo mode: `find_repo` never looks above `dir`, so a demo folder inside a checkout shows none of
+/// its branch or status. `None` ends it.
+pub fn use_ceiling(dir: Option<PathBuf>) {
+    *CEILING.write().unwrap_or_else(PoisonError::into_inner) = dir;
+}
+
+/// The nearest repository at or above `dir` (and at or below the ceiling); `None` outside any
+/// repository, for a broken or unreadable `.git` file, and for network paths (never touched).
 pub fn find_repo(dir: &Path) -> Option<Repo> {
     if is_network_path(dir) {
         return None;
     }
-    for root in dir.ancestors().take(MAX_LEVELS) {
+    let ceiling = CEILING.read().unwrap_or_else(PoisonError::into_inner);
+    let below_ceiling = |root: &&Path| ceiling.as_deref().is_none_or(|top| root.starts_with(top));
+    for root in dir.ancestors().take(MAX_LEVELS).take_while(below_ceiling) {
         let dot_git = root.join(".git");
         let Ok(meta) = dot_git.metadata() else { continue };
         let git_dir = if meta.is_dir() { dot_git } else { git_dir_from_file(&dot_git)? };

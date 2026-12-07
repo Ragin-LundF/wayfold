@@ -31,20 +31,27 @@ pub fn split_query(query: &str, base: &Path, home: &Path) -> (PathBuf, String) {
     if wayfold_core::fs::is_virtual(base) {
         return (base.to_path_buf(), query.to_string());
     }
-    if query.is_empty() || query.ends_with('/') {
-        return (resolve_input(if query.is_empty() { "." } else { query }, base, home), String::new());
-    }
-    match query.rfind('/') {
-        Some(i) => (resolve_input(if i == 0 { "/" } else { &query[..i] }, base, home), query[i + 1..].to_string()),
-        None if query == "~" => (home.to_path_buf(), String::new()),
-        None => (base.to_path_buf(), query.to_string()),
-    }
+    // Demo mode shows and takes shown paths; the folder to list is the real one behind them.
+    let (base, home) = (&crate::demo::shown_location(base), &crate::demo::shown_location(home));
+    let (dir, prefix) = if query.is_empty() || query.ends_with('/') {
+        (resolve_input(if query.is_empty() { "." } else { query }, base, home), String::new())
+    } else {
+        match query.rfind('/') {
+            Some(i) => (resolve_input(if i == 0 { "/" } else { &query[..i] }, base, home), query[i + 1..].to_string()),
+            None if query == "~" => (home.to_path_buf(), String::new()),
+            None => (base.to_path_buf(), query.to_string()),
+        }
+    };
+    (crate::demo::real_location(&dir), prefix)
 }
 
 /// Matching subfolders, at most 50, sorted. Blocking.
 pub fn matches(dir: &Path, prefix: &str, show_hidden: bool) -> Vec<PathBuf> {
     // shortcut: no completion in remote folders (NW-97); list through `fs::list_dir` if users ask.
     if wayfold_core::fs::is_virtual(dir) {
+        return vec![];
+    }
+    if crate::demo::is_outside(dir) {
         return vec![];
     }
     let p = prefix.to_lowercase();
@@ -93,7 +100,7 @@ pub fn complete<T: 'static>(
     cx.spawn_in(window, async move |_, cx| {
         let m = fut.await.unwrap_or_default();
         let Some(common) = common_prefix(&m) else { return };
-        let mut out = dir.join(common).display().to_string();
+        let mut out = crate::demo::shown_path(&dir.join(common));
         if m.len() == 1 {
             out.push('/');
         }
@@ -124,7 +131,7 @@ impl ListDelegate for PathCompletion {
 
     fn render_item(&mut self, ix: IndexPath, _: &mut Window, _: &mut Context<ListState<Self>>) -> Option<ListItem> {
         let p = self.items.get(ix.row)?;
-        Some(ListItem::new(ix.row).child(SharedString::from(p.display().to_string())))
+        Some(ListItem::new(ix.row).child(SharedString::from(crate::demo::shown_path(p))))
     }
 
     fn set_selected_index(&mut self, ix: Option<IndexPath>, _: &mut Window, _: &mut Context<ListState<Self>>) {
@@ -133,7 +140,7 @@ impl ListDelegate for PathCompletion {
 
     fn confirm(&mut self, _: bool, window: &mut Window, cx: &mut Context<ListState<Self>>) {
         if let Some(p) = self.selected.and_then(|ix| self.items.get(ix.row)) {
-            let text = format!("{}/", p.display());
+            let text = format!("{}/", crate::demo::shown_path(p));
             self.input.update(cx, |i, cx| i.set_value(text, window, cx));
         }
     }

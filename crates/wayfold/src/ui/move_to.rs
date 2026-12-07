@@ -56,7 +56,7 @@ impl Workspace {
                     .bordered(false)
                     .filterable(false)
                     .placeholder(title.clone())
-                    .items(hits.iter().map(|p| CommandItem::new().label(p.to_string_lossy().into_owned())))
+                    .items(hits.iter().map(|p| CommandItem::new().label(crate::demo::shown_path(p))))
                     .footer(move |state, _, cx| {
                         let target = state.selected_index().and_then(|ix| footer_hits.get(ix.row));
                         h_flex()

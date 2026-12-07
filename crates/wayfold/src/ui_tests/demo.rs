@@ -2,10 +2,12 @@
 //! discovery a build would run otherwise), the path bar hides where the demo folder lives, and
 //! `WAYFOLD_DEMO_OPEN` runs its actions on the window.
 
-use super::harness::{Env, dialog_open, open, settle, settle_until, start};
+use super::harness::{Env, dialog_open, keys, open, settle, settle_until, start};
 use crate::demo;
 use crate::ui::network::use_test_discovery;
-use gpui_kit::{TestAppContext, VisualTestContext};
+use gpui_kit::base::test_support::{snapshots, texts};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{Modifiers, SharedString, TestAppContext, VisualTestContext};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -94,6 +96,83 @@ fn demo_path_bar_shows_the_demo_home_and_volumes_under_neutral_names() {
     drop(demo_guard);
     assert_eq!(shown_before, elsewhere.display().to_string());
     assert_eq!(shown(&dir.join("home")), dir.join("home").display().to_string(), "no demo, no renaming");
+}
+
+/// Every painted text, label and description in the window.
+fn window_texts(cx: &mut VisualTestContext) -> Vec<String> {
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        let labels = snapshots(window).iter().flat_map(|e| [e.label(), e.description()]).flatten().map(str::to_owned).collect::<Vec<_>>();
+        labels.into_iter().chain(texts(window).iter().map(|t| t.text().to_owned())).collect()
+    })
+}
+
+/// The demo lives inside a checkout (`target/screenshot-demo.noindex` in the repository): the window
+/// shows neither where it lives nor the checkout's branch, and the crumbs still lead to the demo folders.
+#[gpui_kit::test]
+fn demo_window_hides_the_demo_location_and_the_branch_of_a_checkout_around_it(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    std::fs::create_dir(env.root.join(".git")).unwrap();
+    std::fs::write(env.root.join(".git/HEAD"), "ref: refs/heads/outer-branch\n").unwrap();
+    let (dir, _demo) = install_demo(&env);
+    let documents = dir.join("home/Documents");
+    for folder in ["Documents", "Pictures", "Projects"] {
+        std::fs::create_dir(dir.join("home").join(folder)).unwrap();
+    }
+    std::fs::write(documents.join("a.txt"), b"x").unwrap();
+    // SAFETY: only UI tests change process variables, and they are serialized by the Env lock.
+    unsafe { std::env::set_var("HOME", dir.join("home")) };
+    let (ws, cx) = start(cx);
+    ws.update(cx, |w, cx| w.navigate(documents.clone(), cx));
+    settle_until(&ws, cx, "the folder's repository looked up", |cx| ws.read_with(cx, |w, _| w.git.contains_key(&documents)));
+
+    let crumbs: Vec<String> = cx.update(|window, cx| {
+        window.render_frame(cx);
+        let crumb = |k: usize| window.try_find(SharedString::from(format!("crumb-0-{k}")))?.label().map(str::to_owned);
+        (0..).map_while(crumb).collect()
+    });
+    assert_eq!(crumbs, ["Go to Macintosh HD", "Go to Users", "Go to alex", "Go to Documents"]);
+    let leaks: Vec<String> =
+        window_texts(cx).into_iter().filter(|t| t.contains(&*dir.to_string_lossy()) || t.contains("outer-branch")).collect();
+    assert!(leaks.is_empty(), "the demo location or the checkout's branch shows: {leaks:?}");
+
+    ws.update_in(cx, |w, window, cx| w.start_path_edit(window, cx));
+    assert_eq!(ws.read_with(cx, |w, cx| w.path_input.read(cx).value().to_string()), "/Users/alex/Documents", "the path field");
+    keys(&ws, cx, "enter");
+    assert_eq!(ws.read_with(cx, |w, _| w.tab().location.clone()), documents, "the shown path leads to the demo folder");
+
+    cx.update(|window, cx| window.render_frame(cx));
+    let alex = cx.debug_bounds("crumb-0-2").expect("the alex crumb is painted");
+    cx.simulate_click(alex.center(), Modifiers::none());
+    settle(&ws, cx);
+    assert_eq!(ws.read_with(cx, |w, _| w.tab().location.clone()), dir.join("home"), "a crumb leads to the demo folder");
+
+    cx.update(|window, cx| window.render_frame(cx));
+    let users = cx.debug_bounds("crumb-0-1").expect("the Users crumb is painted");
+    cx.simulate_click(users.center(), Modifiers::none());
+    settle(&ws, cx);
+    assert_eq!(ws.read_with(cx, |w, _| w.tab().location.clone()), dir.join("home"), "a crumb above the demo home stays");
+
+    let type_path = |cx: &mut VisualTestContext, typed: &str| {
+        ws.update_in(cx, |w, window, cx| w.start_path_edit(window, cx));
+        cx.simulate_input(typed);
+        // The list waits a moment after the last keystroke before it searches.
+        cx.executor().advance_clock(Duration::from_millis(100));
+    };
+    let suggested = |cx: &mut VisualTestContext| ws.read_with(cx, |w, cx| w.path_list.read(cx).delegate().items.len());
+    let field = |cx: &mut VisualTestContext| ws.read_with(cx, |w, cx| w.path_input.read(cx).value().to_string());
+    type_path(cx, "/Users/alex/P");
+    settle_until(&ws, cx, "the suggestions", |cx| suggested(cx) == 2);
+    let leaks: Vec<String> = window_texts(cx).into_iter().filter(|t| t.contains(&*dir.to_string_lossy())).collect();
+    assert!(leaks.is_empty(), "a suggestion shows the demo location: {leaks:?}");
+    cx.simulate_keystrokes("down enter");
+    assert_eq!(field(cx), "/Users/alex/Pictures/", "a picked suggestion writes the shown path");
+    type_path(cx, "/Users/");
+    settle_until(&ws, cx, "nothing outside the demo listed", |cx| suggested(cx) == 0);
+
+    type_path(cx, "/Users/alex/Pro");
+    cx.simulate_keystrokes("tab");
+    settle_until(&ws, cx, "the Tab completion", |cx| field(cx) == "/Users/alex/Projects/");
 }
 
 #[gpui_kit::test]

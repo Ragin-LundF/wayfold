@@ -164,7 +164,7 @@ pub fn open_search_dialog(w: &mut Workspace, window: &mut Window, cx: &mut Conte
             })
             .child(div().text_sm().text_color(p.muted).child(SharedString::from(format!(
                 "Location: {}\nNo persistent index. Spotlight respects macOS privacy settings and falls back to a scan.",
-                location.display()
+                crate::demo::shown_path(&location)
             ))))
             .footer(
                 footer(cx)
@@ -486,7 +486,7 @@ pub fn render_results(w: &Workspace, ix: usize, room: Pixels, cx: &mut Context<W
                 .iter()
                 .map(|&e| {
                     let path = e.path.clone();
-                    let parent = e.path.parent().map(|d| d.display().to_string()).unwrap_or_default();
+                    let parent = e.path.parent().map(crate::demo::shown_path).unwrap_or_default();
                     let snippet = w.search.snippets.get(&e.path).map(|(l, t)| format!("{l}: {t}"));
                     let is_sel = sel.contains(&e.path);
                     let entry = e.clone();

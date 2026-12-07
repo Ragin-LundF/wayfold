@@ -486,14 +486,16 @@ fn path_field(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> AnyEleme
 fn crumbs(w: &Workspace, ix: usize, loading: bool, cx: &mut Context<Workspace>) -> AnyElement {
     let p = palette(cx);
     let tab = w.panes[ix].tab();
+    // Demo mode shows the crumbs of the shown path; a click maps the crumb back to the real folder.
+    let shown = crate::demo::shown_location(&tab.location);
     // The Overview shows its name instead of a path.
-    let mut crumbs: Vec<PathBuf> = if tab.overview { Vec::new() } else { tab.location.ancestors().map(Path::to_path_buf).collect() };
+    let mut crumbs: Vec<PathBuf> = if tab.overview { Vec::new() } else { shown.ancestors().map(Path::to_path_buf).collect() };
     // A remote folder's crumbs start at the server's root; the badge before them names the server.
     if wfs::is_virtual(&tab.location) {
         crumbs.retain(|c| wfs::is_virtual(c));
     }
     crumbs.reverse();
-    let label = if tab.overview { tab.title() } else { crumbs_label(&tab.location, key_for(&FocusPath, cx)) };
+    let label = if tab.overview { tab.title() } else { crumbs_label(&shown, key_for(&FocusPath, cx)) };
     let n = crumbs.len();
     let start_edit = cx.listener(move |w, _: &ClickEvent, window, cx| {
         if w.active_pane != ix {
@@ -535,10 +537,16 @@ fn crumbs(w: &Workspace, ix: usize, loading: bool, cx: &mut Context<Workspace>) 
                 .on_click(cx.listener(move |w, _, window, cx| {
                     // The row behind starts path editing on click.
                     cx.stop_propagation();
+                    let target = crate::demo::real_location(&c);
+                    // In demo mode "Macintosh HD" and "Users" sit above the demo home: they lead nowhere.
+                    if crate::demo::is_outside(&target) {
+                        return;
+                    }
                     w.active_pane = ix;
-                    w.navigate(c.clone(), cx);
+                    w.navigate(target, cx);
                     w.focus_browser(window, cx);
                 }))
+                .test_support()
                 .into_any_element();
             let sep = (!last).then(|| icon("chevron-right").xsmall().text_color(p.muted).into_any_element());
             std::iter::once(seg).chain(sep)
