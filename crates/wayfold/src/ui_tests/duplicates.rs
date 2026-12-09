@@ -94,6 +94,31 @@ fn the_keeper_stays_the_extras_go_to_the_trash_and_undo_restores_them(cx: &mut T
     settle_until(&ws, cx, "undo restored a.txt", |_| env.work().join("a.txt").exists());
 }
 
+/// A volume without a Trash: the extras are deleted after the confirmation; the keeper stays.
+#[gpui_kit::test]
+fn extras_on_a_volume_without_a_trash_are_deleted_after_asking(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    twins(&env);
+    wayfold_core::ops::test_no_trash(true);
+    let (ws, cx) = open(cx, &env);
+    let du = disk_usage(&ws, cx);
+    let items_before = du.upgrade().unwrap().read_with(cx, |v, _| v.totals().2);
+    click(&ws, cx, SharedString::from("du-find-dups"));
+    wait_done(&ws, &du, cx);
+
+    click(&ws, cx, ("dup-keep", 2usize));
+    click(&ws, cx, ("dup-trash", 0usize));
+    settle_until(&ws, cx, "the delete dialog", |cx| cx.update(|window, _| window.try_find("delete-confirm").is_some()));
+    assert!(env.work().join("a.txt").exists(), "nothing goes before the confirmation");
+    super::trash::confirm_delete(&ws, cx);
+    settle_until(&ws, cx, "the group is done", |cx| groups(&du, cx, &env).is_empty());
+
+    assert!(!env.work().join("a.txt").exists() && env.work().join("sub/b.txt").exists(), "the extra went, the keeper stays");
+    assert_eq!(du.upgrade().unwrap().read_with(cx, |v, _| v.totals().2), items_before - 1, "the Disk Usage totals shrink");
+    assert_eq!(dups(&du, cx).read_with(cx, |v, _| v.note.clone()).as_deref(), Some("1 copies deleted"));
+    assert!(dialog_open(cx), "Disk Usage stays open");
+}
+
 /// Each group needs its own keeper: "Move Extras of N Groups" only trashes groups with one.
 #[gpui_kit::test]
 fn moving_all_extras_skips_groups_without_a_keeper(cx: &mut TestAppContext) {

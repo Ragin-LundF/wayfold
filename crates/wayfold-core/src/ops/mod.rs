@@ -12,7 +12,7 @@ pub mod remote_files;
 mod stamp;
 mod transfer;
 mod trash;
-pub use trash::use_test_trash;
+pub use trash::{NO_TRASH, test_no_trash, use_test_trash};
 mod undo;
 
 pub use batch_rename::{CaseRule, RenameProblem, RenameRow, RenameRules, Sequence, apply_batch_rename, plan_batch_rename};

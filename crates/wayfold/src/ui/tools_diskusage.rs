@@ -6,6 +6,7 @@
 
 use crate::ui::browser::icon;
 use crate::ui::fileops::{Segment, footer, segmented};
+use crate::ui::remote_delete::AfterDelete;
 use crate::ui::theme::{Palette, palette};
 use crate::ui::tools::table_cell;
 use crate::ui::tools_duplicates::DuplicatesView;
@@ -54,7 +55,7 @@ pub struct DiskUsageView {
     pub(crate) running: bool,
     workspace: WeakEntity<Workspace>,
     /// Last failed Move to Trash, shown until the next one.
-    trash_error: Option<String>,
+    pub(crate) trash_error: Option<String>,
     /// The duplicate finder, while it replaces the treemap and list.
     pub(crate) dups: Option<Entity<DuplicatesView>>,
 }
@@ -164,25 +165,39 @@ impl DiskUsageView {
     }
 
     /// Moves the item to the Trash (undoable in the browser) and takes it out of the tree, so the
-    /// totals above it shrink without a new scan.
-    fn trash_child(&mut self, ix: usize, cx: &mut Context<Self>) {
+    /// totals above it shrink without a new scan. A volume without a Trash asks to delete it instead.
+    fn trash_child(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.child_path(ix) else { return };
         let target = path.clone();
         let Ok(job) = self.workspace.update(cx, |w, _| w.pool_for(&path).run(move || ops::trash(&[target]))) else { return };
         let workspace = self.workspace.clone();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let (results, undo) = job.await.unwrap_or_else(|| (vec![], None));
+            let no_trash = matches!(results.first().map(|r| &r.outcome), Some(ItemOutcome::Failed(e)) if e == ops::NO_TRASH);
             let error = match results.first().map(|r| &r.outcome) {
                 Some(ItemOutcome::Done(_)) => None,
+                _ if no_trash => None,
                 Some(ItemOutcome::Failed(e) | ItemOutcome::Skipped(e)) => Some(format!("{}: {e}", path.display())),
                 None => Some(format!("{}: the operation failed unexpectedly", path.display())),
             };
-            this.update(cx, |v, cx| {
-                if error.is_none() {
+            this.update_in(cx, |v, window, cx| {
+                if !no_trash && error.is_none() {
                     v.remove_path(&path);
                 }
                 v.trash_error = error;
                 cx.notify();
+                if no_trash {
+                    let view = cx.entity().downgrade();
+                    let after: AfterDelete = Box::new(move |gone, _, cx| {
+                        view.update(cx, |v, cx| {
+                            gone.iter().for_each(|p| v.remove_path(p));
+                            cx.notify();
+                        })
+                        .ok();
+                    });
+                    let dir = path.parent().unwrap_or(&path).to_path_buf();
+                    v.workspace.update(cx, |w, cx| w.confirm_remote_delete(vec![path.clone()], dir, Some(after), window, cx)).ok();
+                }
             })
             .ok();
             workspace
@@ -545,8 +560,8 @@ fn item_menu<E: ContextMenuExt + 'static>(el: E, ix: usize, folded: bool, view: 
             reveal.update(cx, |v, cx| v.reveal_child(ix, window, cx)).ok();
         }))
         .separator()
-        .item(PopupMenuItem::new("Move to Trash").on_click(move |_, _, cx| {
-            trash.update(cx, |v, cx| v.trash_child(ix, cx)).ok();
+        .item(PopupMenuItem::new("Move to Trash").on_click(move |_, window, cx| {
+            trash.update(cx, |v, cx| v.trash_child(ix, window, cx)).ok();
         }))
     })
 }

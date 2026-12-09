@@ -2,6 +2,16 @@
 
 All notable changes to WayFold are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 1.0.0 - 2026-12-09
+
+WayFold 1.0: the first stable release.
+
+### Changed
+- **Updated libraries.** The libraries for archives (ZIP, 7z, Zstandard), checksums and data handling are updated to their current versions, and WayFold is built with Rust 1.100.1. Nothing changes in how the app works.
+
+### Fixed
+- **Delete on a NAS share.** A volume without a Trash (an SMB share on a NAS, for example) refused Move to Trash. ⌘⌫ there now asks for confirmation and deletes permanently, as on an SFTP server. Disk Usage's Move to Trash and Find Duplicates' Move Extras to Trash ask the same way there. Nothing deleted this way can be undone.
+
 ## 0.9.0 - 2026-12-07
 
 ### Added

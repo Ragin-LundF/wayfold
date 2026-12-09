@@ -935,7 +935,11 @@ fn nw99_delete_asks_with_the_count_closing_deletes_nothing_and_delete_removes_a_
 
     ask(&ws, cx);
     let text = find(cx, "delete-text").and_then(|t| t.label().map(str::to_owned));
-    assert_eq!(text.as_deref(), Some("3 items will be deleted from the server. This cannot be undone."), "docs, a.txt and the link");
+    assert_eq!(
+        text.as_deref(),
+        Some("There is no Trash here: 3 items will be deleted. This cannot be undone."),
+        "docs, a.txt and the link"
+    );
     for close in ["escape", "enter"] {
         keys(&ws, cx, close);
         assert!(!dialog_open(cx), "{close} closes the dialog");
