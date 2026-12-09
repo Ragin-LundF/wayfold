@@ -55,6 +55,7 @@ mod shelf;
 mod shortcuts;
 mod sidebar;
 mod start_folder;
+mod tab_strip;
 mod tags;
 mod terminal;
 mod terminal_agent;

@@ -95,6 +95,8 @@ pub struct Tab {
     /// RD-19: the tab shows the Overview page instead of `location`, which stays its real folder for
     /// everything that reads it. Any navigation clears it; it is neither a history step nor saved.
     pub overview: bool,
+    /// TB-01: a Finder tag color index (`theme::tag_color`) marking the tab; saved with the session.
+    pub color: Option<u8>,
 }
 
 impl Tab {
@@ -115,6 +117,7 @@ impl Tab {
             resolved_location: None,
             expanded: HashSet::new(),
             overview: false,
+            color: None,
         }
     }
 
@@ -143,11 +146,9 @@ impl Tab {
             return false;
         }
         let prev = std::mem::replace(&mut self.location, path);
-        // Coming back up selects the folder we came from, like Finder.
-        let came_from_child = prev.parent() == Some(self.location.as_path());
-        self.back.push(prev.clone());
+        self.reset_for_location(&prev);
+        self.back.push(prev);
         self.forward.clear();
-        self.reset_for_location(came_from_child.then_some(prev));
         true
     }
 
@@ -159,20 +160,23 @@ impl Tab {
         }
         let Some(p) = self.back.pop() else { return false };
         let prev = std::mem::replace(&mut self.location, p);
-        self.forward.push(prev.clone());
-        self.reset_for_location(Some(prev));
+        self.reset_for_location(&prev);
+        self.forward.push(prev);
         true
     }
 
     pub fn go_forward(&mut self) -> bool {
         let Some(p) = self.forward.pop() else { return false };
         let prev = std::mem::replace(&mut self.location, p);
+        self.reset_for_location(&prev);
         self.back.push(prev);
-        self.reset_for_location(None);
         true
     }
 
-    fn reset_for_location(&mut self, select: Option<PathBuf>) {
+    /// SM-01: when the folder `left` lies inside the new location, the child on the way to it is
+    /// selected (like Finder); otherwise nothing is.
+    fn reset_for_location(&mut self, left: &Path) {
+        let select = left.ancestors().find(|a| a.parent() == Some(self.location.as_path())).map(Path::to_path_buf);
         self.overview = false;
         self.selection_mut().clear();
         self.filter.clear();
@@ -252,17 +256,14 @@ impl Tab {
         *self.selection_mut() = rows.iter().map(|e| e.path.clone()).collect();
     }
 
-    /// Arrow-key movement by `delta` rows; `extend` keeps the anchor (shift).
+    /// Arrow-key movement by `delta` rows, clamped at the ends; with no cursor any direction selects
+    /// the first row. `extend` keeps the anchor (shift).
     pub fn move_cursor(&mut self, rows: &[&Entry], delta: isize, extend: bool) {
         if rows.is_empty() {
             return;
         }
         let cur = self.cursor.as_ref().and_then(|c| rows.iter().position(|e| &e.path == c));
-        let next = match cur {
-            None if delta >= 0 => 0,
-            None => rows.len() - 1,
-            Some(i) => (i as isize + delta).clamp(0, rows.len() as isize - 1) as usize,
-        };
+        let next = cur.map_or(0, |i| (i as isize + delta).clamp(0, rows.len() as isize - 1) as usize);
         self.move_to(rows, next, extend);
     }
 
@@ -441,6 +442,19 @@ impl Pane {
         self.active = self.tabs.iter().position(|t| t.id == active_id).unwrap_or(ix.min(self.tabs.len() - 1));
         true
     }
+
+    /// TB-01: moves the tab at `from` to index `to`; the active tab stays active. False (and no change)
+    /// when the indexes are equal or one is out of range.
+    pub fn move_tab(&mut self, from: usize, to: usize) -> bool {
+        if from == to || from >= self.tabs.len() || to >= self.tabs.len() {
+            return false;
+        }
+        let active_id = self.tab().id;
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active = self.tabs.iter().position(|t| t.id == active_id).unwrap_or(0);
+        true
+    }
 }
 
 pub fn display_name(p: &Path) -> String {
@@ -496,6 +510,9 @@ pub struct SessionTab {
     pub location: PathBuf,
     pub view: ViewMode,
     pub sort: Sort,
+    /// TB-01; missing in sessions saved before it.
+    #[serde(default)]
+    pub color: Option<u8>,
 }
 
 /// Panes and tabs of a saved session (at most two panes); a missing local folder falls back to home.
@@ -514,6 +531,7 @@ pub fn restore_panes(session: &Session, home: &Path) -> (Vec<Pane>, usize) {
                     let mut t = Tab::new(location);
                     t.view = st.view;
                     t.sort = st.sort;
+                    t.color = st.color;
                     t
                 })
                 .collect();
@@ -593,6 +611,49 @@ mod tests {
         assert!(t.forward.is_empty());
     }
 
+    fn selected_child(t: &Tab) -> (Option<&Path>, Option<&Path>, Vec<&Path>) {
+        (t.anchor.as_deref(), t.cursor.as_deref(), t.selection.iter().map(PathBuf::as_path).collect())
+    }
+
+    fn only(p: &str) -> (Option<&Path>, Option<&Path>, Vec<&Path>) {
+        (Some(Path::new(p)), Some(Path::new(p)), vec![Path::new(p)])
+    }
+
+    #[test]
+    fn sm01_leaving_a_folder_inside_the_new_location_selects_the_child_on_the_way() {
+        let mut t = Tab::new("/a/b/c".into());
+        t.navigate("/a/b".into());
+        assert_eq!(selected_child(&t), only("/a/b/c"), "Up selects the folder it came from");
+
+        let mut t = Tab::new("/a/b/c".into());
+        t.navigate("/a".into());
+        assert_eq!(selected_child(&t), only("/a/b"), "a jump to the grandparent selects its direct child");
+
+        let mut t = Tab::new("/a".into());
+        t.navigate("/a/b".into());
+        assert!(t.go_back());
+        assert_eq!(selected_child(&t), only("/a/b"), "Back to the parent selects the child");
+    }
+
+    #[test]
+    fn sm01_other_location_changes_select_nothing() {
+        let nothing = (None, None, vec![]);
+        let mut t = Tab::new("/x/y".into());
+        t.navigate("/a".into());
+        t.navigate("/a/b".into());
+        assert_eq!(selected_child(&t), nothing, "entering a folder selects nothing");
+        t.go_back();
+        t.select_only(Path::new("/a/z"));
+        t.go_back();
+        assert_eq!(t.location, Path::new("/x/y"));
+        assert_eq!(selected_child(&t), nothing, "Back to an unrelated folder selects nothing");
+        t.go_forward();
+        assert_eq!(selected_child(&t), nothing, "Forward to the parent selects nothing, as /x/y is not inside /a");
+        t.go_forward();
+        assert_eq!(t.location, Path::new("/a/b"));
+        assert_eq!(selected_child(&t), nothing, "Forward into a child selects nothing");
+    }
+
     #[test]
     fn page_move_clamps_at_the_ends_and_extends_from_the_anchor() {
         let es: Vec<Entry> = (0..25).map(|i| e(&format!("f{i:02}"), false, 0)).collect();
@@ -669,6 +730,21 @@ mod tests {
     }
 
     #[test]
+    fn up_with_nothing_selected_picks_the_first_row_and_stays_at_the_top() {
+        let es = vec![e("alpha", false, 0), e("beta", false, 0), e("gamma", false, 0)];
+        let rows = visible_rows(&es, Filters::default(), "", Sort::default());
+        let mut t = Tab::new("/t".into());
+        t.move_cursor(&rows, -1, false);
+        assert_eq!(t.cursor.as_deref(), Some(Path::new("/t/alpha")), "no cursor + up selects the first row");
+        t.move_cursor(&rows, -1, false);
+        assert_eq!(t.cursor.as_deref(), Some(Path::new("/t/alpha")), "up on the first row stays there");
+
+        let mut t = Tab::new("/t".into());
+        t.move_page(&rows, 10, false, false);
+        assert_eq!(t.cursor.as_deref(), Some(Path::new("/t/alpha")), "PageUp with no cursor selects the first row");
+    }
+
+    #[test]
     fn rd19_a_new_tab_is_an_overview_any_navigation_ends_and_neither_is_a_history_step() {
         let (a, b) = (PathBuf::from("/a"), PathBuf::from("/b"));
         let mut pane = Pane::new(a.clone());
@@ -704,6 +780,47 @@ mod tests {
         let only = Pane::new("/x".into());
         let mut only2 = only.clone();
         assert!(!only2.close_tab(only.tabs[0].id));
+    }
+
+    fn tab_ids(p: &Pane) -> Vec<TabId> {
+        p.tabs.iter().map(|t| t.id).collect()
+    }
+
+    #[test]
+    fn tb01_moving_a_tab_keeps_the_active_tab_active() {
+        let mut p = Pane::new("/a".into());
+        p.new_tab();
+        p.new_tab();
+        let [a, b, c] = tab_ids(&p)[..] else { unreachable!() };
+        p.active = 1;
+
+        assert!(p.move_tab(1, 2), "the active tab moves right");
+        assert_eq!((tab_ids(&p), p.tab().id), (vec![a, c, b], b));
+        assert!(p.move_tab(0, 2), "an inactive tab moves past the active one");
+        assert_eq!((tab_ids(&p), p.tab().id), (vec![c, b, a], b));
+        assert!(p.move_tab(2, 0), "the last tab moves to the front");
+        assert_eq!((tab_ids(&p), p.tab().id), (vec![a, c, b], b));
+
+        assert!(!p.move_tab(1, 1), "same place");
+        assert!(!p.move_tab(2, 3), "past the end");
+        assert!(!p.move_tab(3, 0), "no such tab");
+        assert_eq!((tab_ids(&p), p.tab().id), (vec![a, c, b], b));
+    }
+
+    #[test]
+    fn tb01_tab_colors_survive_a_session_and_old_sessions_load_without_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let tab = |color| SessionTab { location: dir.path().into(), view: ViewMode::List, sort: Sort::default(), color };
+        let session = Session { panes: vec![SessionPane { tabs: vec![tab(Some(4)), tab(None)], active: 0 }], ..Session::default() };
+
+        let json = serde_json::to_string(&session).unwrap();
+        let (panes, _) = restore_panes(&serde_json::from_str(&json).unwrap(), dir.path());
+        assert_eq!(panes[0].tabs.iter().map(|t| t.color).collect::<Vec<_>>(), [Some(4), None]);
+
+        let old = json.replace(r#","color":4"#, "").replace(r#","color":null"#, "");
+        assert!(!old.contains("color"), "{old}");
+        let loaded: Session = serde_json::from_str(&old).unwrap();
+        assert_eq!(loaded.panes[0].tabs.iter().map(|t| t.color).collect::<Vec<_>>(), [None, None]);
     }
 
     #[test]

@@ -597,7 +597,7 @@ fn nw97_a_restored_server_tab_stays_and_offers_reconnect(cx: &mut TestAppContext
     let _env = Env::new(&[]);
     // Its own id: other tests leave `ID` registered in the process-wide registry.
     let restored = virtual_path("me@restored.test:22", Path::new(HOME));
-    let tab = SessionTab { location: restored.clone(), view: ViewMode::List, sort: Sort::default() };
+    let tab = SessionTab { location: restored.clone(), view: ViewMode::List, sort: Sort::default(), color: None };
     let session = Session { panes: vec![SessionPane { tabs: vec![tab], active: 0 }], active_pane: 0, filters: Default::default() };
     storage::save("session", &session).unwrap();
     storage::save("settings", &Settings { start: StartMode::LastSession, ..Settings::default() }).unwrap();
@@ -825,7 +825,7 @@ fn t389_a_restored_tab_of_an_ssh_config_host_shows_the_servers_name(cx: &mut Tes
     let id = "me@box-restored.test:22";
     let kept = format!(r#"{{"entries":[{{"url":"sftp://mybox","name":"mybox","saved":true,"alias":"Box","connection":"{id}"}}]}}"#);
     storage::save("servers", &serde_json::from_str::<Servers>(&kept).unwrap()).unwrap();
-    let tab = SessionTab { location: virtual_path(id, Path::new("/")), view: ViewMode::List, sort: Sort::default() };
+    let tab = SessionTab { location: virtual_path(id, Path::new("/")), view: ViewMode::List, sort: Sort::default(), color: None };
     let session = Session { panes: vec![SessionPane { tabs: vec![tab], active: 0 }], active_pane: 0, filters: Default::default() };
     storage::save("session", &session).unwrap();
     storage::save("settings", &Settings { start: StartMode::LastSession, ..Settings::default() }).unwrap();

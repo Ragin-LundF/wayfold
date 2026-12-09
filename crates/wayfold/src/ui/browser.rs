@@ -22,7 +22,7 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::{Icon, Side, h_flex, v_flex};
 use gpui_kit::component::{Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -370,20 +370,33 @@ fn render_tabs(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
             let on = j == pane.active;
             let id = t.id;
             let title = SharedString::from(crate::ui::remote::tab_title(t, cx));
+            let label = match t.color.and_then(theme::tag_color_name) {
+                Some(color) => format!("{title} tab, {color}"),
+                None => format!("{title} tab"),
+            };
+            let preview = title.clone();
+            // Muted is too faint on a coloured tab (2.66:1 on the active one in dark mode).
+            let icon_color = if t.color.is_some() { p.text } else { p.muted };
+            let menu = TabMenu { pane: ix, id, color: t.color, first: j == 0, last: j + 1 == pane.tabs.len(), single };
             h_flex()
+                .id(("tab-chip", id.0))
+                .debug_selector(move || format!("tab-{}", id.0))
                 .flex_none()
                 .h(px(TABSTRIP_H - 6.))
                 .rounded(px(6.))
                 .border_1()
                 // Only the active pane's tab wears the accent, so the active pane stands out.
                 .border_color(if on && active_pane { p.accent } else { p.line })
-                .bg(if on { p.selection } else { p.control })
+                .bg(theme::tab_bg(t.color, on, &p))
                 .overflow_hidden()
+                .on_drag(TabDrag { pane: ix, id }, move |_, _, _, cx| cx.new(|_| DragPreview { label: preview.clone() }))
+                .drag_over::<TabDrag>(move |s, d, _, _| if d.pane == ix && d.id != id { s.bg(p.hover) } else { s })
+                .on_drop(cx.listener(move |w, d: &TabDrag, _, cx| w.drop_tab(d, ix, id, cx)))
                 .child(
                     div()
                         .id(("tab", id.0))
                         .role(Role::Tab)
-                        .aria_label(SharedString::from(format!("{title} tab")))
+                        .aria_label(SharedString::from(label))
                         .aria_selected(on)
                         .px_3()
                         .h_full()
@@ -392,7 +405,8 @@ fn render_tabs(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
                         .gap_1()
                         .text_sm()
                         .hover(|s| s.bg(p.hover))
-                        .child(icon(if t.overview { "layout-grid" } else { "folder" }).xsmall().text_color(p.muted))
+                        .when(t.color.is_some(), |d| d.debug_selector(move || format!("tab-color-{}", id.0)))
+                        .child(icon(if t.overview { "layout-grid" } else { "folder" }).xsmall().text_color(icon_color))
                         .child(title.clone())
                         .on_click(cx.listener(move |w, _, window, cx| {
                             w.active_pane = ix;
@@ -418,9 +432,7 @@ fn render_tabs(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
                         .when(!single, |d| {
                             d.hover(|s| s.bg(p.hover).text_color(p.text)).on_click(cx.listener(move |w, _, _, cx| {
                                 cx.stop_propagation();
-                                if w.panes[ix].close_tab(id) {
-                                    w.after_location_change(cx);
-                                }
+                                w.close_tab(ix, id, cx);
                             }))
                         })
                         .tooltip(move |window, cx| {
@@ -428,6 +440,7 @@ fn render_tabs(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
                         })
                         .child(icon("x").small()),
                 )
+                .context_menu(tab_menu(menu, cx.entity().downgrade()))
         }))
         .child(
             div()
@@ -447,6 +460,69 @@ fn render_tabs(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
                     w.focus_browser(window, cx);
                 })),
         )
+}
+
+/// Drag payload of a tab (TB-01); it drops only onto tabs of its own pane.
+struct TabDrag {
+    pane: usize,
+    id: TabId,
+}
+
+impl Workspace {
+    /// A tab dropped onto tab `onto` of pane `ix` takes its place.
+    /// A tab of another pane is not found in pane `ix`, so it moves nowhere.
+    fn drop_tab(&mut self, d: &TabDrag, ix: usize, onto: TabId, cx: &mut Context<Self>) {
+        if let Some(to) = self.panes[ix].tabs.iter().position(|t| t.id == onto) {
+            self.move_tab(ix, d.id, to, cx);
+        }
+    }
+}
+
+/// What a tab's context menu needs to know about the tab.
+struct TabMenu {
+    pane: usize,
+    id: TabId,
+    color: Option<u8>,
+    first: bool,
+    last: bool,
+    single: bool,
+}
+
+/// A filled circle, the color mark before each color in the tab menu.
+const DOT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>"#;
+
+/// A tab's right-click menu (TB-01): move it, color it, close it.
+fn tab_menu(t: TabMenu, ws: WeakEntity<Workspace>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu {
+    move |menu, _, _| {
+        let TabMenu { pane, id, color, first, last, single } = t;
+        let item = |label: &'static str, change: fn(&mut Workspace, &mut Context<Workspace>, usize, TabId)| {
+            let ws = ws.clone();
+            PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                let _ = ws.update(cx, |w, cx| change(w, cx, pane, id));
+            })
+        };
+        let color_item = |label: &'static str, value: Option<u8>| {
+            let ws = ws.clone();
+            let item = PopupMenuItem::new(label).checked(color == value).on_click(move |_, _, cx| {
+                let _ = ws.update(cx, |w, cx| w.set_tab_color(pane, id, value, cx));
+            });
+            match value.and_then(theme::tag_color) {
+                Some(c) => item.icon(Icon::default().data(DOT_SVG).text_color(c)),
+                None => item,
+            }
+        };
+        // The color dots take the left side, so the current color's check mark goes right.
+        let mut menu = menu
+            .check_side(Side::Right)
+            .item(item("Move Tab Left", |w, cx, pane, id| w.shift_tab(pane, id, false, cx)).disabled(first))
+            .item(item("Move Tab Right", |w, cx, pane, id| w.shift_tab(pane, id, true, cx)).disabled(last))
+            .separator()
+            .item(color_item("No Color", None));
+        for (name, _) in theme::TAGS {
+            menu = menu.item(color_item(name, wfs::tags::color_index(name)));
+        }
+        menu.separator().item(item("Close Tab", |w, cx, pane, id| w.close_tab(pane, id, cx)).disabled(single))
+    }
 }
 
 /// The pane header row: the path (crumbs, or the path field while editing), the view switcher and
@@ -1414,7 +1490,11 @@ fn render_columns(w: &Workspace, ix: usize, room: Pixels, window: &mut Window, c
             .read(cx)
             .clone();
         if is_current {
-            w.column_scroll.borrow_mut().insert(tab.id, (dir.clone(), scroll.clone()));
+            // SM-01: a column that becomes the current folder starts at the top, as the list does.
+            let shown = w.column_scroll.borrow_mut().insert(tab.id, (dir.clone(), scroll.clone()));
+            if shown.is_none_or(|(shown, _)| shown != dir) {
+                scroll.0.borrow().base_handle.set_offset(Point::default());
+            }
             w.reveal_pending_cursor(tab, &scroll);
         }
         let column = div().relative().flex_1().min_w(px(160.)).h_full().when(k + 1 < n, |d| d.border_r_1().border_color(p.line));
@@ -1514,36 +1594,25 @@ impl Workspace {
         let live: std::collections::HashSet<TabId> = self.panes.iter().flat_map(|p| p.tabs.iter().map(|t| t.id)).collect();
         self.scroll.retain(|id, _| live.contains(id));
         self.scroll_shown.retain(|id, _| live.contains(id));
-        self.scroll_left.retain(|(id, _), _| live.contains(id));
-        self.scroll_reveal.get_mut().retain(|id| live.contains(id));
+        self.scroll_reveal.get_mut().retain(|id, _| live.contains(id));
         self.column_scroll.borrow_mut().retain(|id, _| live.contains(id));
         self.prune_row_cache(&live);
     }
 
-    /// T-377: a tab's list and icons share one scroll handle across folders. When the tab shows another
-    /// folder, it starts at the top, or where that folder was left after Back, Forward and Up; then its
-    /// cursor row (the folder Up came from, a revealed file) is scrolled into view. Runs before layout,
-    /// so the folder's first frame is already right.
+    /// T-377, SM-01: a tab's list and icons share one scroll handle across folders. When the tab shows
+    /// another folder, it starts at the top; then its cursor row (the child Up came from, a revealed
+    /// file) is scrolled into view. Runs before layout, so the folder's first frame is already right.
     fn scroll_follow_locations(&mut self) {
         for t in self.panes.iter().flat_map(|p| &p.tabs) {
             if self.scroll_shown.get(&t.id) == Some(&t.location) {
                 continue;
             }
-            let left = self.scroll_shown.insert(t.id, t.location.clone());
-            self.scroll_reveal.get_mut().insert(t.id);
-            let Some(handle) = self.scroll.get(&t.id) else { continue };
-            let base = &handle.0.borrow().base_handle;
-            let went_up = left.as_ref().is_some_and(|l| l.parent() == Some(t.location.as_path()));
-            if let Some(left) = left {
-                self.scroll_left.insert((t.id, left), (t.view, base.offset()));
+            self.scroll_shown.insert(t.id, t.location.clone());
+            self.scroll_reveal.get_mut().insert(t.id, ScrollStrategy::Center);
+            if let Some(handle) = self.scroll.get(&t.id) {
+                handle.0.borrow().base_handle.set_offset(Point::default());
             }
-            self.scroll_left.retain(|(id, p), _| *id != t.id || t.location.starts_with(p) || t.back.contains(p) || t.forward.contains(p));
-            let restore = self.scroll_restore.contains(&t.id) || went_up;
-            let restored = restore.then(|| self.scroll_left.get(&(t.id, t.location.clone()))).flatten();
-            base.set_offset(restored.filter(|(view, _)| *view == t.view).map(|(_, offset)| *offset).unwrap_or_default());
         }
-        // Back from an Overview changes no location: its flag must not restore a later step.
-        self.scroll_restore.clear();
         for t in self.panes.iter().flat_map(|p| &p.tabs).filter(|t| t.view != ViewMode::Columns) {
             self.reveal_pending_cursor(t, &self.scroll[&t.id]);
         }

@@ -2,6 +2,19 @@
 
 All notable changes to WayFold are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 1.1.0 - 2026-12-09
+
+### Added
+- **Reorder tabs.** Drag a tab onto another tab in the same pane to move it there, or use Move Tab Left and Move Tab Right (⌃⇧Page Up / ⌃⇧Page Down, the File menu, the command palette or the tab's right-click menu). The active tab stays active. Tabs can't be dragged to the other pane.
+- **Tab colors.** Right-click a tab and pick one of the seven Finder tag colors to tint the tab in that color, or No Color to remove it. Colors are kept when WayFold restarts and in saved workspaces.
+
+### Changed
+- **Going back to a folder no longer remembers where you were in it.** When the folder you leave lies inside the one you go to (for example Up, Back, a click in the path bar, the sidebar or a path typed into the path field), WayFold selects the folder you came from and shows it in the middle of the list. Any other way into a folder starts at the top with nothing selected.
+
+### Fixed
+- **Folders stopped updating after a while.** When two shown folders led to the same place (for example a folder and a symlink to it) and one of them was closed, the other no longer noticed new or changed files until you refreshed or switched back to the window. Each folder now keeps its watch until nothing shows it. Going back into a folder also picks up any change made while it wasn't shown.
+- **↑ at the top of a folder.** In a folder shown with nothing selected, ↑ (and Page Up) jumped to the last item. It now selects the first item, and ↑ on the first item stays there.
+
 ## 1.0.0 - 2026-12-09
 
 WayFold 1.0: the first stable release.

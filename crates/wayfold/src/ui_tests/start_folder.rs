@@ -13,7 +13,7 @@ use wayfold_core::storage;
 
 /// A saved session with two panes, the second one with two tabs, all in `dir`.
 fn save_session(dir: &Path) {
-    let tab = || SessionTab { location: dir.to_path_buf(), view: ViewMode::List, sort: Sort::default() };
+    let tab = || SessionTab { location: dir.to_path_buf(), view: ViewMode::List, sort: Sort::default(), color: None };
     let session = Session {
         panes: vec![SessionPane { tabs: vec![tab()], active: 0 }, SessionPane { tabs: vec![tab(), tab()], active: 1 }],
         active_pane: 1,

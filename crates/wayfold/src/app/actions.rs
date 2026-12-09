@@ -28,6 +28,9 @@ actions!(
         CloseTab,
         NextTab,
         PrevTab,
+        // TB-01
+        MoveTabLeft,
+        MoveTabRight,
         ToggleSplit,
         FocusOtherPane,
         // RD-15, no default keys (RD-Q4)
@@ -198,6 +201,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-w", CloseTab, w),
         KeyBinding::new("ctrl-tab", NextTab, w),
         KeyBinding::new("ctrl-shift-tab", PrevTab, w),
+        // TB-01: as in Firefox; Fn+Ctrl+Shift+Up/Down on Mac keyboards.
+        KeyBinding::new("ctrl-shift-pageup", MoveTabLeft, w),
+        KeyBinding::new("ctrl-shift-pagedown", MoveTabRight, w),
         KeyBinding::new("cmd-shift-d", ToggleSplit, w),
         KeyBinding::new("cmd-alt-right", FocusOtherPane, w),
         KeyBinding::new("cmd-alt-left", FocusOtherPane, w),
@@ -356,6 +362,9 @@ pub fn set_menus(cx: &mut App) {
                 MenuItem::action("Extract Archive…", ExtractArchive),
                 MenuItem::separator(),
                 MenuItem::action("Eject", EjectVolume),
+                MenuItem::separator(),
+                MenuItem::action("Move Tab Left", MoveTabLeft),
+                MenuItem::action("Move Tab Right", MoveTabRight),
                 MenuItem::action("Close Tab", CloseTab),
             ],
             disabled: false,
@@ -489,6 +498,8 @@ pub fn palette_commands() -> Vec<(&'static str, Box<dyn gpui_kit::Action>)> {
         ("New Tab", Box::new(NewTab)),
         ("New Window", Box::new(NewWindow)),
         ("Close Tab", Box::new(CloseTab)),
+        ("Move Tab Left", Box::new(MoveTabLeft)),
+        ("Move Tab Right", Box::new(MoveTabRight)),
         ("Minimize Window", Box::new(MinimizeWindow)),
         ("Zoom Window", Box::new(ZoomWindow)),
         ("Toggle Full Screen", Box::new(ToggleFullScreen)),

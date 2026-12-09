@@ -9311,7 +9311,7 @@ dependencies = [
 
 [[package]]
 name = "wayfold"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "async-channel",
  "gpui-kit",
@@ -9330,7 +9330,7 @@ dependencies = [
 
 [[package]]
 name = "wayfold-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "alacritty_terminal",
  "ammonia",

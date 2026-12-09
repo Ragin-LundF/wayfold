@@ -1,5 +1,5 @@
 //! T-289: folder changes reach the listing although FSEvents names canonical paths. The real watcher is
-//! stopped in every test, so only the events a test feeds in (or the mtime checks) change listings.
+//! stopped in every test but the last, so only the events a test feeds in (or the mtime checks) change listings.
 
 use super::harness::{Env, names, open, settle_until};
 use crate::ui::workspace::Workspace;
@@ -217,4 +217,42 @@ fn refresh_lists_a_change_the_watcher_missed(cx: &mut TestAppContext) {
     // RD-11: the toolbar button is gone; View > Refresh, ⌘R and the palette dispatch this action.
     cx.dispatch_action(crate::app::actions::Refresh);
     settle_until(&ws, cx, "b.txt listed", |cx| names_in(&ws, cx, &link) == files);
+}
+
+/// Two shown folders that resolve to the same folder share one watch: hiding one keeps the other's
+/// events coming (notify's `unwatch` dropped the filter entry both relied on, so events stopped).
+#[gpui_kit::test]
+fn a_folder_keeps_its_watch_when_another_path_to_it_is_hidden(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (real, link) = (env.work().join("real"), env.work().join("link"));
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let (ws, cx) = open(cx, &env);
+    assert!(ws.update(cx, |w, cx| w.expand_folder(&real, cx)));
+    assert!(ws.update(cx, |w, cx| w.expand_folder(&link, cx)));
+    settle_watched(&ws, cx, &real);
+    settle_watched(&ws, cx, &link);
+    assert!(ws.update(cx, |w, cx| w.collapse_folder(&link, cx)));
+    settle_until(&ws, cx, "the link is no longer watched", |cx| ws.read_with(cx, |w, _| !w.watched.contains(&link)));
+
+    std::fs::write(real.join("new.txt"), b"x").unwrap();
+    // The real watcher delivers the event; its batch timer runs on the test clock.
+    settle_until(&ws, cx, "new.txt listed by the watcher", |cx| {
+        cx.executor().advance_clock(std::time::Duration::from_millis(200));
+        names_in(&ws, cx, &real) == ["new.txt"]
+    });
+}
+
+/// A change made while the folder was not shown (so not watched) shows when it comes back from the cache.
+#[gpui_kit::test]
+fn going_up_and_back_lists_a_change_made_while_away(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    ws.update(cx, |w, cx| w.navigate(env.root.clone(), cx));
+    settle_until(&ws, cx, "the folder left is no longer watched", |cx| ws.read_with(cx, |w, _| !w.watched.contains(&env.work())));
+    std::fs::write(env.work().join("new.txt"), b"x").unwrap();
+    assert_eq!(names_in(&ws, cx, &env.work()), ["a.txt"], "the cached listing predates the change");
+
+    ws.update(cx, |w, cx| w.navigate(env.work(), cx));
+    settle_until(&ws, cx, "new.txt listed", |cx| names(&ws, cx) == ["a.txt", "new.txt"]);
 }
