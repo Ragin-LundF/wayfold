@@ -58,18 +58,24 @@ impl Workspace {
         self.git_status.retain_visible(&git_dirs);
         let new = dirs.iter().filter(|d| !self.watched.contains(*d) && self.may_watch(d)).cloned().collect::<Vec<_>>();
         let Some(w) = self.folder_watch.watcher.as_mut() else { return };
+        // notify gets each canonical folder once: its `unwatch` drops the event filter by canonical path,
+        // so unwatching one of two paths to a folder silenced the other one too.
+        let canonical = &mut self.folder_watch.canonical;
         for gone in self.watched.difference(dirs).cloned().collect::<Vec<_>>() {
-            let _ = w.unwatch(&gone);
             self.watched.remove(&gone);
-            self.folder_watch.canonical.remove(&gone);
+            if let Some(c) = canonical.remove(&gone)
+                && !canonical.values().any(|other| *other == c)
+            {
+                let _ = w.unwatch(&c);
+            }
         }
         for d in new {
-            if w.watch(&d, notify::RecursiveMode::NonRecursive).is_ok() {
-                // `watch` just canonicalized it on this thread too (local disk only, see `may_watch`).
-                // shortcut: computed once per watch, stale if a symlink on the path is retargeted while
-                // shown; re-canonicalize on unmatched events if users report folders that stop updating.
-                let canonical = std::fs::canonicalize(&d).unwrap_or_else(|_| d.clone());
-                self.folder_watch.canonical.insert(d.clone(), canonical);
+            // Local disk only (see `may_watch`), so this stat on the UI thread is as cheap as `watch`'s own.
+            // shortcut: computed once per watch, stale if a symlink on the path is retargeted while
+            // shown; re-canonicalize on unmatched events if users report folders that stop updating.
+            let c = std::fs::canonicalize(&d).unwrap_or_else(|_| d.clone());
+            if canonical.values().any(|other| *other == c) || w.watch(&c, notify::RecursiveMode::NonRecursive).is_ok() {
+                canonical.insert(d.clone(), c);
                 self.watched.insert(d);
             }
         }
@@ -206,33 +212,39 @@ impl Workspace {
     /// With `watched` it is the safety net for missed events when the window becomes active again.
     pub(crate) fn check_modified(&mut self, watched: bool, cx: &mut Context<Self>) {
         for dir in self.visible_dirs() {
-            // A remote folder has no local modification time: it is listed again on demand (⌘R).
-            if (!watched && self.watched.contains(&dir)) || self.folder_watch.checking.contains(&dir) || wayfold_core::fs::is_virtual(&dir)
-            {
-                continue;
+            if watched || !self.watched.contains(&dir) {
+                self.check_dir_modified(dir, cx);
             }
-            let Some((generation, listed)) = self.cache.get(&dir).filter(|l| !l.loading).map(|l| (l.generation, l.modified)) else {
-                continue;
-            };
-            self.folder_watch.checking.insert(dir.clone());
-            let (tx, rx) = async_channel::bounded(1);
-            let path = dir.clone();
-            self.pool_for(&dir).execute(move || {
-                let _ = tx.send_blocking(modified_time(&path));
-            });
-            cx.spawn(async move |this, cx| {
-                let now = rx.recv().await;
-                this.update(cx, |w, cx| {
-                    w.folder_watch.checking.remove(&dir);
-                    let same_load = w.cache.get(&dir).is_some_and(|l| l.generation == generation && !l.loading);
-                    if now.is_ok_and(|now| now != listed) && same_load && w.visible_dirs().contains(&dir) {
-                        w.load(dir, cx);
-                    }
-                })
-                .ok();
-            })
-            .detach();
         }
+    }
+
+    /// Reloads `dir` if its modification time differs from the one read with its cached listing.
+    pub(crate) fn check_dir_modified(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        // A remote folder has no local modification time: it is listed again on demand (⌘R).
+        if self.folder_watch.checking.contains(&dir) || wayfold_core::fs::is_virtual(&dir) {
+            return;
+        }
+        let Some((generation, listed)) = self.cache.get(&dir).filter(|l| !l.loading).map(|l| (l.generation, l.modified)) else {
+            return;
+        };
+        self.folder_watch.checking.insert(dir.clone());
+        let (tx, rx) = async_channel::bounded(1);
+        let path = dir.clone();
+        self.pool_for(&dir).execute(move || {
+            let _ = tx.send_blocking(modified_time(&path));
+        });
+        cx.spawn(async move |this, cx| {
+            let now = rx.recv().await;
+            this.update(cx, |w, cx| {
+                w.folder_watch.checking.remove(&dir);
+                let same_load = w.cache.get(&dir).is_some_and(|l| l.generation == generation && !l.loading);
+                if now.is_ok_and(|now| now != listed) && same_load && w.visible_dirs().contains(&dir) {
+                    w.load(dir, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Stops the real FSEvents watcher, so only events a test feeds in change listings.

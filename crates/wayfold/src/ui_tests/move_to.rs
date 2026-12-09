@@ -110,7 +110,7 @@ fn fw19_a_selected_folder_and_folders_inside_it_are_no_targets(cx: &mut TestAppC
         }
     }
     super::harness::settle(&ws, cx);
-    keys(&ws, cx, "down");
+    // Coming back from `inner` selects `box`, the child on the way.
     assert_eq!(
         ws.read_with(cx, |w, _| w.selected_entries().into_iter().map(|e| e.path).collect::<Vec<_>>()),
         std::slice::from_ref(&folder)

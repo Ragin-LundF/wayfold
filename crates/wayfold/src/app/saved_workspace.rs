@@ -79,7 +79,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     fn tab(location: PathBuf, view: ViewMode, sort: Sort) -> SessionTab {
-        SessionTab { location, view, sort }
+        SessionTab { location, view, sort, color: None }
     }
 
     #[test]

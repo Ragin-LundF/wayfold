@@ -28,6 +28,9 @@ pub struct Palette {
     pub success: Hsla,
     pub hover: Hsla,
     pub control: Hsla,
+    /// Strength of a colored tab's tag tint over `control`: (inactive, active) (TB-01). Dark mode stays lighter,
+    /// so the title keeps 4.5:1.
+    pub tab_tints: (f32, f32),
 }
 
 impl Global for Palette {}
@@ -54,6 +57,7 @@ impl Palette {
             success: neutral(0x17692e, 0x6fcf97),
             hover: tint(hover_alpha),
             control: neutral(0xffffff, 0x242933),
+            tab_tints: if dark { (0.15, 0.32) } else { (0.22, 0.45) },
         }
     }
 }
@@ -212,6 +216,18 @@ pub fn tag_color(color: u8) -> Option<Hsla> {
     TAGS.iter().find(|(n, _)| wayfold_core::fs::tags::color_index(n) == Some(color)).map(|(_, c)| rgb(*c).into())
 }
 
+/// English name of a Finder color index ("Blue"), as the tab color menu shows it (TB-01).
+pub fn tag_color_name(color: u8) -> Option<&'static str> {
+    TAGS.iter().map(|(n, _)| *n).find(|n| wayfold_core::fs::tags::color_index(n) == Some(color))
+}
+
+/// Background of a tab (TB-01): a tint of its tag color, stronger on the active tab; uncolored tabs keep
+/// `selection` (active) and `control`.
+pub fn tab_bg(color: Option<u8>, active: bool, p: &Palette) -> Hsla {
+    let Some(tag) = color.and_then(tag_color) else { return if active { p.selection } else { p.control } };
+    p.control.blend(tag.opacity(if active { p.tab_tints.1 } else { p.tab_tints.0 }))
+}
+
 /// Fill of a git status badge (NW-08); its letter is drawn in `canvas`, so the letter contrasts with the fill
 /// as the fill does with the canvas, on any row background (selection, hover, tag tint).
 pub fn git_badge_color(badge: Badge, p: &Palette) -> Hsla {
@@ -271,6 +287,24 @@ mod tests {
                 assert!(contrast(p.accent_fg, p.accent) >= 4.5, "{case}: text on accent");
                 assert!(contrast(p.text, p.selection) >= 4.5, "{case}: text on selection");
                 assert!(contrast(p.muted, p.selection) >= 3.0, "{case}: muted on selection");
+            }
+        }
+    }
+
+    #[test]
+    fn colored_tabs_keep_their_title_readable_and_the_active_one_stands_out() {
+        for accent in PRESETS {
+            for dark in [false, true] {
+                let p = Palette::new(dark, accent);
+                for (name, _) in TAGS {
+                    let color = wayfold_core::fs::tags::color_index(name);
+                    let (inactive, active) = (tab_bg(color, false, &p), tab_bg(color, true, &p));
+                    for (tab, bg) in [("inactive", inactive), ("active", active)] {
+                        let ratio = contrast(p.text, bg);
+                        assert!(ratio >= 4.5, "{accent:?} dark={dark} {name}: title on {tab} tab {ratio:.2}");
+                    }
+                    assert_ne!(to_rgb(inactive), to_rgb(active), "{accent:?} dark={dark} {name}: active tab differs");
+                }
             }
         }
     }

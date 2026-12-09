@@ -218,14 +218,10 @@ pub struct Workspace {
     pub scroll: HashMap<TabId, UniformListScrollHandle>,
     /// T-377: per tab, the folder its `scroll` offset belongs to, to notice when it shows another one.
     pub(crate) scroll_shown: HashMap<TabId, PathBuf>,
-    /// T-377: per tab, the offset each folder was left at (in the view it was left in), for Back, Forward
-    /// and Up to show it there again. Only folders in the tab's history or above its location are kept.
-    pub(crate) scroll_left: HashMap<(TabId, PathBuf), (ViewMode, Point<Pixels>)>,
-    /// T-377: tabs whose location changed by Back or Forward since the last frame.
-    pub(crate) scroll_restore: HashSet<TabId>,
     /// T-377: tabs whose cursor row is to be scrolled into view once it is listed (after showing
-    /// another folder, or a reveal). A cell, as the Columns view resolves it while drawing.
-    pub(crate) scroll_reveal: std::cell::RefCell<HashSet<TabId>>,
+    /// another folder, or a reveal), and how: centred after a location change (SM-01), else nearest.
+    /// A cell, as the Columns view resolves it while drawing.
+    pub(crate) scroll_reveal: std::cell::RefCell<HashMap<TabId, ScrollStrategy>>,
     /// Columns view: the current folder's column handle per tab, from the last render (keyboard scrolling).
     pub(crate) column_scroll: std::cell::RefCell<HashMap<TabId, (PathBuf, UniformListScrollHandle)>>,
     pub path_input: Entity<InputState>,
@@ -446,8 +442,6 @@ impl Workspace {
             loads: HashMap::new(),
             scroll: HashMap::new(),
             scroll_shown: HashMap::new(),
-            scroll_left: HashMap::new(),
-            scroll_restore: HashSet::new(),
             scroll_reveal: Default::default(),
             column_scroll: Default::default(),
             path_input,
@@ -730,6 +724,10 @@ impl Workspace {
                 self.load(d.clone(), cx);
             } else {
                 self.cache.touch(d);
+                // Shown again from the cache (or never watched): catch a change no watch reported meanwhile.
+                if !self.watched.contains(d) {
+                    self.check_dir_modified(d.clone(), cx);
+                }
             }
         }
         // Loads of folders no longer visible are dropped first, so `dirs` covers every running load.
@@ -935,7 +933,7 @@ impl Workspace {
             self.tab_mut().select_only(&target);
             // The folder may already be shown: then no location change asks for the row.
             let id = self.tab().id;
-            self.scroll_reveal.get_mut().insert(id);
+            self.scroll_reveal.get_mut().entry(id).or_insert(ScrollStrategy::Nearest);
         } else {
             return false;
         }
@@ -1026,6 +1024,39 @@ impl Workspace {
     pub fn after_location_change(&mut self, cx: &mut Context<Self>) {
         self.show_location(cx);
         self.save_session(cx);
+    }
+
+    /// TB-01: moves tab `id` of pane `ix` to index `to`, keeping the active tab.
+    pub fn move_tab(&mut self, ix: usize, id: TabId, to: usize, cx: &mut Context<Self>) {
+        let pane = &mut self.panes[ix];
+        let Some(from) = pane.tabs.iter().position(|t| t.id == id) else { return };
+        if pane.move_tab(from, to) {
+            self.save_session(cx);
+            cx.notify();
+        }
+    }
+
+    /// TB-01: moves tab `id` of pane `ix` one place left or right; nothing at the strip's ends.
+    pub fn shift_tab(&mut self, ix: usize, id: TabId, right: bool, cx: &mut Context<Self>) {
+        let Some(from) = self.panes[ix].tabs.iter().position(|t| t.id == id) else { return };
+        let Some(to) = (if right { Some(from + 1) } else { from.checked_sub(1) }) else { return };
+        self.move_tab(ix, id, to, cx);
+    }
+
+    /// Closes tab `id` of pane `ix`, unless it is the pane's last tab.
+    pub fn close_tab(&mut self, ix: usize, id: TabId, cx: &mut Context<Self>) {
+        if self.panes[ix].close_tab(id) {
+            self.after_location_change(cx);
+        }
+    }
+
+    /// TB-01: marks tab `id` of pane `ix` with a Finder tag color index, or clears it.
+    pub fn set_tab_color(&mut self, ix: usize, id: TabId, color: Option<u8>, cx: &mut Context<Self>) {
+        if let Some(t) = self.panes[ix].tabs.iter_mut().find(|t| t.id == id) {
+            t.color = color;
+            self.save_session(cx);
+            cx.notify();
+        }
     }
 
     fn show_location(&mut self, cx: &mut Context<Self>) {
@@ -1185,7 +1216,11 @@ impl Workspace {
                 .panes
                 .iter()
                 .map(|p| SessionPane {
-                    tabs: p.tabs.iter().map(|t| SessionTab { location: t.location.clone(), view: t.view, sort: t.sort }).collect(),
+                    tabs: p
+                        .tabs
+                        .iter()
+                        .map(|t| SessionTab { location: t.location.clone(), view: t.view, sort: t.sort, color: t.color })
+                        .collect(),
                     active: p.active,
                 })
                 .collect(),
@@ -1254,13 +1289,11 @@ impl Workspace {
         };
         el.on_action(cx.listener(|w, _: &GoBack, _, cx| {
             if w.tab_mut().go_back() {
-                w.scroll_restore.insert(w.tab().id);
                 w.after_location_change(cx);
             }
         }))
         .on_action(cx.listener(|w, _: &GoForward, _, cx| {
             if w.tab_mut().go_forward() {
-                w.scroll_restore.insert(w.tab().id);
                 w.after_location_change(cx);
             }
         }))
@@ -1310,6 +1343,8 @@ impl Workspace {
             p.active = (p.active + p.tabs.len() - 1) % p.tabs.len();
             w.after_location_change(cx);
         }))
+        .on_action(cx.listener(|w, _: &MoveTabLeft, _, cx| w.shift_tab(w.active_pane, w.tab().id, false, cx)))
+        .on_action(cx.listener(|w, _: &MoveTabRight, _, cx| w.shift_tab(w.active_pane, w.tab().id, true, cx)))
         .on_action(cx.listener(|w, _: &ToggleSplit, window, cx| w.toggle_split(window, cx)))
         .on_action(cx.listener(|w, _: &FocusOtherPane, window, cx| {
             if w.panes.len() > 1 {
@@ -1725,13 +1760,12 @@ impl Workspace {
     /// T-377: scrolls a tab's cursor row into view with `handle` when a reveal is pending. The reveal
     /// waits while the row is not listed yet, and ends without a cursor or once the folder is listed.
     pub(crate) fn reveal_pending_cursor(&self, t: &Tab, handle: &UniformListScrollHandle) {
-        if !self.scroll_reveal.borrow().contains(&t.id) {
+        let Some(strategy) = self.scroll_reveal.borrow().get(&t.id).copied() else {
             return;
-        }
+        };
         let row = t.cursor.as_ref().and_then(|c| self.rows_for(t).iter().position(|e| &e.path == c));
         if let Some(ix) = row {
-            // Runs at layout, after any restored offset: a row already in view stays where it is.
-            handle.scroll_to_item(self.scroll_item(t, ix), ScrollStrategy::Nearest);
+            handle.scroll_to_item(self.scroll_item(t, ix), strategy);
         }
         let loading = self.cache.get(&t.location).is_none_or(|l| l.loading);
         if row.is_some() || t.cursor.is_none() || !loading {
