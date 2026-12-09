@@ -245,6 +245,28 @@ fn disk_usage_moves_a_row_to_the_trash_and_shrinks_the_totals(cx: &mut TestAppCo
     assert!(dialog_open(cx), "the dialog stays open for the next item");
 }
 
+/// A volume without a Trash: the row is deleted after the confirmation and the totals shrink.
+#[gpui_kit::test]
+fn disk_usage_deletes_a_row_on_a_volume_without_a_trash(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt", "b.txt"]);
+    wayfold_core::ops::test_no_trash(true);
+    let (ws, cx) = open(cx, &env);
+    let view = disk_usage_view(&ws, cx, &env);
+    show(cx, &view, 900.);
+    let before = view.read_with(cx, |v, _| v.totals());
+
+    du_row_menu(&ws, &view, cx, "a.txt", "Move to Trash");
+    settle_until(&ws, cx, "the delete dialog", |cx| cx.update(|window, _| window.try_find("delete-confirm").is_some()));
+    assert!(env.work().join("a.txt").exists(), "nothing goes before the confirmation");
+    super::trash::confirm_delete(&ws, cx);
+    settle_until(&ws, cx, "row removed", |cx| view.read_with(cx, |v, _| v.child_index("a.txt").is_none()));
+
+    assert!(!env.work().join("a.txt").exists());
+    assert_eq!(view.read_with(cx, |v, _| v.totals()).2, before.2 - 1, "item count");
+    assert!(view.read_with(cx, |v, _| v.trash_error.is_none()), "no error shown");
+    assert!(dialog_open(cx), "Disk Usage stays open");
+}
+
 #[gpui_kit::test]
 fn disk_usage_shows_a_folder_in_the_browser(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt"]);

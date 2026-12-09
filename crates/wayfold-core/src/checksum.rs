@@ -5,7 +5,6 @@
 use crate::compare::read_chunks;
 use crate::pool::CancelToken;
 use md5::Digest as _;
-use sha2::Digest as _;
 use std::fmt::Write as _;
 use std::io;
 use std::path::Path;

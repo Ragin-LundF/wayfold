@@ -5,6 +5,7 @@
 
 use crate::ui::browser::format_time;
 use crate::ui::fileops::{Segment, segmented};
+use crate::ui::remote_delete::AfterDelete;
 use crate::ui::theme::{Palette, palette};
 use crate::ui::tools_diskusage::DiskUsageView;
 use crate::ui::workspace::{CancelGuard, Workspace};
@@ -53,6 +54,8 @@ struct TrashOutcome {
     failed: Vec<String>,
     changed: usize,
     keeper_changed: usize,
+    /// Copies on a volume without a Trash: the user is asked to delete them.
+    no_trash: Vec<PathBuf>,
     undo: Option<UndoAction>,
 }
 
@@ -190,8 +193,9 @@ impl DuplicatesView {
     }
 
     /// Moves the extras of `groups` to the Trash on a worker. `plan_trash` re-checks every copy first and
-    /// never plans the keeper; one undo record covers the batch.
-    pub(crate) fn trash_extras(&mut self, groups: Vec<usize>, cx: &mut Context<Self>) {
+    /// never plans the keeper; one undo record covers the batch. Copies on a volume without a Trash
+    /// are offered for deletion afterwards.
+    pub(crate) fn trash_extras(&mut self, groups: Vec<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(report) = self.report() else { return };
         if self.trashing {
             return;
@@ -199,7 +203,7 @@ impl DuplicatesView {
         let picked: Vec<(DupGroup, Option<usize>)> =
             groups.iter().filter_map(|&g| Some((report.groups.get(g)?.clone(), *self.keepers.get(g)?))).collect();
         let job = pool::for_path(&self.root).run(move || {
-            let mut outcome = TrashOutcome { trashed: vec![], failed: vec![], changed: 0, keeper_changed: 0, undo: None };
+            let mut outcome = TrashOutcome { trashed: vec![], failed: vec![], changed: 0, keeper_changed: 0, no_trash: vec![], undo: None };
             let mut paths = Vec::new();
             for (group, keeper) in picked {
                 match duplicates::plan_trash(&group, keeper) {
@@ -215,6 +219,7 @@ impl DuplicatesView {
             for r in results {
                 match r.outcome {
                     ItemOutcome::Done(_) => outcome.trashed.push(r.path),
+                    ItemOutcome::Failed(e) if e == ops::NO_TRASH => outcome.no_trash.push(r.path),
                     ItemOutcome::Failed(e) | ItemOutcome::Skipped(e) => outcome.failed.push(format!("{}: {e}", r.path.display())),
                 }
             }
@@ -223,23 +228,29 @@ impl DuplicatesView {
         });
         self.trashing = true;
         cx.notify();
-        let (disk_usage, workspace) = (self.disk_usage.clone(), self.workspace.clone());
-        cx.spawn(async move |this, cx| {
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |this, cx| {
             let Some(mut outcome) = job.await else { return };
             let undo = outcome.undo.take();
-            disk_usage
-                .update(cx, |du, cx| {
-                    for path in &outcome.trashed {
-                        du.remove_path(path);
-                    }
-                    cx.notify();
-                })
-                .ok();
-            this.update(cx, |v, cx| {
+            this.update_in(cx, |v, window, cx| {
                 v.trashing = false;
-                v.forget(&outcome.trashed);
+                v.drop_files(&outcome.trashed, cx);
                 v.note = trash_note(&outcome);
                 cx.notify();
+                if let Some(first) = outcome.no_trash.first() {
+                    let dir = first.parent().unwrap_or(first).to_path_buf();
+                    let view = cx.entity().downgrade();
+                    let after: AfterDelete = Box::new(move |gone, _, cx| {
+                        view.update(cx, |v, cx| {
+                            v.drop_files(&gone, cx);
+                            v.note = Some(format!("{} copies deleted", gone.len()));
+                            cx.notify();
+                        })
+                        .ok();
+                    });
+                    let paths = std::mem::take(&mut outcome.no_trash);
+                    v.workspace.update(cx, |w, cx| w.confirm_remote_delete(paths, dir, Some(after), window, cx)).ok();
+                }
             })
             .ok();
             workspace
@@ -254,6 +265,17 @@ impl DuplicatesView {
                 .ok();
         })
         .detach();
+    }
+
+    /// Takes removed files out of the groups and the Disk Usage tree.
+    fn drop_files(&mut self, gone: &[PathBuf], cx: &mut Context<Self>) {
+        self.disk_usage
+            .update(cx, |du, cx| {
+                gone.iter().for_each(|p| du.remove_path(p));
+                cx.notify();
+            })
+            .ok();
+        self.forget(gone);
     }
 
     /// Takes trashed files out of the groups; a group left with one copy is done.
@@ -308,7 +330,7 @@ impl DuplicatesView {
             .small()
             .label(format!("Move Extras of {} Group(s) to Trash", decided.len()))
             .disabled(decided.is_empty() || self.trashing)
-            .on_click(cx.listener(move |v, _, _, cx| v.trash_extras(decided.clone(), cx)));
+            .on_click(cx.listener(move |v, _, window, cx| v.trash_extras(decided.clone(), window, cx)));
         let copy = Button::new("dup-copy-list").small().label("Copy List").on_click(cx.listener(|v, _, _, cx| v.copy_list(cx)));
         v_flex()
             .gap_2()
@@ -383,7 +405,7 @@ impl DuplicatesView {
                     .xsmall()
                     .label("Move Extras to Trash")
                     .disabled(keeper.is_none() || self.trashing)
-                    .on_click(cx.listener(move |v, _, _, cx| v.trash_extras(vec![g], cx))),
+                    .on_click(cx.listener(move |v, _, window, cx| v.trash_extras(vec![g], window, cx))),
             )
             .into_any_element()
     }

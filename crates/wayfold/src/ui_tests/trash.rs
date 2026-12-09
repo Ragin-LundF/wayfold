@@ -226,3 +226,35 @@ fn fw04_undo_toast_counts_restores_and_fades(cx: &mut TestAppContext) {
     cx.executor().advance_clock(Duration::from_secs(1));
     assert_eq!(toast_count(cx), 0, "Cmd+Z did not hide the toast");
 }
+
+/// Waits for the delete dialog's count, then presses its Delete button.
+pub(super) fn confirm_delete(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    assert!(super::harness::dialog_open(cx), "Delete asks first");
+    let text = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.try_find("delete-text").and_then(|t| t.label().map(str::to_owned))
+        })
+    };
+    settle_until(ws, cx, "the count", |cx| text(cx).is_some_and(|t| t.contains("will be deleted")));
+    super::duplicates::click(ws, cx, "delete-confirm");
+}
+
+/// A volume without a Trash (a NAS share): ⌘⌫ asks, then deletes for good, with no undo step.
+#[gpui_kit::test]
+fn no_trash_volume_asks_then_deletes(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt", "b.txt"]);
+    std::fs::create_dir(env.work().join("dir")).unwrap();
+    std::fs::write(env.work().join("dir/inner.txt"), b"x").unwrap();
+    wayfold_core::ops::test_no_trash(true);
+    let (ws, cx) = open(cx, &env);
+
+    select(&ws, cx, &env.work().join("dir"));
+    keys(&ws, cx, "cmd-backspace");
+    settle_until(&ws, cx, "the delete dialog", |cx| cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert!(env.work().join("dir/inner.txt").exists(), "nothing goes before the confirmation");
+    confirm_delete(&ws, cx);
+    settle_until(&ws, cx, "dir deleted", |cx| names(&ws, cx) == ["a.txt", "b.txt"]);
+    assert!(!env.work().join("dir").exists());
+    assert_eq!((status(&ws, cx), undo_depth(&ws, cx)), ("Done".to_owned(), 0));
+}

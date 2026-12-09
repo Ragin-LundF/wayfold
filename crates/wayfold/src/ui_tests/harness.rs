@@ -68,6 +68,7 @@ impl Drop for Env {
         close_opened_windows();
         wayfold_core::fs::set_size_base(wayfold_core::fs::SizeBase::Decimal);
         wayfold_core::ops::use_test_trash(None);
+        wayfold_core::ops::test_no_trash(false);
         wayfold_core::platform::clipboard::use_test_pasteboard(None);
         wayfold_core::platform::use_test_connect(false);
         wayfold_core::platform::use_test_eject(false);

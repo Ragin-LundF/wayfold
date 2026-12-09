@@ -39,12 +39,12 @@ portable-pty = "0.9"
 alacritty_terminal = { version = "0.26", default-features = false }
 blake3 = "1.8"
 # Checksum tool (T-367, T367-Q1): the versions already in the lock.
-md-5 = "0.10"
+md-5 = "0.11"
 sha1 = "0.11"
 sha2 = "0.11"
 # known_hosts (NW-93): hashed host entries and fingerprints; both already in the lock.
 hmac = "0.13"
-base64 = "0.22"
+base64 = "0.23"
 # SFTP secrets in the Keychain (NW-92); already in the lock via rustls-native-certs.
 security-framework = { version = "3.7.0", default-features = false }
 # SFTP client (NW-94): pinned on purpose (russh pins release-candidate ssh-key crates); `ring`
@@ -56,8 +56,8 @@ zeroize = "1.9"
 zip = "9.8"
 tar = "0.4.46"
 flate2 = "1.1"
-zstd = "0.13"
-sevenz-rust2 = "0.25"
+zstd = "0.14"
+sevenz-rust2 = "0.27"
 unrar = "0.5.8"
 
 [dev-dependencies]

@@ -409,7 +409,8 @@ impl Workspace {
         }
     }
 
-    /// Move to Trash (reversible; no permanent delete). A server has no Trash: there it asks to delete.
+    /// Move to Trash (reversible). A server, or a volume without a Trash (a NAS share), has none:
+    /// there it asks to delete for good.
     fn trash_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths: Vec<PathBuf> = self.selected_entries().into_iter().map(|e| e.path).collect();
         if paths.is_empty() {
@@ -417,10 +418,26 @@ impl Workspace {
         }
         let dir = self.tab().location.clone();
         if is_virtual(&dir) {
-            return self.confirm_remote_delete(paths, dir, window, cx);
+            return self.confirm_remote_delete(paths, dir, None, window, cx);
         }
         self.note_own_operation(paths.clone());
-        self.run_op(dir, false, cx, move || ops::trash(&paths));
+        let fut = self.pool_for(&dir).run(move || ops::trash(&paths));
+        cx.spawn_in(window, async move |this, cx| {
+            let Some((results, undo)) = fut.await else {
+                this.update(cx, |w, cx| w.notify_status("The operation failed unexpectedly", cx)).ok();
+                return;
+            };
+            let (no_trash, results): (Vec<_>, Vec<_>) =
+                results.into_iter().partition(|r| matches!(&r.outcome, ItemOutcome::Failed(e) if e == ops::NO_TRASH));
+            this.update_in(cx, |w, window, cx| {
+                w.finish_op(dir.clone(), false, results, undo, cx);
+                if !no_trash.is_empty() {
+                    w.confirm_remote_delete(no_trash.into_iter().map(|r| r.path).collect(), dir, None, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Run a blocking op on the right pool, then refresh, record undo and report failures.

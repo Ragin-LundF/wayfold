@@ -1,5 +1,5 @@
-//! Delete on a server (NW-99). A server has no Trash, so Move to Trash (⌘⌫, the menus) asks to
-//! delete for good instead: the dialog counts what would go off the UI thread, names the count and
+//! Delete on a server (NW-99), or on a local volume without a Trash (a NAS share). There Move to
+//! Trash (⌘⌫, the menus) asks to delete for good instead: the dialog counts what would go off the UI thread, names the count and
 //! that it cannot be undone, and deletes only on its Delete button, never on Return. Closing it
 //! (Escape, Cancel, Return) stops the count or the delete; what was removed until then stays removed.
 
@@ -10,13 +10,18 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, WindowExt as _};
 use gpui_kit::*;
 use std::cell::RefCell;
+use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use wayfold_core::fs::connected_fs;
 use wayfold_core::ops::remote_files::{self, DeletePlan};
 use wayfold_core::pool::CancelToken;
 
 const FAILED: &str = "The operation failed unexpectedly";
+
+/// Runs once the delete ends (also when stopped), with the asked-for paths that are gone now.
+pub(crate) type AfterDelete = Box<dyn FnOnce(Vec<PathBuf>, &mut Window, &mut App)>;
 
 enum Step {
     Counting,
@@ -32,7 +37,7 @@ impl Step {
             Step::Counted(plan) if plan.is_empty() => "Nothing to delete".into(),
             Step::Counted(plan) => {
                 let items = if plan.len() == 1 { "1 item".to_owned() } else { format!("{} items", plan.len()) };
-                format!("{items} will be deleted from the server. This cannot be undone.")
+                format!("There is no Trash here: {items} will be deleted. This cannot be undone.")
             }
             Step::CountFailed(e) => format!("Could not count the items: {e}"),
             Step::Deleting => "Deleting…".into(),
@@ -49,8 +54,15 @@ impl Step {
 }
 
 impl Workspace {
-    /// Asks to delete `paths` in the server folder `dir`, with the count of everything they hold.
-    pub(crate) fn confirm_remote_delete(&mut self, paths: Vec<PathBuf>, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    /// Asks to delete `paths` in the folder `dir` (a server's, or one without a Trash), with the count of everything they hold.
+    pub(crate) fn confirm_remote_delete(
+        &mut self,
+        paths: Vec<PathBuf>,
+        dir: PathBuf,
+        after: Option<AfterDelete>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         crate::ui::remote::touch(&dir, cx);
         let step = Rc::new(RefCell::new(Step::Counting));
         let cancel = CancelToken::new();
@@ -77,6 +89,7 @@ impl Workspace {
         let guard = CancelGuard(cancel.clone());
         let own = Rc::new(RefCell::new(OwnDialog::default()));
         let own_in_dialog = own.clone();
+        let after = Rc::new(RefCell::new(after));
         window.open_dialog(cx, move |dialog, window, cx| {
             let _owned = &guard;
             own_in_dialog.borrow_mut().close_if_pending(window, cx);
@@ -84,6 +97,7 @@ impl Workspace {
             let can_delete = step.borrow().plan().is_some();
             let (on_cancel, on_close, on_delete) = (cancel.clone(), cancel.clone(), cancel.clone());
             let (workspace, step, dir, own) = (workspace.clone(), step.clone(), dir.clone(), own_in_dialog.clone());
+            let (paths, after) = (paths.clone(), after.clone());
             dialog
                 .title(title.clone())
                 .w(px(560.))
@@ -102,7 +116,8 @@ impl Workspace {
                                 *step.borrow_mut() = Step::Deleting;
                                 window.refresh();
                                 let (dir, cancel, own) = (dir.clone(), on_delete.clone(), own.clone());
-                                workspace.update(cx, |w, cx| w.run_remote_delete(&plan, dir, cancel, own, window, cx)).ok();
+                                let (paths, after) = (paths.clone(), after.borrow_mut().take());
+                                workspace.update(cx, |w, cx| w.run_remote_delete(&plan, paths, dir, after, cancel, own, window, cx)).ok();
                             },
                         )),
                 )
@@ -112,11 +127,14 @@ impl Workspace {
 
     /// Deletes what `plan` holds, then closes the dialog `own` (unless it was closed, which cancels;
     /// under another dialog, once that one is gone) and lists `dir` again with the failures or
-    /// "Done" in the status line.
+    /// "Done" in the status line; then `after` learns which of `paths` are gone.
+    #[allow(clippy::too_many_arguments)]
     fn run_remote_delete(
         &mut self,
         plan: &Arc<DeletePlan>,
+        paths: Vec<PathBuf>,
         dir: PathBuf,
+        after: Option<AfterDelete>,
         cancel: CancelToken,
         own: Rc<RefCell<OwnDialog>>,
         window: &mut Window,
@@ -127,7 +145,11 @@ impl Workspace {
         let busy = crate::ui::remote::busy(&dir, cx);
         let deleting = self.pool_for(&dir).run(move || {
             let _busy = busy;
-            remote_files::delete(&plan, &worker_cancel)
+            let (removed, failures) = remote_files::delete(&plan, &worker_cancel);
+            let gone = paths
+                .into_iter()
+                .filter(|p| connected_fs(p).is_some_and(|fs| fs.metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)));
+            (removed, failures, gone.collect::<Vec<_>>())
         });
         cx.spawn_in(window, async move |this, cx| {
             let outcome = deleting.await;
@@ -136,11 +158,14 @@ impl Workspace {
                 if !stopped {
                     own.borrow_mut().close(window, cx);
                 }
-                let Some((removed, failures)) = outcome else { return w.notify_status(FAILED, cx) };
+                let Some((removed, failures, gone)) = outcome else { return w.notify_status(FAILED, cx) };
                 let quiet = failures.is_empty();
                 w.finish_op(dir, false, failures, None, cx);
                 if stopped && quiet {
                     w.notify_status(format!("Delete stopped after {removed} of {total} items"), cx);
+                }
+                if let Some(after) = after {
+                    after(gone, window, cx);
                 }
             })
             .ok();

@@ -3,8 +3,10 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 static TEST_TRASH: Mutex<Option<PathBuf>> = Mutex::new(None);
+static TEST_NO_TRASH: AtomicBool = AtomicBool::new(false);
 
 /// Test seam: Move to Trash goes into `dir` instead of the user's Trash; `None` switches back.
 /// Only tests and demo mode (`WAYFOLD_DEMO`) call this; otherwise the real Trash is used.
@@ -12,9 +14,17 @@ pub fn use_test_trash(dir: Option<PathBuf>) {
     *TEST_TRASH.lock().unwrap_or_else(|e| e.into_inner()) = dir;
 }
 
+/// Test seam: while on, the test trash acts like a volume without a Trash (a NAS share) and fails
+/// every item with `NO_TRASH`. Only test code calls this.
+#[doc(hidden)]
+pub fn test_no_trash(on: bool) {
+    TEST_NO_TRASH.store(on, Ordering::Relaxed);
+}
+
 pub(crate) fn move_to_trash(path: &Path) -> io::Result<PathBuf> {
     let seam = TEST_TRASH.lock().unwrap_or_else(|e| e.into_inner()).clone();
     match test_trash_dir(seam, cfg!(test)) {
+        Some(_) if TEST_NO_TRASH.load(Ordering::Relaxed) => Err(io::Error::new(io::ErrorKind::Unsupported, NO_TRASH)),
         Some(dir) => move_into(path, &dir),
         None => ns_trash(path).or_else(|e| when_refused(e, |refused| finder_trash(path, refused))),
     }
@@ -138,6 +148,10 @@ fn ns_error_to_io(e: &objc2_foundation::NSError) -> io::Error {
 
 const NS_FILE_READ_NO_PERMISSION: isize = 257;
 const NS_FILE_WRITE_NO_PERMISSION: isize = 513;
+const NS_FEATURE_UNSUPPORTED: isize = 3328;
+
+/// The failure text of an item whose volume has no Trash (a NAS share, say); the UI offers to delete it.
+pub const NO_TRASH: &str = "The volume has no Trash";
 
 /// A refused trash becomes `PermissionDenied`, with text `platform::is_permission_error` matches even
 /// when macOS localizes the description.
@@ -148,6 +162,9 @@ fn trash_error(domain: &str, code: isize, underlying: Option<(String, isize)>, d
         || underlying.is_some_and(|(d, c)| is_posix_denied(&d, c));
     if denied {
         io::Error::new(io::ErrorKind::PermissionDenied, format!("{description} (Permission denied)"))
+    } else if domain == "NSCocoaErrorDomain" && code == NS_FEATURE_UNSUPPORTED {
+        // Seen on an SMB share: 3328 with NSOSStatusErrorDomain -120 underneath.
+        io::Error::new(io::ErrorKind::Unsupported, NO_TRASH)
     } else {
         io::Error::other(description)
     }
@@ -177,6 +194,8 @@ mod tests {
         let other = trash_error("NSCocoaErrorDomain", 4, Some(("NSPOSIXErrorDomain".into(), libc::ENOENT as isize)), msg());
         assert_eq!(other.kind(), io::ErrorKind::Other);
         assert_eq!(other.to_string(), msg());
+        let no_trash = trash_error("NSCocoaErrorDomain", 3328, Some(("NSOSStatusErrorDomain".into(), -120)), msg());
+        assert_eq!((no_trash.kind(), no_trash.to_string()), (io::ErrorKind::Unsupported, NO_TRASH.to_owned()));
     }
 
     fn denied() -> io::Error {
