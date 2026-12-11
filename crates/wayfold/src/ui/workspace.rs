@@ -1036,6 +1036,36 @@ impl Workspace {
         }
     }
 
+    /// NW-105: moves tab `id` of pane `from` into pane `to`, before tab `before` or at the end. It becomes the
+    /// active tab of the active pane; a pane left without tabs closes, as Cmd+W on its last tab does (D1).
+    pub fn move_tab_to_pane(
+        &mut self,
+        from: usize,
+        id: TabId,
+        to: usize,
+        before: Option<TabId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if from == to || from >= self.panes.len() || to >= self.panes.len() {
+            return;
+        }
+        let Some(tab) = self.panes[from].take_tab(id) else { return };
+        let target = &mut self.panes[to];
+        let at = before.and_then(|b| target.tabs.iter().position(|t| t.id == b)).unwrap_or(target.tabs.len());
+        target.tabs.insert(at, tab);
+        target.active = at;
+        let to = if self.panes[from].tabs.is_empty() {
+            self.close_pane(from, cx);
+            to - usize::from(to > from)
+        } else {
+            self.active_pane = to;
+            self.after_location_change(cx);
+            to
+        };
+        self.activate_pane(to, window, cx);
+    }
+
     /// TB-01: moves tab `id` of pane `ix` one place left or right; nothing at the strip's ends.
     pub fn shift_tab(&mut self, ix: usize, id: TabId, right: bool, cx: &mut Context<Self>) {
         let Some(from) = self.panes[ix].tabs.iter().position(|t| t.id == id) else { return };
@@ -1345,6 +1375,11 @@ impl Workspace {
         }))
         .on_action(cx.listener(|w, _: &MoveTabLeft, _, cx| w.shift_tab(w.active_pane, w.tab().id, false, cx)))
         .on_action(cx.listener(|w, _: &MoveTabRight, _, cx| w.shift_tab(w.active_pane, w.tab().id, true, cx)))
+        .on_action(cx.listener(|w, _: &MoveTabToOtherPane, window, cx| {
+            if w.panes.len() > 1 {
+                w.move_tab_to_pane(w.active_pane, w.tab().id, 1 - w.active_pane, None, window, cx);
+            }
+        }))
         .on_action(cx.listener(|w, _: &ToggleSplit, window, cx| w.toggle_split(window, cx)))
         .on_action(cx.listener(|w, _: &FocusOtherPane, window, cx| {
             if w.panes.len() > 1 {
@@ -1506,6 +1541,9 @@ impl Workspace {
         self.panes.remove(ix);
         self.pane_focus.remove(ix);
         self.active_pane = 0;
+        if let Some(term) = &self.terminal {
+            term.update(cx, |t, cx| t.set_binding_label(format!("Pane {}", self.active_pane + 1).into(), cx));
+        }
         self.after_location_change(cx);
     }
 
@@ -1824,6 +1862,21 @@ impl Workspace {
             crate::ui::search::start_tag_search(self, tag.to_string(), cx);
         }
         cx.notify();
+    }
+
+    /// NW-101: asks before the x removes favorite `path` (shown as `name`); Return removes, Escape keeps it.
+    pub fn confirm_remove_favorite(&mut self, path: PathBuf, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = cx.entity().downgrade();
+        let title = crate::ui::chrome::confirm_remove_favorite_title(&name);
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (workspace, path) = (workspace.clone(), path.clone());
+            alert.confirm().title(title.clone()).description("The folder itself is not deleted.").ok_text("Remove").on_ok(
+                move |_, _, cx| {
+                    workspace.update(cx, |w, cx| w.remove_favorite(&path, cx)).ok();
+                    true
+                },
+            )
+        });
     }
 
     pub fn remove_favorite(&mut self, path: &Path, cx: &mut Context<Self>) {

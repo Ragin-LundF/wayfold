@@ -251,6 +251,27 @@ fn rd15_swap_panes_exchanges_the_sides_and_keeps_the_active_tab(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn t454_closing_the_right_panes_last_tab_names_pane_1_in_the_terminal(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, cx) = open(cx, &env);
+    cx.dispatch_action(ToggleSplit);
+    settle(&ws, cx);
+    ws.update_in(cx, |w, window, cx| {
+        cx.global_mut::<Settings>().terminal_shell = Some(FAILING_SHELL.into());
+        w.toggle_terminal(window, cx);
+        w.focus_browser(window, cx);
+    });
+    let panel = ws.read_with(cx, |w, _| w.terminal.clone().expect("terminal panel"));
+    let bound_to = |cx: &mut VisualTestContext| panel.read_with(cx, |p, _| p.binding_label().to_owned());
+    assert_eq!(bound_to(cx), "Pane 2", "precondition: the right pane is active");
+
+    keys(&ws, cx, "cmd-w");
+    assert_eq!(ws.read_with(cx, |w, _| w.panes.len()), 1, "the split ended");
+    assert_eq!(bound_to(cx), "Pane 1");
+    close_terminal(&panel, cx);
+}
+
+#[gpui_kit::test]
 fn rd15_same_folder_keeps_the_active_panes_tag_view(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt", "b.txt"]);
     let (ws, cx, _) = split_with_selection(cx, &env);

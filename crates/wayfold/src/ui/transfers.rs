@@ -64,7 +64,7 @@ pub struct TransferView {
 }
 
 impl TransferView {
-    /// Whether it copies to, from or on a server (the remote worker: no undo, Replace or admin retry).
+    /// Whether it copies to, from or on a server (the remote worker: no undo or admin retry).
     fn is_remote(&self) -> bool {
         self.sources.iter().chain([&self.dest]).any(|p| is_virtual(p))
     }
@@ -343,11 +343,12 @@ fn admin_ops(t: &TransferView) -> Vec<AdminOp> {
 }
 
 /// Conflict: skip, keep both, merge (folder on folder only), replace; "apply to remaining".
-/// Nothing is preselected and Enter does not choose a destructive action.
+/// Nothing is preselected: Return chooses nothing, Escape skips this item only (the dialog closes
+/// unanswered, which `SkipIfUnanswered` resolves as Skip without "apply to remaining").
 fn open_conflict_dialog(handle: Rc<TransferHandle>, source: PathBuf, existing: PathBuf, window: &mut Window, cx: &mut App) {
     // A link to a folder is not a folder here, as in the worker's merge check.
     let is_folder = |p: &PathBuf| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
-    // On a server only Skip and Keep both apply (Q8): nothing there is replaced or merged.
+    // Nothing is merged on or from a server.
     let remote = is_virtual(&source) || is_virtual(&existing);
     let folders = !remote && is_folder(&source) && is_folder(&existing);
     let apply_all = Rc::new(Cell::new(false));
@@ -369,7 +370,7 @@ fn open_conflict_dialog(handle: Rc<TransferHandle>, source: PathBuf, existing: P
             .title("An item with this name already exists")
             .w(px(560.))
             .overlay_closable(false)
-            .keyboard(false)
+            .on_ok(|_, _, _| false)
             .close_button(false)
             .child(
                 v_flex()
@@ -378,7 +379,7 @@ fn open_conflict_dialog(handle: Rc<TransferHandle>, source: PathBuf, existing: P
                     .child(div().text_color(p.muted).child(SharedString::from(format!("Source: {}", display_path(&source)))))
                     .child(div().text_color(p.muted).child(SharedString::from(format!("Existing: {}", display_path(&existing)))))
                     .child(div().child(if remote {
-                        "Items on a server are never replaced: skip it or keep both."
+                        "Replace removes the existing item once the new copy is complete: on a server it is deleted, on this Mac it goes to the Trash."
                     } else {
                         "Replace moves the existing item to the Trash."
                     }))
@@ -415,9 +416,7 @@ fn open_conflict_dialog(handle: Rc<TransferHandle>, source: PathBuf, existing: P
                             )),
                         )
                     })
-                    .when(!remote, |row| {
-                        row.child(Button::new("replace").danger().label("Replace").on_click(choose(ConflictAction::Replace, h, a, d)))
-                    }),
+                    .child(Button::new("replace").danger().label("Replace").on_click(choose(ConflictAction::Replace, h, a, d))),
             )
     });
 }

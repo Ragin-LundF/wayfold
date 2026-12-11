@@ -2,6 +2,20 @@
 
 All notable changes to WayFold are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 1.2.0 - 2026-12-11
+
+### Added
+- **Move a tab to the other pane.** In split view, drag a tab onto a tab of the other pane to put it there, or anywhere else on that pane to add it at the end. Move Tab to Other Pane does the same from the keyboard (⌥⇧⌘← or ⌥⇧⌘→), the File menu, the command palette or the tab's right-click menu. The moved tab becomes active. Moving the only tab of a pane closes the split. Tabs can't be moved between windows.
+- **Replace on a server.** When a copy to, from or on an SFTP server meets an item with the same name, the conflict dialog now also offers Replace. The existing item is removed only after the new copy is complete: on a server it is deleted (a server has no Trash), on your Mac it goes to the Trash. Folders on a server are still not merged, and nothing on a server can be undone.
+
+### Changed
+- **Removing a favorite asks first.** Clicking the × on a favorite in the sidebar asks "Remove “name” from Favorites?". Return removes it, Escape keeps it. The folder itself is never deleted.
+- **Return confirms a permanent delete.** In the dialog that asks before deleting permanently (on a server or a volume without a Trash, such as a NAS share), Return now presses Delete. If WayFold is still counting the items, Return shows "Deleting…" and deletes as soon as the count is done. Escape still cancels and deletes nothing.
+- **Escape skips in the conflict dialog.** Escape now answers Skip for the current item, even with "Apply to remaining conflicts" ticked; the next conflict asks again. Return still chooses nothing there.
+
+### Fixed
+- **Wrong pane name in the terminal.** After closing the right pane (⌘W on its last tab, or ⌘⇧D), the terminal header still said "Pane 2". It now says "Pane 1".
+
 ## 1.1.0 - 2026-12-09
 
 ### Added

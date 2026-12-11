@@ -383,7 +383,7 @@ fn uploads_a_file_and_a_tree_and_skips_links_with_a_reason() {
 }
 
 #[test]
-fn a_conflict_offers_keep_both_and_skip_and_never_replaces() {
+fn a_conflict_offers_keep_both_skip_and_replace() {
     let server = Server::new("rt-conflict", MemFs::with(&[("/srv", None), ("/srv/a.txt", Some(b"new"))]));
     let local = tempfile::tempdir().unwrap();
     fs::write(local.path().join("a.txt"), b"old").unwrap();
@@ -395,18 +395,63 @@ fn a_conflict_offers_keep_both_and_skip_and_never_replaces() {
 
     let ev = drain(&start_with(req(TransferMode::Copy, &[&src], local.path()), Tuning::default()), answer(ConflictAction::Skip));
     assert!(matches!(items(&ev)[0].outcome, ItemOutcome::Skipped(_)), "{ev:?}");
-    let ev = drain(&start_with(req(TransferMode::Copy, &[&src], local.path()), Tuning::default()), answer(ConflictAction::Replace));
-    assert!(matches!(&items(&ev)[0].outcome, ItemOutcome::Skipped(why) if why.contains("never replaced")), "{ev:?}");
     assert_eq!(fs::read(local.path().join("a.txt")).unwrap(), b"old");
-    assert_eq!(local_names(local.path()), ["a 2.txt", "a.txt"]);
 
     // Upload onto the server: Keep both picks the free name there.
-    let ev = drain(
-        &start_with(req(TransferMode::Copy, &[&local.path().join("a.txt")], &server.path("/srv")), Tuning::default()),
-        answer(ConflictAction::KeepBoth),
-    );
+    let upload = |action| {
+        drain(&start_with(req(TransferMode::Copy, &[&local.path().join("a.txt")], &server.path("/srv")), Tuning::default()), answer(action))
+    };
+    let ev = upload(ConflictAction::KeepBoth);
     assert_eq!(final_state(&ev), TransferState::Completed);
     assert_eq!((server.fs.read("/srv/a.txt").unwrap(), server.fs.read("/srv/a 2.txt").unwrap()), (b"new".to_vec(), b"old".to_vec()));
+
+    // Replace on the server: the new copy takes the name, the existing item is gone, no temp is left.
+    let ev = upload(ConflictAction::Replace);
+    assert_eq!(final_state(&ev), TransferState::Completed, "{ev:?}");
+    assert_eq!(server.fs.read("/srv/a.txt").unwrap(), b"old");
+    assert!(no_temp(&server.fs.paths()), "{:?}", server.fs.paths());
+
+    // Replace on this Mac: the downloaded copy takes the name, the existing file goes to the Trash.
+    let ev = drain(&start_with(req(TransferMode::Copy, &[&src], local.path()), Tuning::default()), answer(ConflictAction::Replace));
+    assert_eq!(final_state(&ev), TransferState::Completed, "{ev:?}");
+    assert_eq!(fs::read(local.path().join("a.txt")).unwrap(), b"old", "the server's a.txt now holds the uploaded copy");
+    assert_eq!(local_names(local.path()), ["a 2.txt", "a.txt"]);
+}
+
+#[test]
+fn replace_on_a_server_swaps_a_folder_and_never_removes_one_that_holds_the_source() {
+    let server = Server::new(
+        "rt-replace",
+        MemFs::with(&[
+            ("/srv", None),
+            ("/srv/d", None),
+            ("/srv/d/old.txt", Some(b"old")),
+            ("/up", None),
+            ("/up/d", None),
+            ("/up/d/d", None),
+        ]),
+    );
+    let local = tempfile::tempdir().unwrap();
+    fs::create_dir(local.path().join("d")).unwrap();
+    fs::write(local.path().join("d/new.txt"), b"new").unwrap();
+
+    let ev = drain(
+        &start_with(req(TransferMode::Copy, &[&local.path().join("d")], &server.path("/srv")), Tuning::default()),
+        answer(ConflictAction::Replace),
+    );
+    assert_eq!(final_state(&ev), TransferState::Completed, "{ev:?}");
+    assert_eq!(server.fs.read("/srv/d/new.txt").unwrap(), b"new");
+    assert!(!server.fs.paths().contains(&PathBuf::from("/srv/d/old.txt")), "{:?}", server.fs.paths());
+    assert!(no_temp(&server.fs.paths()), "{:?}", server.fs.paths());
+
+    // /up/d/d copied into /up: replacing /up/d would remove the source itself.
+    let ev = drain(
+        &start_with(req(TransferMode::Copy, &[&server.path("/up/d/d")], &server.path("/up")), Tuning::default()),
+        answer(ConflictAction::Replace),
+    );
+    assert!(matches!(&items(&ev)[0].outcome, ItemOutcome::Failed(why) if why.contains("contains the item")), "{ev:?}");
+    assert!(server.fs.is_dir(Path::new("/up/d/d")));
+    assert!(no_temp(&server.fs.paths()), "{:?}", server.fs.paths());
 }
 
 #[test]

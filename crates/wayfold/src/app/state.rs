@@ -433,14 +433,16 @@ impl Pane {
     /// Close a tab, keeping the active tab's identity when an inactive one closes
     /// (v0.3 acceptance). The last tab cannot be closed.
     pub fn close_tab(&mut self, id: TabId) -> bool {
-        if self.tabs.len() == 1 {
-            return false;
-        }
-        let Some(ix) = self.tabs.iter().position(|t| t.id == id) else { return false };
+        self.tabs.len() > 1 && self.take_tab(id).is_some()
+    }
+
+    /// NW-105: removes tab `id` by the `close_tab` rule, the last tab too; the caller drops a pane left empty.
+    pub fn take_tab(&mut self, id: TabId) -> Option<Tab> {
+        let ix = self.tabs.iter().position(|t| t.id == id)?;
         let active_id = self.tab().id;
-        self.tabs.remove(ix);
-        self.active = self.tabs.iter().position(|t| t.id == active_id).unwrap_or(ix.min(self.tabs.len() - 1));
-        true
+        let tab = self.tabs.remove(ix);
+        self.active = self.tabs.iter().position(|t| t.id == active_id).unwrap_or(ix.min(self.tabs.len().saturating_sub(1)));
+        Some(tab)
     }
 
     /// TB-01: moves the tab at `from` to index `to`; the active tab stays active. False (and no change)

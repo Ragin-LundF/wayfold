@@ -62,7 +62,7 @@ Full details per version are in [CHANGELOG.md](CHANGELOG.md).
 - **Terminal:** a real shell in the window (F4), several sessions, optional folder sync in both directions, an SSH session for a connected server, and marks for files an agent such as Claude Code changed in its folder.
 - **Git:** status letters on files and folders (M, A, D, R, ?, !) and the branch in the pane footer. Needs Git from Homebrew or the Command Line Tools for the letters.
 - **Network:** Bonjour discovery, Connect to Server (SMB, NFS, AFP, FTP, WebDAV through macOS), saved servers, eject.
-- **SFTP:** built in, no macOS mount. Host key check against `~/.ssh/known_hosts`, SSH agent, key or password (Keychain on request), `~/.ssh/config` host names, copy and paste both ways, New Folder, Rename and permanent Delete. No Undo, no Replace or Merge, no ProxyJump, and no preview, tags or search on a server.
+- **SFTP:** built in, no macOS mount. Host key check against `~/.ssh/known_hosts`, SSH agent, key or password (Keychain on request), `~/.ssh/config` host names, copy and paste both ways (Replace deletes the old item once the new copy is complete), New Folder, Rename and permanent Delete. No Undo, no Merge, no ProxyJump, and no preview, tags or search on a server.
 
 ![Network](docs/screenshots/network.png)
 
@@ -73,7 +73,7 @@ Full details per version are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Comparison
 
-How WayFold compares with other Mac file managers. Facts come from the vendors' public pages, checked on 2026-11-28 (sources below). Pages change, so check the vendor before you buy. "?" means I could not confirm it from an official page. This is WayFold 1.1.0, and the table shows where others are ahead.
+How WayFold compares with other Mac file managers. Facts come from the vendors' public pages, checked on 2026-11-28 (sources below). Pages change, so check the vendor before you buy. "?" means I could not confirm it from an official page. This is WayFold 1.2.0, and the table shows where others are ahead.
 
 | | WayFold | Finder | Path Finder | ForkLift | Commander One |
 | --- | --- | --- | --- | --- | --- |

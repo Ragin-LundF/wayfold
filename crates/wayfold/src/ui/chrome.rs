@@ -306,6 +306,11 @@ pub(crate) fn label_remove_favorite(name: &str) -> String {
     format!("Remove {name} from Favorites")
 }
 
+/// Title of the alert that asks before favorite `name` is removed (NW-101).
+pub(crate) fn confirm_remove_favorite_title(name: &str) -> String {
+    format!("Remove “{name}” from Favorites?")
+}
+
 pub(crate) fn sidebar_item(id: SharedString, ico: Icon, label: SharedString, on: bool, p: &Palette) -> Stateful<Div> {
     h_flex()
         .id(id)
@@ -531,6 +536,7 @@ fn favorite_items(w: &Workspace, loc: &Path, p: &Palette, cx: &mut Context<Works
                         div()
                             .id(SharedString::from(format!("fav-rm-{}", remove.display())))
                             .debug_selector(|| format!("fav-rm-{}", remove.display()))
+                            .test_support()
                             .role(Role::Button)
                             .aria_label(SharedString::from(label_remove_favorite(&remove_name)))
                             .flex_none()
@@ -546,9 +552,9 @@ fn favorite_items(w: &Workspace, loc: &Path, p: &Palette, cx: &mut Context<Works
                                     .build(window, cx)
                             })
                             .child(icon("x").small())
-                            .on_click(cx.listener(move |w, _, _, cx| {
+                            .on_click(cx.listener(move |w, _, window, cx| {
                                 cx.stop_propagation();
-                                w.remove_favorite(&remove, cx);
+                                w.confirm_remove_favorite(remove.clone(), remove_name.clone(), window, cx);
                             })),
                     );
             match server {

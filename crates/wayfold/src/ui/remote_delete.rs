@@ -1,7 +1,8 @@
 //! Delete on a server (NW-99), or on a local volume without a Trash (a NAS share). There Move to
 //! Trash (⌘⌫, the menus) asks to delete for good instead: the dialog counts what would go off the UI thread, names the count and
-//! that it cannot be undone, and deletes only on its Delete button, never on Return. Closing it
-//! (Escape, Cancel, Return) stops the count or the delete; what was removed until then stays removed.
+//! that it cannot be undone, and deletes on its Delete button or Return (NW-103). Return during the
+//! count queues the delete: it starts by itself once the count has found items. Closing it (Escape,
+//! Cancel) stops the count or the delete; what was removed until then stays removed.
 
 use crate::ui::fileops::{footer, transfer_subject};
 use crate::ui::tools_archive::OwnDialog;
@@ -23,8 +24,13 @@ const FAILED: &str = "The operation failed unexpectedly";
 /// Runs once the delete ends (also when stopped), with the asked-for paths that are gone now.
 pub(crate) type AfterDelete = Box<dyn FnOnce(Vec<PathBuf>, &mut Window, &mut App)>;
 
+/// Starts the counted delete; shared by the Delete button, Return and a queued Return.
+type StartDelete = Rc<dyn Fn(&mut Window, &mut App)>;
+
 enum Step {
     Counting,
+    /// Return was pressed while counting: the delete starts once the count has items.
+    Queued,
     Counted(Arc<DeletePlan>),
     CountFailed(String),
     Deleting,
@@ -40,7 +46,7 @@ impl Step {
                 format!("There is no Trash here: {items} will be deleted. This cannot be undone.")
             }
             Step::CountFailed(e) => format!("Could not count the items: {e}"),
-            Step::Deleting => "Deleting…".into(),
+            Step::Queued | Step::Deleting => "Deleting…".into(),
         }
     }
 
@@ -66,42 +72,79 @@ impl Workspace {
         crate::ui::remote::touch(&dir, cx);
         let step = Rc::new(RefCell::new(Step::Counting));
         let cancel = CancelToken::new();
+        let own = Rc::new(RefCell::new(OwnDialog::default()));
+        let title = SharedString::from(format!("Delete {}?", transfer_subject(&paths)));
         let (to_count, count_cancel) = (paths.clone(), cancel.clone());
         let busy = crate::ui::remote::busy(&dir, cx);
         let counting = self.pool_for(&dir).run(move || {
             let _busy = busy;
             remote_files::plan_delete(&to_count, &count_cancel)
         });
-        let counted = step.clone();
+
+        let start: StartDelete = {
+            let (step, cancel, own, workspace, after) =
+                (step.clone(), cancel.clone(), own.clone(), cx.entity().downgrade(), RefCell::new(after));
+            Rc::new(move |window, cx| {
+                // From `step`, not a render: a second press before the next frame does nothing.
+                let Some(plan) = step.borrow().plan() else { return };
+                *step.borrow_mut() = Step::Deleting;
+                window.refresh();
+                let (paths, dir, after) = (paths.clone(), dir.clone(), after.borrow_mut().take());
+                workspace.update(cx, |w, cx| w.run_remote_delete(&plan, paths, dir, after, cancel.clone(), own.clone(), window, cx)).ok();
+            })
+        };
+
+        let (counted, queued_cancel, queued_own, queued_start) = (step.clone(), cancel.clone(), own.clone(), start.clone());
         cx.spawn_in(window, async move |_, cx| {
-            *counted.borrow_mut() = match counting.await {
+            let result = match counting.await {
                 Some(Ok(plan)) => Step::Counted(Arc::new(plan)),
                 Some(Err(e)) => Step::CountFailed(e.to_string()),
                 None => Step::CountFailed(FAILED.into()),
             };
-            cx.update(|window, _| window.refresh()).ok();
+            let nothing = matches!(&result, Step::Counted(plan) if plan.is_empty());
+            let queued = std::mem::replace(&mut *counted.borrow_mut(), result);
+            cx.update(|window, cx| {
+                // A failed count leaves the dialog open with the error; `start` finds no plan then.
+                if matches!(queued, Step::Queued) && !queued_cancel.is_cancelled() {
+                    if nothing {
+                        queued_own.borrow_mut().close(window, cx);
+                    } else {
+                        queued_start(window, cx);
+                    }
+                }
+                window.refresh();
+            })
+            .ok();
         })
         .detach();
 
-        let title = SharedString::from(format!("Delete {}?", transfer_subject(&paths)));
-        let workspace = cx.entity().downgrade();
         // Owned by the builder, so it drops with the dialog: the count or the delete stops.
         let guard = CancelGuard(cancel.clone());
-        let own = Rc::new(RefCell::new(OwnDialog::default()));
         let own_in_dialog = own.clone();
-        let after = Rc::new(RefCell::new(after));
         window.open_dialog(cx, move |dialog, window, cx| {
             let _owned = &guard;
             own_in_dialog.borrow_mut().close_if_pending(window, cx);
             let text = SharedString::from(step.borrow().text());
             let can_delete = step.borrow().plan().is_some();
-            let (on_cancel, on_close, on_delete) = (cancel.clone(), cancel.clone(), cancel.clone());
-            let (workspace, step, dir, own) = (workspace.clone(), step.clone(), dir.clone(), own_in_dialog.clone());
-            let (paths, after) = (paths.clone(), after.clone());
+            let (on_cancel, on_close) = (cancel.clone(), cancel.clone());
+            let (on_ok_step, on_ok_start, on_click_start) = (step.clone(), start.clone(), start.clone());
             dialog
                 .title(title.clone())
                 .w(px(560.))
                 .on_close(move |_, _, _| on_close.cancel())
+                .on_ok(move |_, window, cx| {
+                    if matches!(*on_ok_step.borrow(), Step::Counting) {
+                        *on_ok_step.borrow_mut() = Step::Queued;
+                        window.refresh();
+                        return false;
+                    }
+                    if matches!(&*on_ok_step.borrow(), Step::Counted(plan) if plan.is_empty()) {
+                        return true;
+                    }
+                    // Starts only once counted with items; the delete closes the dialog itself.
+                    on_ok_start(window, cx);
+                    false
+                })
                 .child(div().id("delete-text").test_support().role(Role::Status).aria_label(text.clone()).child(text))
                 .footer(
                     footer(cx)
@@ -109,17 +152,13 @@ impl Workspace {
                             on_cancel.cancel();
                             window.close_dialog(cx);
                         }))
-                        .child(Button::new("delete-confirm").danger().label("Delete").disabled(!can_delete).on_click(
-                            move |_, window, cx| {
-                                // From `step`, not this render: a second click before the next frame does nothing.
-                                let Some(plan) = step.borrow().plan() else { return };
-                                *step.borrow_mut() = Step::Deleting;
-                                window.refresh();
-                                let (dir, cancel, own) = (dir.clone(), on_delete.clone(), own.clone());
-                                let (paths, after) = (paths.clone(), after.borrow_mut().take());
-                                workspace.update(cx, |w, cx| w.run_remote_delete(&plan, paths, dir, after, cancel, own, window, cx)).ok();
-                            },
-                        )),
+                        .child(
+                            Button::new("delete-confirm")
+                                .danger()
+                                .label("Delete")
+                                .disabled(!can_delete)
+                                .on_click(move |_, window, cx| on_click_start(window, cx)),
+                        ),
                 )
         });
         own.borrow_mut().handle = window.focused(cx);

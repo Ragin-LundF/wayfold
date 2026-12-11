@@ -207,6 +207,12 @@ pub fn render_pane(w: &Workspace, ix: usize, counts: &PaneCounts, window: &mut W
         .overflow_hidden()
         .border_r_1()
         .border_color(p.line)
+        // NW-105: a tab from the other pane dropped anywhere but on a tab joins this pane at the end.
+        .on_drop(cx.listener(move |w, d: &TabDrag, window, cx| {
+            if d.pane != ix {
+                w.move_tab_to_pane(d.pane, d.id, ix, None, window, cx);
+            }
+        }))
         // Both split panes keep the accent line's room, so their rows line up; only the active one shows it.
         .when(w.panes.len() > 1, |d| d.child(div().flex_none().h(px(2.)).when(active, |d| d.bg(p.accent))))
         // RD-Q10: a single pane with one tab needs no strip; ⌘T brings it back.
@@ -355,6 +361,7 @@ fn render_tabs(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
     let p = palette(cx);
     let pane = &w.panes[ix];
     let single = pane.tabs.len() == 1;
+    let split = w.panes.len() > 1;
     let active_pane = ix == w.active_pane;
     h_flex()
         .id(("tabs", ix))
@@ -377,7 +384,7 @@ fn render_tabs(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
             let preview = title.clone();
             // Muted is too faint on a coloured tab (2.66:1 on the active one in dark mode).
             let icon_color = if t.color.is_some() { p.text } else { p.muted };
-            let menu = TabMenu { pane: ix, id, color: t.color, first: j == 0, last: j + 1 == pane.tabs.len(), single };
+            let menu = TabMenu { pane: ix, id, color: t.color, first: j == 0, last: j + 1 == pane.tabs.len(), single, split };
             h_flex()
                 .id(("tab-chip", id.0))
                 .debug_selector(move || format!("tab-{}", id.0))
@@ -390,8 +397,8 @@ fn render_tabs(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
                 .bg(theme::tab_bg(t.color, on, &p))
                 .overflow_hidden()
                 .on_drag(TabDrag { pane: ix, id }, move |_, _, _, cx| cx.new(|_| DragPreview { label: preview.clone() }))
-                .drag_over::<TabDrag>(move |s, d, _, _| if d.pane == ix && d.id != id { s.bg(p.hover) } else { s })
-                .on_drop(cx.listener(move |w, d: &TabDrag, _, cx| w.drop_tab(d, ix, id, cx)))
+                .drag_over::<TabDrag>(move |s, d, _, _| if d.id != id { s.bg(p.hover) } else { s })
+                .on_drop(cx.listener(move |w, d: &TabDrag, window, cx| w.drop_tab(d, ix, id, window, cx)))
                 .child(
                     div()
                         .id(("tab", id.0))
@@ -462,17 +469,20 @@ fn render_tabs(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
         )
 }
 
-/// Drag payload of a tab (TB-01); it drops only onto tabs of its own pane.
+/// Drag payload of a tab (TB-01): it drops onto tabs of its own pane, and anywhere on the other pane (NW-105).
 struct TabDrag {
     pane: usize,
     id: TabId,
 }
 
 impl Workspace {
-    /// A tab dropped onto tab `onto` of pane `ix` takes its place.
-    /// A tab of another pane is not found in pane `ix`, so it moves nowhere.
-    fn drop_tab(&mut self, d: &TabDrag, ix: usize, onto: TabId, cx: &mut Context<Self>) {
-        if let Some(to) = self.panes[ix].tabs.iter().position(|t| t.id == onto) {
+    /// A tab dropped onto tab `onto` of pane `ix` takes its place; one from the other pane goes before it.
+    /// The drop stops here, so the pane root below does not append the tab as well.
+    fn drop_tab(&mut self, d: &TabDrag, ix: usize, onto: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if d.pane != ix {
+            self.move_tab_to_pane(d.pane, d.id, ix, Some(onto), window, cx);
+        } else if let Some(to) = self.panes[ix].tabs.iter().position(|t| t.id == onto) {
             self.move_tab(ix, d.id, to, cx);
         }
     }
@@ -486,6 +496,7 @@ struct TabMenu {
     first: bool,
     last: bool,
     single: bool,
+    split: bool,
 }
 
 /// A filled circle, the color mark before each color in the tab menu.
@@ -494,7 +505,7 @@ const DOT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 /// A tab's right-click menu (TB-01): move it, color it, close it.
 fn tab_menu(t: TabMenu, ws: WeakEntity<Workspace>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu {
     move |menu, _, _| {
-        let TabMenu { pane, id, color, first, last, single } = t;
+        let TabMenu { pane, id, color, first, last, single, split } = t;
         let item = |label: &'static str, change: fn(&mut Workspace, &mut Context<Workspace>, usize, TabId)| {
             let ws = ws.clone();
             PopupMenuItem::new(label).on_click(move |_, _, cx| {
@@ -515,9 +526,14 @@ fn tab_menu(t: TabMenu, ws: WeakEntity<Workspace>) -> impl Fn(PopupMenu, &mut Wi
         let mut menu = menu
             .check_side(Side::Right)
             .item(item("Move Tab Left", |w, cx, pane, id| w.shift_tab(pane, id, false, cx)).disabled(first))
-            .item(item("Move Tab Right", |w, cx, pane, id| w.shift_tab(pane, id, true, cx)).disabled(last))
-            .separator()
-            .item(color_item("No Color", None));
+            .item(item("Move Tab Right", |w, cx, pane, id| w.shift_tab(pane, id, true, cx)).disabled(last));
+        if split {
+            let ws = ws.clone();
+            menu = menu.item(PopupMenuItem::new("Move Tab to Other Pane").on_click(move |_, window, cx| {
+                let _ = ws.update(cx, |w, cx| w.move_tab_to_pane(pane, id, 1 - pane, None, window, cx));
+            }));
+        }
+        menu = menu.separator().item(color_item("No Color", None));
         for (name, _) in theme::TAGS {
             menu = menu.item(color_item(name, wfs::tags::color_index(name)));
         }
