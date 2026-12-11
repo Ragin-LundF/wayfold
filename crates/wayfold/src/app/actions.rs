@@ -31,6 +31,8 @@ actions!(
         // TB-01
         MoveTabLeft,
         MoveTabRight,
+        // NW-105 follow-up (T-453)
+        MoveTabToOtherPane,
         ToggleSplit,
         FocusOtherPane,
         // RD-15, no default keys (RD-Q4)
@@ -266,6 +268,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", CompletePath, Some(PATH_INPUT)),
         // FW-03: in split view Tab in the list jumps to the other pane; Shift-Tab still cycles focus.
         KeyBinding::new("tab", FocusOtherPane, Some("FileBrowser && split")),
+        KeyBinding::new("cmd-alt-shift-left", MoveTabToOtherPane, Some("FileBrowser && split")),
+        KeyBinding::new("cmd-alt-shift-right", MoveTabToOtherPane, Some("FileBrowser && split")),
         // T-288: no focus cycling inside the terminal; its on_key_down sends Tab/Shift-Tab to the shell.
         KeyBinding::new("tab", NoAction, Some("Terminal")),
         KeyBinding::new("shift-tab", NoAction, Some("Terminal")),
@@ -365,6 +369,7 @@ pub fn set_menus(cx: &mut App) {
                 MenuItem::separator(),
                 MenuItem::action("Move Tab Left", MoveTabLeft),
                 MenuItem::action("Move Tab Right", MoveTabRight),
+                MenuItem::action("Move Tab to Other Pane", MoveTabToOtherPane),
                 MenuItem::action("Close Tab", CloseTab),
             ],
             disabled: false,
@@ -500,6 +505,7 @@ pub fn palette_commands() -> Vec<(&'static str, Box<dyn gpui_kit::Action>)> {
         ("Close Tab", Box::new(CloseTab)),
         ("Move Tab Left", Box::new(MoveTabLeft)),
         ("Move Tab Right", Box::new(MoveTabRight)),
+        ("Move Tab to Other Pane", Box::new(MoveTabToOtherPane)),
         ("Minimize Window", Box::new(MinimizeWindow)),
         ("Zoom Window", Box::new(ZoomWindow)),
         ("Toggle Full Screen", Box::new(ToggleFullScreen)),

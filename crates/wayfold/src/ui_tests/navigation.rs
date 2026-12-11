@@ -2,7 +2,7 @@
 //! favorites U27 and session restore U28.
 
 use super::folders_first::env_with_dirs;
-use super::harness::{keys, names, open, settle, settle_until};
+use super::harness::{dialog_open, keys, names, open, settle, settle_until};
 use crate::app::actions::{AddFavorite, SortBySize, ToggleSplit, ToggleSystem};
 use crate::app::state::{Session, SortKey, ViewMode};
 use crate::ui::workspace::{Prefs, Start, Workspace};
@@ -256,6 +256,10 @@ fn u27_favorites_are_added_removed_without_deleting_and_restored_on_reopen(cx: &
     let (ws, cx) = open(cx, &env);
     assert_eq!(favorites(&ws, cx), both, "favorites not restored");
     click(&ws, cx, &format!("fav-rm-{}", work.display()));
+    assert!(dialog_open(cx), "the x asks first");
+    assert_eq!(favorites(&ws, cx), both, "nothing is removed before the answer");
+    keys(&ws, cx, "enter");
+    assert!(!dialog_open(cx));
     assert_eq!(favorites(&ws, cx), std::slice::from_ref(&home));
     assert!(work.join("a.txt").exists(), "removing a favorite touched the folder");
     wait_saved_favorites(&ws, cx, std::slice::from_ref(&home));

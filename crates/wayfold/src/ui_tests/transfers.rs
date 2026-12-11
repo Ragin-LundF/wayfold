@@ -699,6 +699,43 @@ fn fw28_merge_applied_to_remaining_merges_the_next_folder_without_asking(cx: &mu
 }
 
 #[gpui_kit::test]
+fn nw104_escape_skips_the_conflict_and_return_chooses_nothing(cx: &mut TestAppContext) {
+    let (env, out) = conflict_env(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    start(&ws, cx, TransferMode::Copy, vec![env.work().join("a.txt")], &out);
+    wait_state(&ws, cx, 0, TransferState::WaitingConflict);
+
+    keys(&ws, cx, "enter");
+    assert!(dialog_open(cx), "Return chooses nothing");
+    assert_eq!(states(&ws, cx), [TransferState::WaitingConflict]);
+
+    keys(&ws, cx, "escape");
+    wait_state(&ws, cx, 0, TransferState::Completed);
+    assert!(!dialog_open(cx));
+    assert_eq!(dir_names(&out), ["a.txt"], "skipped, not kept as a copy");
+    assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"existing", "skipped, not replaced");
+}
+
+#[gpui_kit::test]
+fn nw104_escape_skips_only_the_current_item_even_with_apply_to_remaining_checked(cx: &mut TestAppContext) {
+    let (env, out) = conflict_env(&["a.txt", "b.txt"]);
+    std::fs::write(out.join("b.txt"), b"existing").unwrap();
+    let (ws, cx) = open(cx, &env);
+    start(&ws, cx, TransferMode::Copy, vec![env.work().join("a.txt"), env.work().join("b.txt")], &out);
+    wait_state(&ws, cx, 0, TransferState::WaitingConflict);
+
+    click(&ws, cx, "apply-all");
+    keys(&ws, cx, "escape");
+    settle_until(&ws, cx, "the second conflict asks", |cx| dialog_open(cx) && states(&ws, cx) == [TransferState::WaitingConflict]);
+    assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"existing");
+
+    keys(&ws, cx, "escape");
+    wait_state(&ws, cx, 0, TransferState::Completed);
+    assert_eq!(dir_names(&out), ["a.txt", "b.txt"]);
+    assert_eq!(std::fs::read(out.join("b.txt")).unwrap(), b"existing");
+}
+
+#[gpui_kit::test]
 fn fw28_a_link_to_a_folder_offers_no_merge(cx: &mut TestAppContext) {
     let (env, out) = conflict_env(&[]);
     let src = clashing_folder(&env, &out, "f");

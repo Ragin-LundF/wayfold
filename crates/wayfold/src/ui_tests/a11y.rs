@@ -4,7 +4,7 @@
 use super::harness::{Env, open, settle};
 use super::terminal::{close_terminal, open_terminal};
 use crate::ui::browser::a11y_label;
-use crate::ui::chrome::label_remove_favorite;
+use crate::ui::chrome::{confirm_remove_favorite_title, label_remove_favorite};
 use crate::ui::clipboard::{ClipMode, FileClipboard};
 use crate::ui::fileops::label_tag_chip;
 use crate::ui::settings::{LABEL_COPY, label_help_toggle, label_make, label_restore};
@@ -31,6 +31,11 @@ fn u40_icon_tile_label_reads_name_kind_size_tags_and_cut_state(cx: &mut TestAppC
 #[test]
 fn u40_favorite_remove_label_names_the_favorite() {
     assert_eq!(label_remove_favorite("Projects"), "Remove Projects from Favorites");
+}
+
+#[test]
+fn nw101_remove_favorite_alert_title_names_the_favorite() {
+    assert_eq!(confirm_remove_favorite_title("Projects"), "Remove “Projects” from Favorites?");
 }
 
 #[test]

@@ -15,6 +15,7 @@ use crate::app::actions::*;
 use crate::app::settings_model::{Settings, StartMode};
 use crate::app::state::{Session, SessionPane, SessionTab, Sort, ViewMode};
 use crate::ui::browser::column_dirs;
+use crate::ui::chrome::label_remove_favorite;
 use crate::ui::clipboard::ClipMode;
 use crate::ui::connect::ServerStore;
 use crate::ui::folder_history::palette_hits;
@@ -65,6 +66,8 @@ struct Remote {
     hold_removes: AtomicBool,
     /// Removes asked for, held ones included.
     removes: AtomicUsize,
+    /// `metadata` waits while it is set, so a delete's count waits before anything is found (NW-103).
+    hold_metadata: AtomicBool,
 }
 
 impl Remote {
@@ -80,6 +83,7 @@ impl Remote {
             cancelled: AtomicUsize::new(0),
             hold_removes: AtomicBool::new(false),
             removes: AtomicUsize::new(0),
+            hold_metadata: AtomicBool::new(false),
         })
     }
 
@@ -160,6 +164,9 @@ impl FileSystem for Remote {
     }
 
     fn metadata(&self, path: &Path) -> io::Result<Meta> {
+        while self.hold_metadata.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
         let kind = self.tree.lock().unwrap().get(path).copied().ok_or(io::ErrorKind::NotFound)?;
         let len = self.data.lock().unwrap().get(path).map_or(0, |d| d.len() as u64);
         Ok(Meta { kind, len, modified: None, mode: None })
@@ -691,15 +698,15 @@ fn nw98_copy_and_paste_download_from_and_upload_to_a_server_without_server_urls_
 }
 
 #[gpui_kit::test]
-fn nw98_a_conflict_on_a_server_offers_only_skip_and_keep_both_and_keeps_the_connection_open(cx: &mut TestAppContext) {
+fn nw98_a_conflict_on_a_server_offers_skip_keep_both_and_replace_and_keeps_the_connection_open(cx: &mut TestAppContext) {
     let env = Env::new(&["notes.txt"]);
     let (ws, cx, server) = connect(cx, &env, HOME);
     put_on_clipboard(&ws, cx, ClipMode::Copy, env.work().join("notes.txt"));
     keys(&ws, cx, "cmd-v");
     wait_transfer(&ws, cx, 0, TransferState::WaitingConflict);
     assert!(dialog_open(cx));
-    assert!(find(cx, "skip").is_some() && find(cx, "keep").is_some());
-    assert!(find(cx, "replace").is_none() && find(cx, "merge").is_none(), "nothing on a server is replaced or merged");
+    assert!(find(cx, "skip").is_some() && find(cx, "keep").is_some() && find(cx, "replace").is_some());
+    assert!(find(cx, "merge").is_none(), "nothing on a server is merged");
 
     cx.executor().advance_clock(IDLE_LIMIT + Duration::from_secs(1));
     settle(&ws, cx);
@@ -817,6 +824,22 @@ fn t389_a_server_favorite_shows_the_name_and_renames_the_server(cx: &mut TestApp
     cx.update(|_, cx| crate::ui::connect::update_servers(cx, |servers| servers.remove(&address)));
     rename_server(&ws, cx, &favorite, "Other");
     assert_eq!(status(&ws, cx), "This server is not in the recent list any more", "a removed entry is not renamed silently");
+}
+
+#[gpui_kit::test]
+fn nw101_the_remove_alert_of_a_server_favorite_names_the_servers_alias(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, cx, _) = connect(cx, &env, "/");
+    ws.update(cx, |w, cx| w.add_favorite(cx));
+    rename_server(&ws, cx, &format!("fav-{}", remote("/").display()), "NAS");
+
+    // The alert title and the x's label are built from the same name; only the label is observable.
+    let x = format!("fav-rm-{}", remote("/").display());
+    assert_eq!(find(cx, x.clone()).and_then(|x| x.label().map(str::to_owned)), Some(label_remove_favorite("NAS")));
+    let at = cx.debug_bounds(x.leak()).expect("the x is painted").center();
+    cx.simulate_click(at, Modifiers::none());
+    settle(&ws, cx);
+    assert!(dialog_open(cx), "the x asks first");
 }
 
 #[gpui_kit::test]
@@ -940,24 +963,129 @@ fn nw99_delete_asks_with_the_count_closing_deletes_nothing_and_delete_removes_a_
         Some("There is no Trash here: 3 items will be deleted. This cannot be undone."),
         "docs, a.txt and the link"
     );
-    for close in ["escape", "enter"] {
-        keys(&ws, cx, close);
-        assert!(!dialog_open(cx), "{close} closes the dialog");
-        finish_dialog_exit(cx);
-        assert_eq!(server.remote.paths(), before, "{close} deletes nothing");
-        ask(&ws, cx);
-    }
+    keys(&ws, cx, "escape");
+    assert!(!dialog_open(cx), "escape closes the dialog");
+    finish_dialog_exit(cx);
+    assert_eq!(server.remote.paths(), before, "escape deletes nothing");
+    ask(&ws, cx);
     click(&ws, cx, "delete-cancel");
     finish_dialog_exit(cx);
     assert_eq!(server.remote.paths(), before, "Cancel deletes nothing");
 
     ask(&ws, cx);
-    click(&ws, cx, "delete-confirm");
+    keys(&ws, cx, "enter");
     settle_until(&ws, cx, "the deleted folder", |cx| names(&ws, cx) == ["notes.txt"]);
-    assert!(!dialog_open(cx));
+    assert!(!dialog_open(cx), "Return deletes and closes the dialog (NW-103)");
     let left: Vec<PathBuf> = server.remote.paths().into_iter().filter(|p| p.starts_with("/home/me/docs")).collect();
     assert_eq!(left, [PathBuf::from("/home/me/docs/link/inner.txt")], "the link went, what it points to stays");
     assert_eq!((status(&ws, cx), undo_steps(&ws, cx)), ("Done".to_owned(), 0));
+}
+
+/// Connects at the server's root and asks to delete `SLOW`, whose count waits for `Remote::hold`.
+fn ask_held_count<'a>(cx: &'a mut TestAppContext, env: &Env) -> (Entity<Workspace>, &'a mut VisualTestContext, Arc<Server>) {
+    let (ws, cx, server) = connect(cx, env, "/");
+    select(&ws, cx, &remote(SLOW));
+    keys(&ws, cx, "cmd-backspace");
+    assert_eq!(delete_text(cx).as_deref(), Some("Counting the items…"));
+    (ws, cx, server)
+}
+
+#[gpui_kit::test]
+fn nw103_return_while_counting_queues_the_delete_which_starts_once_the_count_ends(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, cx, server) = ask_held_count(cx, &env);
+
+    keys(&ws, cx, "enter");
+    assert_eq!(delete_text(cx).as_deref(), Some("Deleting…"));
+    assert!(dialog_open(cx), "the dialog waits for the count");
+    assert!(server.remote.paths().contains(&PathBuf::from(SLOW)), "nothing goes before the count ends");
+
+    server.remote.hold.store(false, Ordering::SeqCst);
+    settle_until(&ws, cx, "the queued delete", |_| !server.remote.paths().contains(&PathBuf::from(SLOW)));
+    settle_until(&ws, cx, "the dialog closed", |cx| !dialog_open(cx));
+}
+
+#[gpui_kit::test]
+fn nw103_escape_after_a_queueing_return_deletes_nothing(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, cx, server) = ask_held_count(cx, &env);
+    let before = server.remote.paths();
+
+    keys(&ws, cx, "enter");
+    keys(&ws, cx, "escape");
+    assert!(!dialog_open(cx));
+    server.remote.hold.store(false, Ordering::SeqCst);
+    finish_dialog_exit(cx);
+    settle(&ws, cx);
+    assert_eq!(server.remote.paths(), before);
+    assert_eq!(server.remote.removes.load(Ordering::SeqCst), 0);
+}
+
+#[gpui_kit::test]
+fn nw103_return_on_a_failed_count_deletes_nothing_and_keeps_the_dialog_open(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, cx, server) = connect(cx, &env, "/");
+    server.remote.tree.lock().unwrap().insert(LOCKED.into(), Kind::Dir);
+    keys(&ws, cx, "cmd-r");
+    settle_until(&ws, cx, "the locked folder listed", |cx| names(&ws, cx).contains(&"locked".to_owned()));
+    let before = server.remote.paths();
+    select(&ws, cx, &remote(LOCKED));
+    keys(&ws, cx, "cmd-backspace");
+    settle_until(&ws, cx, "the failed count", |cx| delete_text(cx).is_some_and(|t| t.starts_with("Could not count")));
+
+    keys(&ws, cx, "enter");
+    assert!(dialog_open(cx), "Return does nothing on a failed count");
+    assert_eq!(server.remote.paths(), before);
+}
+
+/// Asks to delete `path` (listed in the shown folder) with a count that waits, and presses Return.
+fn queue_delete_on_held_count(ws: &Entity<Workspace>, cx: &mut VisualTestContext, server: &Server, path: &str) {
+    select(ws, cx, &remote(path));
+    server.remote.hold_metadata.store(true, Ordering::SeqCst);
+    keys(ws, cx, "cmd-backspace");
+    keys(ws, cx, "enter");
+    assert_eq!(delete_text(cx).as_deref(), Some("Deleting…"), "Return queues the delete");
+}
+
+#[gpui_kit::test]
+fn nw103_a_queued_delete_whose_count_finds_nothing_closes_the_dialog_and_deletes_nothing(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, cx, server) = connect(cx, &env, HOME);
+    queue_delete_on_held_count(&ws, cx, &server, "/home/me/notes.txt");
+
+    server.remote.tree.lock().unwrap().remove(Path::new("/home/me/notes.txt"));
+    server.remote.hold_metadata.store(false, Ordering::SeqCst);
+    settle_until(&ws, cx, "the dialog closed", |cx| !dialog_open(cx));
+    assert_eq!(server.remote.removes.load(Ordering::SeqCst), 0);
+}
+
+#[gpui_kit::test]
+fn nw103_a_queued_delete_whose_count_fails_deletes_nothing_and_shows_the_error(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, cx, server) = connect(cx, &env, "/");
+    server.remote.tree.lock().unwrap().insert(LOCKED.into(), Kind::Dir);
+    keys(&ws, cx, "cmd-r");
+    settle_until(&ws, cx, "the locked folder listed", |cx| names(&ws, cx).contains(&"locked".to_owned()));
+    let before = server.remote.paths();
+    queue_delete_on_held_count(&ws, cx, &server, LOCKED);
+
+    server.remote.hold_metadata.store(false, Ordering::SeqCst);
+    settle_until(&ws, cx, "the failed count", |cx| delete_text(cx).is_some_and(|t| t.starts_with("Could not count")));
+    assert!(dialog_open(cx), "the error stays in the dialog");
+    assert_eq!(server.remote.paths(), before);
+    assert_eq!(server.remote.removes.load(Ordering::SeqCst), 0);
+}
+
+#[gpui_kit::test]
+fn nw103_return_twice_on_the_counted_dialog_runs_one_delete(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, cx, server) = connect(cx, &env, HOME);
+    ask_delete(&ws, cx, "/home/me/notes.txt");
+    cx.simulate_keystrokes("enter enter");
+    settle_until(&ws, cx, "the deleted file", |cx| names(&ws, cx) == ["docs"]);
+    assert!(!dialog_open(cx));
+    assert_eq!(server.remote.removes.load(Ordering::SeqCst), 1, "one remove for one item");
+    assert_eq!(status(&ws, cx), "Done", "no failure from a second delete");
 }
 
 #[gpui_kit::test]

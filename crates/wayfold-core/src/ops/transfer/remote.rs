@@ -1,17 +1,18 @@
 //! The transfer engine for remote (SFTP) items (NW-98): downloads, uploads and copies on a server.
 //!
 //! Sequential, one buffer. Every item is written into a temp sibling of its target and published by
-//! a rename that never replaces; a failed or cancelled item removes its temp. No journal, undo,
-//! Trash, Replace or Merge (Q8). A move works only inside one connection, as a rename. Both ends go
+//! a rename that never replaces; a failed or cancelled item removes its temp. Replace publishes the
+//! same way, and only then removes the existing item (see `replace_with`). No journal, undo or Merge. A move works only inside one connection, as a rename. Both ends go
 //! through `FileSystem` (the local disk is one too); the file systems are taken once, and a
 //! connection that is closed or replaced meanwhile ends the transfer as "connection lost".
 
 use super::{
     ConflictAction, Control, MOVE_ACROSS, TransferEvent, TransferMode, TransferRequest, TransferState, Tuning, Verify, VerifyProblem,
 };
-use crate::fs::{Entry, FileSystem, Kind, Meta, connected_fs, display_path, same_connection};
+use crate::fs::{Entry, FileSystem, Kind, Meta, connected_fs, display_path, is_virtual, same_connection};
 use crate::ops::journal::TEMP_PREFIX;
-use crate::ops::{ItemOutcome, ItemResult, copy_name_in, unique_name_in, validate_name};
+use crate::ops::trash::move_to_trash;
+use crate::ops::{ItemOutcome, ItemResult, copy_name_in, next_id, unique_name_in, validate_name};
 use crate::pool::CancelToken;
 use crate::sftp::client::CONNECTION_LOST;
 use std::io::{self, Read};
@@ -23,7 +24,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const WAIT_SLICE: Duration = Duration::from_millis(500);
 /// The buffer between both ends (spec: 256 KiB; the SFTP client pipelines inside one call).
 const CHUNK: usize = 256 * 1024;
-const NO_REPLACE: &str = "an item with this name exists; items on a server are never replaced";
+const NO_MERGE: &str = "folders on a server are not merged";
 const NO_LINKS: &str = "links are not copied to a server";
 const NOT_A_FOLDER: &str = "the destination is not a folder";
 pub(super) const SOURCE_CHANGED: &str = "the source changed while it was copied";
@@ -243,33 +244,25 @@ impl RemoteWorker {
             return self.move_by_rename(src, target);
         }
         match self.decide(src, target)? {
-            Some(to) => self.copy_planned(index, src, meta.kind, to),
+            Some((to, replace)) => self.copy_planned(index, src, meta.kind, to, replace),
             None => Ok(()),
         }
     }
 
     /// Inside one connection: the item itself is renamed, no data is copied.
-    fn move_by_rename(&mut self, src: &Path, mut target: PathBuf) -> Result<(), Stop> {
-        loop {
-            let Some(to) = self.decide(src, target)? else { return Ok(()) };
-            match self.dst().rename_new(src, &to) {
-                Ok(()) => {
-                    self.moved.push(src.to_path_buf());
-                    self.item(ItemResult::new(src, ItemOutcome::Done(to)));
-                    return Ok(());
-                }
-                // Created after the check: ask again, never replace.
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => target = to,
-                Err(e) => return Err(e.into()),
-            }
-        }
+    fn move_by_rename(&mut self, src: &Path, target: PathBuf) -> Result<(), Stop> {
+        let Some((to, replace)) = self.decide(src, target)? else { return Ok(()) };
+        let to = self.publish(src, src, to, replace)?;
+        self.moved.push(src.to_path_buf());
+        self.item(ItemResult::new(src, ItemOutcome::Done(to)));
+        Ok(())
     }
 
-    fn copy_planned(&mut self, index: usize, src: &Path, kind: Kind, to: PathBuf) -> Result<(), Stop> {
+    fn copy_planned(&mut self, index: usize, src: &Path, kind: Kind, to: PathBuf, replace: bool) -> Result<(), Stop> {
         // Beside the target, so publishing is a rename inside one folder.
         let temp = to.parent().unwrap_or(&self.req.dest_dir).join(format!("{TEMP_PREFIX}{}-{index}", self.id));
         self.sizes.clear();
-        let published = self.copy_entry(src, &temp, kind, 0).and_then(|()| self.publish(src, &temp, to));
+        let published = self.copy_entry(src, &temp, kind, 0).and_then(|()| self.publish(src, &temp, to, replace));
         let to = match published {
             Ok(to) => to,
             Err(stop) => {
@@ -290,13 +283,15 @@ impl RemoteWorker {
         Ok(())
     }
 
-    /// Renames the finished temp to `to`, asking again when a new item took the name meanwhile.
-    fn publish(&mut self, src: &Path, temp: &Path, mut to: PathBuf) -> Result<PathBuf, Stop> {
+    /// Renames `from` (the finished temp, or the moved item) to `to`, replacing the existing item
+    /// for Replace; asks again when a new item took the name meanwhile.
+    fn publish(&mut self, src: &Path, from: &Path, mut to: PathBuf, mut replace: bool) -> Result<PathBuf, Stop> {
         loop {
-            match self.dst().rename_new(temp, &to) {
+            let placed = if replace { self.replace_with(from, &to) } else { self.dst().rename_new(from, &to) };
+            match placed {
                 Ok(()) => return Ok(to),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match self.decide(src, to)? {
-                    Some(next) => to = next,
+                    Some(next) => (to, replace) = next,
                     None => return Err(Stop::Reported),
                 },
                 Err(e) => return Err(e.into()),
@@ -304,12 +299,40 @@ impl RemoteWorker {
         }
     }
 
-    /// Resolves a conflict at `target`; `None` means the item is finished (skipped and reported).
-    /// Only Skip and Keep both apply (Q8): any other answer skips.
-    fn decide(&mut self, src: &Path, target: PathBuf) -> Result<Option<PathBuf>, Stop> {
+    /// Puts `from` in the place of the existing item at `to`. On this Mac the existing item goes to
+    /// the Trash, as a local Replace does. A server has no Trash: the existing item steps aside under
+    /// a temp name until `from` holds its name, and is deleted only then, so a failure never loses both.
+    fn replace_with(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let dst = self.dst();
+        if !is_virtual(to) {
+            match move_to_trash(to) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => return dst.rename_new(from, to),
+            }
+        }
+        let aside = to.with_file_name(format!("{TEMP_PREFIX}{}", next_id()));
+        match dst.rename_new(to, &aside) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return dst.rename_new(from, to),
+            other => other?,
+        }
+        if let Err(e) = dst.rename_new(from, to) {
+            return match dst.rename_new(&aside, to) {
+                Ok(()) => Err(e),
+                Err(_) => Err(io::Error::other(format!("{e}; the existing item is kept as {}", display_path(&aside)))),
+            };
+        }
+        if let Err(e) = remove_tree(dst.as_ref(), &aside) {
+            tracing::warn!("cannot remove the replaced item {}: {e}", display_path(&aside));
+        }
+        Ok(())
+    }
+
+    /// Resolves a conflict at `target` into the target and whether to replace the item there; `None`
+    /// means the item is finished (skipped or failed, and reported). Merge is not offered: it skips.
+    fn decide(&mut self, src: &Path, target: PathBuf) -> Result<Option<(PathBuf, bool)>, Stop> {
         let dst = self.dst();
         match dst.metadata(&target) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(target)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some((target, false))),
             Err(e) => return Err(e.into()),
             Ok(_) => {}
         }
@@ -320,10 +343,16 @@ impl RemoteWorker {
         let why = match action {
             ConflictAction::KeepBoth => {
                 let dir = target.parent().unwrap_or(Path::new("/"));
-                return Ok(Some(unique_name_in(dir, target.file_name().unwrap_or_default(), |p| dst.metadata(p).is_ok())));
+                return Ok(Some((unique_name_in(dir, target.file_name().unwrap_or_default(), |p| dst.metadata(p).is_ok()), false)));
             }
+            // Removing the existing folder would remove the source with it.
+            ConflictAction::Replace if src.starts_with(&target) => {
+                self.item(ItemResult::failed(src, "cannot replace a folder that contains the item"));
+                return Ok(None);
+            }
+            ConflictAction::Replace => return Ok(Some((target, true))),
             ConflictAction::Skip => "an item with this name exists",
-            ConflictAction::Replace | ConflictAction::Merge => NO_REPLACE,
+            ConflictAction::Merge => NO_MERGE,
         };
         self.item(ItemResult::new(src, ItemOutcome::Skipped(why.into())));
         Ok(None)

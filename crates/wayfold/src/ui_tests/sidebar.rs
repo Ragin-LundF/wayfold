@@ -2,9 +2,9 @@
 //! collapsed state (click, keyboard, heading menu, drag), kept in `settings.json`. T-251: the
 //! CLOUD section. RD-05: hiding and showing the whole sidebar.
 
-use super::harness::{Env, keys, menu_item, open, scroll_settings_to, settle, settle_until};
+use super::harness::{Env, dialog_open, keys, menu_item, open, scroll_settings_to, settle, settle_until};
 use super::settings_tabs::saved_settings_match;
-use crate::app::actions::{ToggleSidebar, palette_commands, set_menus};
+use crate::app::actions::{AddFavorite, ToggleSidebar, palette_commands, set_menus};
 use crate::app::settings_model::{Settings, SidebarSection};
 use crate::ui::chrome::label_section_heading;
 use crate::ui::theme::SIDEBAR_W;
@@ -267,6 +267,30 @@ fn t251_cloud_section_is_hidden_without_cloud_drives(cx: &mut TestAppContext) {
     });
     settle(&ws, cx);
     assert!(heading(cx, Cloud).is_none(), "an empty Cloud section is hidden");
+}
+
+#[gpui_kit::test]
+fn nw101_escape_in_the_remove_favorite_alert_keeps_the_favorite(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, cx) = open(cx, &env);
+    cx.dispatch_action(AddFavorite);
+    let kept = vec![env.root.join("home"), env.work()];
+    settle_until(&ws, cx, "favorite saved", |_| storage::load::<Prefs>("prefs").favorites == kept);
+    let saved = std::fs::read(env.root.join("data/prefs.json")).unwrap();
+
+    cx.update(|window, cx| window.render_frame(cx));
+    let x = cx.debug_bounds(format!("fav-rm-{}", env.work().display()).leak()).expect("the x is painted").center();
+    cx.simulate_click(x, Modifiers::none());
+    settle(&ws, cx);
+    assert!(dialog_open(cx));
+    cx.simulate_click(x, Modifiers::none());
+    settle(&ws, cx);
+    press(&ws, cx, "escape");
+    cx.run_until_parked();
+
+    assert!(!dialog_open(cx), "one Escape closes the only alert");
+    assert_eq!(ws.read_with(cx, |w, _| w.prefs.favorites.clone()), kept);
+    assert_eq!(std::fs::read(env.root.join("data/prefs.json")).unwrap(), saved, "prefs.json is untouched");
 }
 
 fn sidebar_shown(cx: &mut VisualTestContext) -> bool {

@@ -258,3 +258,40 @@ fn no_trash_volume_asks_then_deletes(cx: &mut TestAppContext) {
     assert!(!env.work().join("dir").exists());
     assert_eq!((status(&ws, cx), undo_depth(&ws, cx)), ("Done".to_owned(), 0));
 }
+
+fn list_focused(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+    super::file_commands::finish_dialog_exit(cx);
+    ws.update_in(cx, |w, window, _| w.pane_focus[w.active_pane].is_focused(window))
+}
+
+/// NW-103: on a volume without a Trash, Escape keeps the items and Return deletes them; both hand
+/// the keyboard back to the list.
+#[gpui_kit::test]
+fn nw103_return_deletes_and_escape_keeps_on_a_no_trash_volume_and_the_list_gets_the_focus_back(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt", "b.txt"]);
+    wayfold_core::ops::test_no_trash(true);
+    let (ws, cx) = open(cx, &env);
+    let a = env.work().join("a.txt");
+    let counted = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
+        select(ws, cx, &a);
+        keys(ws, cx, "cmd-backspace");
+        settle_until(ws, cx, "the count", |cx| {
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                window.try_find("delete-text").and_then(|t| t.label().map(str::to_owned))
+            })
+            .is_some_and(|t| t.contains("will be deleted"))
+        });
+    };
+
+    counted(&ws, cx);
+    keys(&ws, cx, "escape");
+    assert!(list_focused(&ws, cx), "Escape gives the list the focus back");
+    assert!(a.exists(), "Escape deletes nothing");
+
+    counted(&ws, cx);
+    keys(&ws, cx, "enter");
+    settle_until(&ws, cx, "a.txt deleted", |cx| names(&ws, cx) == ["b.txt"]);
+    assert!(!a.exists());
+    assert!(list_focused(&ws, cx), "Return gives the list the focus back");
+}
