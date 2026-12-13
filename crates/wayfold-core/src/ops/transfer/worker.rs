@@ -13,7 +13,7 @@ use crate::ops::stamp::{TreeStamp, tree_stamp};
 use crate::ops::trash::move_to_trash;
 use crate::ops::{
     CopiedItem, FileIdentity, ItemOutcome, ItemResult, MovedAcrossItem, RenamedItem, UndoAction, copy_name, cstr, exists, identity,
-    rename_excl, unique_name,
+    rename_excl, unique_name, validate_name,
 };
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -225,6 +225,13 @@ impl Worker {
             return Ok(());
         }
         let src_id = FileIdentity { dev: md.dev(), ino: md.ino() };
+        if let Some(names) = &self.req.names {
+            let Some(name) = names.get(index).filter(|name| validate_name(name).is_ok()) else {
+                self.item(ItemResult::failed(src, "invalid sync destination name"));
+                return Ok(());
+            };
+            return self.copy_and_publish(index, src, dest.join(name));
+        }
         let mut target = dest.join(name);
         if identity(&target).ok() == Some(src_id) {
             match self.req.mode {
@@ -474,6 +481,7 @@ impl Worker {
         let Ok(existing) = identity(&target) else { return Ok(Some(Plan::Write((target, None)))) };
         let folders = is_folder(src) && is_folder(&target);
         let action = match self.sticky {
+            _ if self.req.names.is_some() => ConflictAction::Skip,
             _ if folders && self.sticky_merge => ConflictAction::Merge,
             Some(a) => a,
             None => self.ask(src, &target)?,

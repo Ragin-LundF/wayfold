@@ -57,7 +57,7 @@ Full details per version are in [CHANGELOG.md](CHANGELOG.md).
 
 - **Tags:** read and write Finder tags, filter by tag from the sidebar.
 - **Archives:** create ZIP, TAR, TAR.GZ and TAR.ZST; extract those plus 7z and RAR.
-- **Compare folders:** by size and date or checksum, with a copy plan and one-way sync (new and newer files only, never deletes). Nothing changes until you press Apply.
+- **Compare folders:** Quick (size and date, reading only files whose date differs) or Exact (reads every same-size pair), with a reviewed copy plan for one-way or two-way sync. Existing files stay in place, and differing versions can be saved as separate copies.
 - **Disk usage:** treemap and largest-items list with drill-down, and a duplicate finder (you choose which copy to keep; extras go to the Trash).
 - **Terminal:** a real shell in the window (F4), several sessions, optional folder sync in both directions, an SSH session for a connected server, and marks for files an agent such as Claude Code changed in its folder.
 - **Git:** status letters on files and folders (M, A, D, R, ?, !) and the branch in the pane footer. Needs Git from Homebrew or the Command Line Tools for the letters.
@@ -73,7 +73,7 @@ Full details per version are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Comparison
 
-How WayFold compares with other Mac file managers. Facts come from the vendors' public pages, checked on 2026-11-28 (sources below). Pages change, so check the vendor before you buy. "?" means I could not confirm it from an official page. This is WayFold 1.2.0, and the table shows where others are ahead.
+How WayFold compares with other Mac file managers. Facts come from the vendors' public pages, checked on 2026-11-28 (sources below). Pages change, so check the vendor before you buy. "?" means I could not confirm it from an official page. This is WayFold 1.3.0, and the table shows where others are ahead.
 
 | | WayFold | Finder | Path Finder | ForkLift | Commander One |
 | --- | --- | --- | --- | --- | --- |
@@ -83,7 +83,7 @@ How WayFold compares with other Mac file managers. Facts come from the vendors' 
 | Terminal follows the folder | ✓ (opt-in) | – | ? | partial ² | ? |
 | Batch rename | ✓ | ✓ | ✓ | ✓ | ? ³ |
 | Archives, create and extract | ✓ (7z and RAR extract only) | partial (ZIP) | ? | partial (browse) | ✓ (PRO) |
-| Folder compare | ✓ (one-way sync, no delete) | – | ✓ | ✓ (with sync) | – ³ |
+| Folder compare | ✓ (non-destructive one-way or two-way sync) | – | ✓ | ✓ (with sync) | – ³ |
 | Disk usage | ✓ | – ⁴ | ✓ | ? | ? |
 | SMB / network browsing | ✓ | ✓ | ? | ✓ | ? |
 | FTP, SFTP, cloud | partial ⁵ (SFTP built in, no cloud) | partial ⁵ | ? ¹ | ✓ | ✓ (PRO) |
@@ -93,7 +93,7 @@ How WayFold compares with other Mac file managers. Facts come from the vendors' 
 | Price / licence | Free | Included with macOS | Subscription $29.95/year or $2.95/month, or licence from $32.95 (1 year of updates); 30-day trial | From $19.95 (1 year of updates, you keep the last version); other licences listed | Free; PRO $29.99 one-time |
 | Open source | ✓ ⁷ | – | – | – | – |
 
-Where others are ahead: ForkLift, Commander One and (reportedly) Path Finder connect to cloud services directly; WayFold has SFTP but no cloud storage. ForkLift's folder sync can also delete and go both ways; WayFold's sync is one-way, copies only new and newer files and never deletes. WayFold is Apple Silicon only, is not yet signed by Apple, and its accessibility check is not finished.
+Where others are ahead: ForkLift, Commander One and (reportedly) Path Finder connect to cloud services directly; WayFold has SFTP but no cloud storage. ForkLift's folder sync can also delete files. WayFold is Apple Silicon only, is not yet signed by Apple, and its accessibility check is not finished.
 
 Notes:
 1. Path Finder's page says "open a terminal in the current folder" and lists no remote protocols; a third-party comparison page reports a built-in terminal and SFTP/FTP, S3, Dropbox and Google Drive. Not confirmed by Cocoatech.

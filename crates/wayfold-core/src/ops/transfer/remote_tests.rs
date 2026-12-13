@@ -265,7 +265,13 @@ impl Drop for Server {
 }
 
 fn req(mode: TransferMode, sources: &[&Path], dest: &Path) -> TransferRequest {
-    TransferRequest { mode, sources: sources.iter().map(|p| p.to_path_buf()).collect(), dest_dir: dest.to_path_buf(), verify: Verify::Off }
+    TransferRequest {
+        mode,
+        sources: sources.iter().map(|p| p.to_path_buf()).collect(),
+        dest_dir: dest.to_path_buf(),
+        verify: Verify::Off,
+        names: None,
+    }
 }
 
 fn slow() -> Tuning {
