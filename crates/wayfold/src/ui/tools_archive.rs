@@ -34,6 +34,11 @@ pub(crate) struct JobState {
 
 /// Dialogs that run an archive job.
 pub(crate) trait JobView: 'static + Sized {
+    /// Status prefix when the job succeeded.
+    const DONE: &'static str;
+    /// Status prefix when the job was cancelled or failed.
+    const VERB: &'static str;
+
     fn job_mut(&mut self) -> &mut Option<JobState>;
     /// Handle the result while the dialog is still open; return true if it was shown here.
     fn finished(&mut self, result: &Result<PathBuf, ArchiveError>, window: &mut Window, cx: &mut Context<Self>) -> bool;
@@ -44,7 +49,6 @@ pub(crate) trait JobView: 'static + Sized {
 fn watch_job<V: JobView>(
     view: &mut V,
     job: ArchiveJob,
-    label: &'static str,
     refresh: PathBuf,
     workspace: WeakEntity<Workspace>,
     window: &mut Window,
@@ -79,13 +83,13 @@ fn watch_job<V: JobView>(
                     Ok(path) => {
                         // Its staging folder is never logged; the publishing rename is WayFold's.
                         w.note_own_operation([path.clone()]);
-                        w.status = Some(format!("{label}: {}", path.display()).into());
+                        w.status = Some(format!("{}: {}", V::DONE, path.display()).into());
                     }
-                    Err(ArchiveError::Cancelled) => w.status = Some(format!("{label}: cancelled").into()),
+                    Err(ArchiveError::Cancelled) => w.status = Some(format!("{}: cancelled", V::VERB).into()),
                     Err(e) => {
-                        w.status = Some(format!("{label} failed: {e}").into());
+                        w.status = Some(format!("{} failed: {e}", V::VERB).into());
                         if !shown {
-                            window.push_notification(format!("{label} failed: {e}"), cx);
+                            window.push_notification(format!("{} failed: {e}", V::VERB), cx);
                         }
                     }
                 }
@@ -131,6 +135,15 @@ impl OwnDialog {
             window.close_dialog(cx);
         } else {
             self.close_pending = true;
+        }
+    }
+
+    /// Moves focus onto the dialog itself while it is topmost. A job swaps the footer buttons and
+    /// locks the fields, which drops the focus they hold out of the window: the dialog would never
+    /// count as topmost again and its close would stay pending forever.
+    pub(crate) fn hold_focus(&self, window: &mut Window, cx: &mut App) {
+        if let Some(handle) = self.handle.as_ref().filter(|_| self.is_topmost(window, cx)) {
+            handle.focus(window, cx);
         }
     }
 
@@ -415,12 +428,16 @@ impl CreateArchiveView {
             format: self.format,
             exclude_hidden: self.exclude_hidden,
         });
+        self.own_dialog.hold_focus(window, cx);
         let ws = self.workspace.clone();
-        watch_job(self, job, "Archive created", dir, ws, window, cx);
+        watch_job(self, job, dir, ws, window, cx);
     }
 }
 
 impl JobView for CreateArchiveView {
+    const DONE: &'static str = "Archive created";
+    const VERB: &'static str = "Create archive";
+
     fn job_mut(&mut self) -> &mut Option<JobState> {
         &mut self.job
     }
@@ -432,6 +449,8 @@ impl JobView for CreateArchiveView {
                 false
             }
             Err(e) => {
+                // The footer drops the focused Stop button; keep focus so Escape still works.
+                self.own_dialog.hold_focus(window, cx);
                 self.error = Some(e.to_string());
                 true
             }
@@ -655,8 +674,9 @@ impl ExtractArchiveView {
             password: self.password(cx),
             limits: Limits::default(),
         });
+        self.own_dialog.hold_focus(window, cx);
         let ws = self.workspace.clone();
-        watch_job(self, job, "Extracted", dir, ws, window, cx);
+        watch_job(self, job, dir, ws, window, cx);
     }
 }
 
@@ -668,6 +688,9 @@ fn preview_text(bytes: &[u8]) -> String {
 }
 
 impl JobView for ExtractArchiveView {
+    const DONE: &'static str = "Extracted";
+    const VERB: &'static str = "Extract";
+
     fn job_mut(&mut self) -> &mut Option<JobState> {
         &mut self.job
     }
@@ -679,6 +702,7 @@ impl JobView for ExtractArchiveView {
                 false
             }
             Err(e) => {
+                self.own_dialog.hold_focus(window, cx);
                 self.needs_password |= matches!(e, ArchiveError::PasswordRequired | ArchiveError::WrongPassword);
                 self.error = Some(e.to_string());
                 true
@@ -791,7 +815,9 @@ impl Render for ExtractArchiveView {
                 })
             })
             .when_some(self.job.as_ref(), |d, j| d.child(job_progress(j, Some(total))))
-            .when_some(self.error.clone(), |d, e| d.child(div().text_color(p.danger).child(format!("⚠ {e}"))))
+            .when_some(self.error.clone(), |d, e| {
+                d.child(div().debug_selector(|| "arc-error".into()).text_color(p.danger).child(format!("⚠ {e}")))
+            })
             .child(
                 footer(cx)
                     .when(running, |f| {

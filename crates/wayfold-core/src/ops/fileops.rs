@@ -51,7 +51,13 @@ pub fn rename(path: &Path, new_name: &OsStr) -> io::Result<UndoAction> {
 /// needs no transfer check.
 pub fn duplicate(dir: &Path, sources: Vec<PathBuf>) -> TransferHandle {
     debug_assert!(sources.iter().all(|s| s.parent() == Some(dir)), "duplicates go next to their originals");
-    start_transfer(TransferRequest { mode: TransferMode::Copy, sources, dest_dir: dir.to_path_buf(), verify: Default::default() })
+    start_transfer(TransferRequest {
+        mode: TransferMode::Copy,
+        sources,
+        dest_dir: dir.to_path_buf(),
+        verify: Default::default(),
+        names: None,
+    })
 }
 
 /// The undo action covers only the items that reached the Trash; `None` when none did.

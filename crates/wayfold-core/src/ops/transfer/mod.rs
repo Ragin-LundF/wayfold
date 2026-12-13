@@ -8,6 +8,7 @@ mod tests;
 mod worker;
 
 use super::{ItemResult, UndoAction};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -28,6 +29,10 @@ pub struct TransferRequest {
     pub sources: Vec<PathBuf>,
     pub dest_dir: PathBuf,
     pub verify: Verify,
+    /// A folder sync: each source goes to exactly the name at its index. A target that exists by then is
+    /// skipped (conflicts skip), never replaced or renamed. Only for folders on this Mac or a mounted
+    /// volume: a transfer with names and a server path fails.
+    pub names: Option<Vec<OsString>>,
 }
 
 /// Check of each copied target before the transfer reports it done (and before a move deletes its source).
@@ -229,6 +234,12 @@ pub(crate) fn start_with(req: TransferRequest, tuning: Tuning) -> TransferHandle
     let mut paths = std::iter::once(&req.dest_dir).chain(&req.sources);
     let _ = tx.send_blocking(TransferEvent::State(TransferState::Queued));
     if paths.clone().any(|p| crate::fs::is_virtual(p)) {
+        if req.names.is_some() {
+            let why = "Sync works only with folders on this Mac or a mounted volume.";
+            let _ = tx.send_blocking(TransferEvent::Item(ItemResult::failed(&req.dest_dir, why)));
+            let _ = tx.send_blocking(TransferEvent::State(TransferState::Failed));
+            return TransferHandle { id, events, ctl };
+        }
         let worker = remote::RemoteWorker::new(id.clone(), req, tx, ctl.clone(), tuning);
         crate::pool::remote().execute(move || worker.run());
         return TransferHandle { id, events, ctl };

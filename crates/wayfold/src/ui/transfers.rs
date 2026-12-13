@@ -14,6 +14,7 @@ use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -48,6 +49,8 @@ pub struct TransferView {
     /// Submitted sources and the paths that failed (for Retry).
     pub sources: Vec<PathBuf>,
     pub failed: Vec<PathBuf>,
+    /// Reviewed sync names, in source order. Retry must keep the same names and no-replace policy.
+    pub sync_names: Option<Vec<OsString>>,
     /// The verify result (FW-24); `None` while nothing was verified.
     pub verify: Option<Vec<VerifyProblem>>,
     /// A one-off "Check copies" mode (Paste and Verify), kept so Retry checks the same way.
@@ -73,9 +76,9 @@ impl TransferView {
         self.totals.map(|(b, _)| if b == 0 { 100. } else { self.bytes_done as f32 / b as f32 * 100. })
     }
 
-    /// The submitted sources that had failures (whole items, also for a failure deep inside a folder).
-    fn failed_sources(&self) -> Vec<PathBuf> {
-        self.sources.iter().filter(|s| self.failed.iter().any(|f| f.starts_with(s))).cloned().collect()
+    /// Indices of the submitted sources that had failures (whole items, also for a failure deep inside a folder).
+    fn failed_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.sources.len()).filter(|&i| self.failed.iter().any(|f| f.starts_with(&self.sources[i])))
     }
 
     fn speed_eta(&self) -> Option<String> {
@@ -101,12 +104,14 @@ impl Workspace {
     /// through the normal conflict dialog, nothing is overwritten silently.
     pub fn retry_transfer(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(t) = self.transfers.iter().find(|t| t.id == id) else { return };
-        let retry = t.failed_sources();
+        let failed: Vec<usize> = t.failed_indices().collect();
+        let retry = failed.iter().map(|&i| t.sources[i].clone()).collect();
+        let names = t.sync_names.as_ref().map(|names| failed.iter().map(|&i| names[i].clone()).collect());
         let (mode, dest, verify, records_undo) = (t.mode, t.dest.clone(), t.verify_override, t.records_undo);
         // A Retry of a move-back keeps the items the undo refused in its final message.
         let refusals = t.undo_refusals.clone();
         let default_verify = cx.global::<crate::app::settings_model::Settings>().transfer_verify;
-        let request = TransferRequest { mode, sources: retry, dest_dir: dest, verify: verify.unwrap_or(default_verify) };
+        let request = TransferRequest { mode, sources: retry, dest_dir: dest, verify: verify.unwrap_or(default_verify), names };
         self.submit_transfer(request, verify, records_undo, refusals, window, cx);
     }
 
@@ -156,13 +161,26 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let default_verify = cx.global::<crate::app::settings_model::Settings>().transfer_verify;
-        let request = TransferRequest { mode, sources, dest_dir: dest, verify: verify.unwrap_or(default_verify) };
+        let request = TransferRequest { mode, sources, dest_dir: dest, verify: verify.unwrap_or(default_verify), names: None };
         self.submit_transfer(request, verify, true, None, window, cx);
+    }
+
+    /// Starts one reviewed sync step: exact names, never replaces. Returns the transfer id, `None` when nothing was started.
+    pub(crate) fn start_sync_copy(
+        &mut self,
+        step: wayfold_core::compare::CopyStep,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let verify = cx.global::<crate::app::settings_model::Settings>().transfer_verify;
+        let request =
+            TransferRequest { mode: TransferMode::Copy, sources: step.sources, dest_dir: step.dest_dir, verify, names: Some(step.names) };
+        self.submit_transfer(request, None, true, None, window, cx)
     }
 
     /// Runs `request` through the queue (drawer, conflict dialog, cancel). `verify_override` is kept for
     /// Retry; `records_undo` is false for the reverse transfer of an undo, and `undo_refusals` are the
-    /// items that undo refused to move back.
+    /// items that undo refused to move back. Returns the transfer id, `None` when nothing was started.
     pub(crate) fn submit_transfer(
         &mut self,
         request: TransferRequest,
@@ -171,21 +189,27 @@ impl Workspace {
         undo_refusals: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<String> {
         let (mode, sources, dest) = (request.mode, request.sources.clone(), request.dest_dir.clone());
         if sources.is_empty() {
-            return;
+            return None;
         }
         let across = |p: &PathBuf| (is_virtual(p) || is_virtual(&dest)) && !same_connection(p, &dest);
         if mode == TransferMode::Move && sources.iter().any(across) {
-            return self.notify_status(ops::MOVE_ACROSS, cx);
+            self.notify_status(ops::MOVE_ACROSS, cx);
+            return None;
         }
         let label = match sources.as_slice() {
             [one] => one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             many => format!("{} items", many.len()),
         };
-        self.note_own_operation(transfer_roots(mode, &sources, &dest));
+        let sync_names = request.names.clone();
+        match &sync_names {
+            Some(names) => self.note_own_operation(names.iter().map(|name| dest.join(name))),
+            None => self.note_own_operation(transfer_roots(mode, &sources, &dest)),
+        }
         let handle = Rc::new(ops::start_transfer(request));
+        let id = handle.id.clone();
         self.transfers.push(TransferView {
             id: handle.id.clone(),
             label,
@@ -200,6 +224,7 @@ impl Workspace {
             permission_denied: false,
             sources,
             failed: vec![],
+            sync_names,
             verify: None,
             verify_override,
             started: Instant::now(),
@@ -211,6 +236,7 @@ impl Workspace {
         });
         self.watch_transfer(handle, window, cx);
         cx.notify();
+        Some(id)
     }
 
     pub fn watch_transfer_pub(&mut self, handle: Rc<TransferHandle>, window: &mut Window, cx: &mut Context<Self>) {
@@ -288,8 +314,13 @@ impl Workspace {
                 t.bytes_done = bytes_done;
                 t.items_done = items_done;
                 // The item being copied stays WayFold's for its whole copy, however long it takes.
-                let item =
-                    t.sources.iter().find(|s| current.starts_with(s)).map(|s| transfer_roots(t.mode, std::slice::from_ref(s), &t.dest));
+                let item = t.sources.iter().enumerate().find(|(_, s)| current.starts_with(s)).map(|(i, s)| {
+                    if let Some(name) = t.sync_names.as_ref().and_then(|names| names.get(i)) {
+                        vec![t.dest.join(name)]
+                    } else {
+                        transfer_roots(t.mode, std::slice::from_ref(s), &t.dest)
+                    }
+                });
                 t.current = Some(current);
                 self.note_own_operation(item.unwrap_or_default());
             }
@@ -334,12 +365,16 @@ impl Workspace {
 
 /// The failed items again, as administrator operations.
 fn admin_ops(t: &TransferView) -> Vec<AdminOp> {
+    // An administrator copy can neither use the reviewed sync names nor keep the never-replace rule.
+    if t.sync_names.is_some() {
+        return vec![];
+    }
     let dest_dir = t.dest.clone();
     let op = |src: PathBuf| match t.mode {
         TransferMode::Copy => AdminOp::Copy { src, dest_dir: dest_dir.clone() },
         TransferMode::Move => AdminOp::Move { src, dest_dir: dest_dir.clone() },
     };
-    t.failed_sources().into_iter().map(op).collect()
+    t.failed_indices().map(|i| op(t.sources[i].clone())).collect()
 }
 
 /// Conflict: skip, keep both, merge (folder on folder only), replace; "apply to remaining".

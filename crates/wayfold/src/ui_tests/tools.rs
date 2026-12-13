@@ -1,7 +1,7 @@
 //! Tools dialogs: shared segmented mode control (T-210) and aligned result tables (T-207).
 
+use super::duplicates::click;
 use super::harness::{Env, dialog_open, menu_item, open, redraws_over_frames, settle, settle_until};
-use super::transfers::wait_state;
 use crate::ui::tools_compare::CompareView;
 use crate::ui::tools_diskusage::DiskUsageView;
 use crate::ui::workspace::Workspace;
@@ -12,9 +12,10 @@ use gpui_kit::{
     TestAppContext, VisualTestContext, px,
 };
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
+use wayfold_core::archive::{self, ArchiveFormat};
 use wayfold_core::compare::{CompareMode, DiffStatus, Direction};
-use wayfold_core::ops::TransferState;
+use wayfold_core::pool::CancelToken;
 
 /// A name long enough to overflow the flexible column at any dialog width.
 const LONG_NAME: &str = "a-very-long-file-name-that-would-push-the-other-columns-out-of-line-if-it-could.txt";
@@ -68,16 +69,16 @@ fn compare_mode_switches_by_click_and_keyboard(cx: &mut TestAppContext) {
     let (ws, cx) = open(cx, &env);
     let view = compare_view(&ws, cx, &env);
     show(cx, &view, 980.);
-    assert_active_segment(cx, "mode-st", "mode-cs");
+    assert_active_segment(cx, "mode-quick", "mode-exact");
 
-    cx.update(|window, cx| window.click("mode-cs", cx));
-    assert_eq!(view.read_with(cx, |v, _| v.mode), CompareMode::Checksum);
-    assert_active_segment(cx, "mode-cs", "mode-st");
+    cx.update(|window, cx| window.click("mode-exact", cx));
+    assert_eq!(view.read_with(cx, |v, _| v.mode), CompareMode::Exact);
+    assert_active_segment(cx, "mode-exact", "mode-quick");
 
-    tab_to(cx, "mode-st");
+    tab_to(cx, "mode-quick");
     cx.update(|window, cx| window.press("space", cx));
-    assert_eq!(view.read_with(cx, |v, _| v.mode), CompareMode::SizeTime);
-    assert_active_segment(cx, "mode-st", "mode-cs");
+    assert_eq!(view.read_with(cx, |v, _| v.mode), CompareMode::Quick);
+    assert_active_segment(cx, "mode-quick", "mode-exact");
 }
 
 #[gpui_kit::test]
@@ -159,10 +160,10 @@ fn compare_mode_is_locked_while_a_scan_runs(cx: &mut TestAppContext) {
         cx.notify();
     });
 
-    assert_eq!(find(cx, "mode-cs").disabled(), Some(true), "Checksum segment is not disabled");
-    cx.update(|window, cx| window.click("mode-cs", cx));
-    assert_eq!(view.read_with(cx, |v, _| v.mode), CompareMode::SizeTime);
-    assert_active_segment(cx, "mode-st", "mode-cs");
+    assert_eq!(find(cx, "mode-exact").disabled(), Some(true), "Exact segment is not disabled");
+    cx.update(|window, cx| window.click("mode-exact", cx));
+    assert_eq!(view.read_with(cx, |v, _| v.mode), CompareMode::Quick);
+    assert_active_segment(cx, "mode-quick", "mode-exact");
 }
 
 /// T-386: a scan's indeterminate bar moves without re-rendering its panel each frame.
@@ -325,102 +326,252 @@ fn press(ws: &Entity<Workspace>, cx: &mut VisualTestContext, id: &'static str) {
     settle(ws, cx);
 }
 
-/// The relative paths directed to `dir`; every other row must be Skip.
-fn directed(view: &Entity<CompareView>, cx: &mut VisualTestContext, dir: Direction) -> Vec<String> {
-    view.read_with(cx, |v, _| {
-        assert!(v.rows.iter().all(|(_, d)| *d == dir || *d == Direction::Skip), "a row points the other way");
-        v.rows.iter().filter(|(_, d)| *d == dir).map(|(row, _)| row.rel.to_string_lossy().into_owned()).collect()
-    })
+fn selected(view: &Entity<CompareView>, cx: &mut VisualTestContext) -> Vec<String> {
+    view.read_with(cx, |v, _| v.rows.iter().filter(|(_, chosen)| *chosen).map(|(row, _)| row.rel.to_string_lossy().into_owned()).collect())
 }
 
-/// Every file in `dir` with its bytes and modification time.
-fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
-    let mut files: Vec<_> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|e| {
-            let path = e.unwrap().path();
-            let (bytes, modified) = (std::fs::read(&path).unwrap(), std::fs::metadata(&path).unwrap().modified().unwrap());
-            (path, bytes, modified)
-        })
-        .collect();
-    files.sort();
-    files
+fn review(ws: &Entity<Workspace>, cx: &mut VisualTestContext, view: &Entity<CompareView>) {
+    press(ws, cx, "cmp-preview");
+    settle_until(ws, cx, "review planned on the worker", |cx| view.read_with(cx, |v, _| v.review_ready()));
 }
 
 #[gpui_kit::test]
-fn t362_sync_buttons_only_set_directions_and_show_the_plan_and_counts(cx: &mut TestAppContext) {
+fn sync_directions_review_and_keep_versions_without_another_copy(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    std::fs::write(env.work().join(".hidden"), b"hidden on the left").unwrap();
+    let right = sync_tree(&env);
+    let (ws, cx) = open(cx, &env);
+    let view = sync_view(&ws, cx, &env, right.clone());
+    assert_eq!(selected(&view, cx), ["extra.txt", "new.txt"]);
+    assert_eq!(find(cx, "cmp-plan-note").label(), Some("1 to work · 1 to right · 1 hidden item not included"));
+    assert_eq!(find(cx, "cmp-all").label(), Some("All files 5"));
+    press(&ws, cx, "cmp-same");
+    assert!(view.read_with(cx, |v, _| v.rows.iter().all(|(row, _)| row.status != DiffStatus::Same)), "fixture has no equal files");
+    assert_eq!(find(cx, "cmp-same").checked(), Some(true));
+    assert_eq!(find(cx, "cmp-same").label(), Some("Same 0"));
+    assert!(view.read_with(cx, |v, _| v.visible.is_empty()), "the Same filter shows no row");
+    press(&ws, cx, "cmp-hidden");
+    assert_eq!(selected(&view, cx), [".hidden", "extra.txt", "new.txt"]);
+    press(&ws, cx, "cmp-hidden");
+    press(&ws, cx, "cmp-sync-right");
+    assert_eq!(find(cx, "cmp-all").checked(), Some(true), "a new direction shows all files again");
+    assert_eq!(selected(&view, cx), ["new.txt"]);
+    press(&ws, cx, "cmp-sync-left");
+    assert_eq!(find(cx, "cmp-sync-left").label(), Some("Left ← Right"));
+    assert_eq!(selected(&view, cx), ["extra.txt"]);
+    press(&ws, cx, "cmp-sync-both");
+    let row = view.read_with(cx, |v, _| v.rows.iter().position(|(row, _)| row.rel == Path::new("newer.txt")).unwrap());
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click(("cmp-keep", row), cx);
+    });
+    settle(&ws, cx);
+    assert_eq!(selected(&view, cx), ["extra.txt", "new.txt", "newer.txt"]);
+
+    review(&ws, cx, &view);
+    assert!(!right.join("new.txt").exists(), "review has no filesystem effects");
+    press(&ws, cx, "cmp-back");
+    assert_eq!(selected(&view, cx), ["extra.txt", "new.txt", "newer.txt"]);
+    review(&ws, cx, &view);
+    press(&ws, cx, "cmp-apply");
+    settle_until(&ws, cx, "copies finished and comparison refreshed", |cx| {
+        view.read_with(cx, |v, _| !v.running && v.rows.iter().any(|(row, _)| row.versions_kept(Direction::Both)))
+    });
+
+    assert_eq!(std::fs::read(right.join("new.txt")).unwrap(), std::fs::read(env.work().join("new.txt")).unwrap());
+    assert_eq!(std::fs::read(env.work().join("extra.txt")).unwrap(), std::fs::read(right.join("extra.txt")).unwrap());
+    let left_original = std::fs::read(env.work().join("newer.txt")).unwrap();
+    let right_original = std::fs::read(right.join("newer.txt")).unwrap();
+    assert_ne!(left_original, right_original);
+    assert!(!right.join(".hidden").exists());
+    assert_eq!(std::fs::read(env.work().join("newer (from right).txt")).unwrap(), right_original);
+    assert_eq!(std::fs::read(right.join("newer (from work).txt")).unwrap(), left_original);
+    assert!(selected(&view, cx).is_empty());
+    // The saved versions are never planned again: no copy back and forth on the next sync.
+    let saved_copies = view.read_with(cx, |v, _| {
+        v.rows
+            .iter()
+            .filter(|(row, _)| row.is_saved_copy())
+            .map(|(row, _)| row.copy_directions(Direction::Both).count())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(saved_copies, [0, 0]);
+    assert_eq!(find(cx, "cmp-can-sync").label(), Some("Can sync 2"), "only older.txt and tie.txt are left");
+    let row = view.read_with(cx, |v, _| v.rows.iter().position(|(row, _)| row.rel == Path::new("newer.txt")).unwrap());
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click(("cmp-detail", row), cx);
+    });
+    settle(&ws, cx);
+    press(&ws, cx, "cmp-detail-done");
+    assert!(dialog_open(cx), "Done closes only the detail dialog");
+    assert!(view.read_with(cx, |v, _| v.rows.iter().any(|(row, _)| row.rel == Path::new("new.txt") && row.status == DiffStatus::Same)));
+}
+
+#[gpui_kit::test]
+fn sync_keeps_a_file_that_appears_after_review(cx: &mut TestAppContext) {
     let env = Env::new(&[]);
     let right = sync_tree(&env);
     let (ws, cx) = open(cx, &env);
     let view = sync_view(&ws, cx, &env, right.clone());
-    let before = (tree(&env.work()), tree(&right));
-    let extra = view.read_with(cx, |v, _| v.rows.iter().find(|(row, _)| row.rel == Path::new("extra.txt")).map(|(_, d)| *d));
-    assert_eq!(extra, Some(Direction::RightToLeft), "the default before any sync copies extra.txt to the left");
-
-    assert_eq!(find(cx, "cmp-apply").disabled(), Some(true), "no Apply before a plan is shown");
-
     press(&ws, cx, "cmp-sync-right");
-    assert_eq!(directed(&view, cx, Direction::LeftToRight), ["new.txt", "newer.txt"], "earlier choices replaced");
-    assert!(view.read_with(cx, |v, _| v.show_plan), "the plan preview shows what Apply does");
-    assert_ne!(find(cx, "cmp-apply").disabled(), Some(true), "Apply is ready");
-    assert_eq!(
-        find(cx, "cmp-sync-status").label(),
-        Some("2 to copy, 1 skipped: target newer, 1 skipped: unclear, 1 only on target (kept)")
-    );
-
-    press(&ws, cx, "cmp-sync-left");
-    assert_eq!(directed(&view, cx, Direction::RightToLeft), ["extra.txt", "older.txt"]);
-    assert_eq!(
-        find(cx, "cmp-sync-status").label(),
-        Some("2 to copy, 1 skipped: target newer, 1 skipped: unclear, 1 only on target (kept)")
-    );
-
-    let tie = view.read_with(cx, |v, _| v.rows.iter().position(|(row, _)| row.rel == Path::new("tie.txt")).unwrap());
-    cx.update(|window, cx| {
-        window.render_frame(cx);
-        window.click(("to-left", tie), cx);
+    review(&ws, cx, &view);
+    std::fs::write(right.join("new.txt"), b"written after review").unwrap();
+    press(&ws, cx, "cmp-apply");
+    settle_until(&ws, cx, "sync reported the collision and refreshed", |cx| {
+        view.read_with(cx, |v, _| {
+            !v.running && v.rows.iter().any(|(row, _)| row.rel == Path::new("new.txt") && row.status == DiffStatus::Different)
+        })
     });
-    settle(&ws, cx);
-    assert_eq!(directed(&view, cx, Direction::RightToLeft), ["extra.txt", "older.txt", "tie.txt"]);
-    let status = cx.update(|window, cx| {
-        window.render_frame(cx);
-        window.try_find("cmp-sync-status")
-    });
-    assert!(status.is_none(), "a hand-made change clears the sync counts");
-
-    cx.update(|window, cx| window.close_dialog(cx));
-    settle(&ws, cx);
-    assert_eq!((tree(&env.work()), tree(&right)), before, "nothing changes on disk before Apply");
+    assert_eq!(std::fs::read(right.join("new.txt")).unwrap(), b"written after review");
+    assert!(find(cx, "cmp-sync-status").label().unwrap().contains("skipped"));
 }
 
+/// A sync item that failed is retried under its reviewed name, never as a plain copy of the original.
 #[gpui_kit::test]
-fn t362_applying_a_sync_asks_before_replacing_and_a_second_compare_shows_same(cx: &mut TestAppContext) {
+fn sync_retry_keeps_the_reviewed_names(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
     let env = Env::new(&[]);
-    let right = env.root.join("right");
-    std::fs::create_dir(&right).unwrap();
-    for (path, text, secs) in [(env.work().join("newer.txt"), "left side", 2_000_000), (right.join("newer.txt"), "right", 1_000_000)] {
-        std::fs::write(&path, text).unwrap();
-        std::fs::File::options().write(true).open(&path).unwrap().set_modified(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
-    }
+    let right = sync_tree(&env);
     let (ws, cx) = open(cx, &env);
     let view = sync_view(&ws, cx, &env, right.clone());
-
     press(&ws, cx, "cmp-sync-right");
+    let row = view.read_with(cx, |v, _| v.rows.iter().position(|(row, _)| row.rel == Path::new("newer.txt")).unwrap());
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click(("cmp-keep", row), cx);
+    });
+    settle(&ws, cx);
+    review(&ws, cx, &view);
+    let locked = env.work().join("newer.txt");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&locked).is_ok() {
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        eprintln!("skipped: running as root");
+        return;
+    }
     press(&ws, cx, "cmp-apply");
-    wait_state(&ws, cx, 0, TransferState::WaitingConflict);
-    assert_eq!(std::fs::read(right.join("newer.txt")).unwrap(), b"right", "nothing replaced before the answer");
-    assert!(find(cx, "replace").label().is_some(), "the conflict dialog asks");
+    let finished = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
+        ws.read_with(cx, |w, _| !w.transfers.is_empty() && w.transfers.iter().all(|t| t.state.is_final()))
+    };
+    settle_until(&ws, cx, "sync finished", |cx| finished(&ws, cx));
+    // Unlock before asserting, so a failure here cannot leave the file locked.
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (id, failed) = ws.read_with(cx, |w, _| (w.transfers[0].id.clone(), w.transfers[0].failed.clone()));
+    assert_eq!(failed, [locked]);
+    assert!(right.join("new.txt").exists(), "the other item of the sync was copied");
 
-    press(&ws, cx, "replace");
-    wait_state(&ws, cx, 0, TransferState::Completed);
-    assert_eq!(std::fs::read(right.join("newer.txt")).unwrap(), b"left side");
-    let trashed =
-        env.root.join("data/test-trash").read_dir().unwrap().map(|e| std::fs::read(e.unwrap().path()).unwrap()).collect::<Vec<_>>();
-    assert_eq!(trashed, [b"right".to_vec()], "the old copy went to the trash");
-    assert_eq!(find(cx, "cmp-sync-status").label(), Some("Queued 1 item(s) for copying. Compare again when the copies are done."));
-    assert_eq!(find(cx, "cmp-start").label(), Some("Compare again"));
+    ws.update_in(cx, |w, window, cx| w.retry_transfer(&id, window, cx));
+    settle_until(&ws, cx, "retry finished", |cx| ws.read_with(cx, |w, _| w.transfers.len() == 2) && finished(&ws, cx));
+    assert_eq!(std::fs::read(right.join("newer (from work).txt")).unwrap(), b"left side");
+    assert_eq!(std::fs::read(right.join("newer.txt")).unwrap(), b"right");
+}
 
-    compare(&ws, cx, &view);
-    let statuses = view.read_with(cx, |v, _| v.rows.iter().map(|(row, _)| row.status.clone()).collect::<Vec<_>>());
-    assert_eq!(statuses, [DiffStatus::Same], "the copy kept its time, so the sync converged");
+/// T-463: a finished extract closes its dialog; a failed one stays open and shows why.
+#[gpui_kit::test]
+fn t463_extract_closes_the_dialog_on_success_and_keeps_it_open_on_error(cx: &mut TestAppContext) {
+    let env = Env::new(&["broken.zip"]);
+    let photos = env.root.join("photos");
+    std::fs::create_dir(&photos).unwrap();
+    std::fs::write(photos.join("p.txt"), "p").unwrap();
+    let zip = env.work().join("photos.zip");
+    archive::create_archive(&[photos], &zip, ArchiveFormat::Zip, false, &CancelToken::new(), &|_| {}).unwrap();
+    std::fs::write(env.work().join("broken.zip"), "not a zip").unwrap();
+    let (ws, cx) = open(cx, &env);
+    let status_starts = |prefix: &'static str| {
+        let ws = ws.clone();
+        move |cx: &mut VisualTestContext| ws.read_with(cx, |w, _| w.status.as_ref().is_some_and(|s| s.starts_with(prefix)))
+    };
+
+    ws.update_in(cx, |w, window, cx| crate::ui::tools::open_extract_dialog(w, env.work().join("broken.zip"), window, cx));
+    let dialog = cx.update(|window, cx| window.focused(cx)).expect("the new dialog has the focus");
+    tab_to(cx, "arc-extract");
+    click(&ws, cx, "arc-extract");
+    settle_until(&ws, cx, "extract failed", status_starts("Extract failed: "));
+    assert!(dialog_open(cx), "a failed extract keeps its dialog open");
+    assert!(cx.update(|window, cx| dialog.contains_focused(window, cx)), "the dialog keeps the focus, so Escape still closes it");
+    assert!(cx.debug_bounds("arc-error").is_some(), "and shows the error");
+    cx.update(|window, cx| window.close_dialog(cx));
+    settle(&ws, cx);
+
+    ws.update_in(cx, |w, window, cx| crate::ui::tools::open_extract_dialog(w, zip, window, cx));
+    // Focused by Tab, as a keyboard user does: the focused button is gone while the job runs.
+    tab_to(cx, "arc-extract");
+    click(&ws, cx, "arc-extract");
+    settle_until(&ws, cx, "extracted", status_starts("Extracted:"));
+    assert!(env.work().join("photos/photos/p.txt").exists());
+    assert!(!dialog_open(cx), "a finished extract closes its dialog");
+}
+
+/// T-463: a finished Create Archive closes its dialog too.
+#[gpui_kit::test]
+fn t463_create_archive_closes_the_dialog_on_success(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    ws.update(cx, |w, _| w.tab_mut().select_only(&env.work().join("a.txt")));
+    ws.update_in(cx, crate::ui::tools::open_create_archive);
+    // Focused by Tab, as a keyboard user does: the focused button is gone while the job runs.
+    tab_to(cx, "arc-create");
+    click(&ws, cx, "arc-create");
+    settle_until(&ws, cx, "archive created", |cx| {
+        ws.read_with(cx, |w, _| w.status.as_ref().is_some_and(|s| s.starts_with("Archive created:")))
+    });
+    assert!(!dialog_open(cx), "a finished Create Archive closes its dialog");
+}
+
+/// T-463: the real entry points, a double-click on the archive and File > Extract Archive…, open a
+/// dialog that closes itself after a successful extract, clicked with the mouse (no Tab first).
+#[gpui_kit::test]
+fn t463_extract_opened_by_double_click_or_menu_closes_on_success(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let photos = env.root.join("photos");
+    std::fs::create_dir(&photos).unwrap();
+    std::fs::write(photos.join("p.txt"), "p").unwrap();
+    let zip = env.work().join("photos.zip");
+    archive::create_archive(&[photos], &zip, ArchiveFormat::Zip, false, &CancelToken::new(), &|_| {}).unwrap();
+    let (ws, cx) = open(cx, &env);
+    let extracted = |name: &'static str| {
+        let ws = ws.clone();
+        move |cx: &mut VisualTestContext| {
+            ws.read_with(cx, |w, _| w.status.as_ref().is_some_and(|s| s.starts_with("Extracted:") && s.ends_with(name)))
+        }
+    };
+
+    super::enter_scroll::double_click_row(&ws, cx, "photos.zip");
+    assert!(dialog_open(cx), "a double-click on an archive opens the Extract dialog");
+    // A real Button press never takes focus (gpui-component prevents it), so `click` matches the app here.
+    click(&ws, cx, "arc-extract");
+    settle_until(&ws, cx, "extracted after double-click", extracted("photos"));
+    assert!(!dialog_open(cx), "the dialog opened by a double-click closes after the extract");
+
+    ws.update_in(cx, |w, window, cx| {
+        w.tab_mut().select_only(&zip);
+        w.focus_browser(window, cx);
+    });
+    cx.update(|window, cx| window.dispatch_action(Box::new(crate::app::actions::ExtractArchive), cx));
+    settle(&ws, cx);
+    assert!(dialog_open(cx), "File > Extract Archive… opens the dialog");
+    click(&ws, cx, "arc-extract");
+    settle_until(&ws, cx, "extracted from the menu", extracted("photos 2"));
+    assert!(!dialog_open(cx), "the dialog opened from the menu closes after the extract");
+}
+
+/// T-463: stopping a job drops the focused Stop button; the dialog keeps the focus, so Escape works.
+#[gpui_kit::test]
+fn t463_a_stopped_create_archive_keeps_its_dialog_focused(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    // Sparse, so it takes no disk but long enough to compress for Stop to land mid-job.
+    std::fs::File::create(env.work().join("big.bin")).unwrap().set_len(8 << 30).unwrap();
+    let (ws, cx) = open(cx, &env);
+    ws.update(cx, |w, _| w.tab_mut().select_only(&env.work().join("big.bin")));
+    ws.update_in(cx, crate::ui::tools::open_create_archive);
+    let dialog = cx.update(|window, cx| window.focused(cx)).expect("the new dialog has the focus");
+    click(&ws, cx, "arc-create");
+    tab_to(cx, "arc-stop");
+    click(&ws, cx, "arc-stop");
+    settle_until(&ws, cx, "archive stopped", |cx| {
+        ws.read_with(cx, |w, _| w.status.as_ref().is_some_and(|s| s.as_ref() == "Create archive: cancelled"))
+    });
+    assert!(dialog_open(cx), "a stopped Create Archive keeps its dialog open");
+    assert!(cx.update(|window, cx| dialog.contains_focused(window, cx)), "the dialog keeps the focus, so Escape still closes it");
 }

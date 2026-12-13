@@ -2,6 +2,19 @@
 
 All notable changes to WayFold are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 1.3.0 - 2026-12-13
+
+### Added
+- **Two-way sync in Compare Folders.** Choose Left → right, Both ways or Left ← Right. The plan lists every copy before anything happens, and nothing is copied until you press Apply. Sync never replaces or deletes: when a file differs on both sides, Keep both saves the other side's version next to it as `Name (from <folder>).ext`. A rescan recognizes these saved versions and never copies them again, and an old saved version is never copied back into the folder it came from (shown as "Old saved copy"). Retry after a failed item keeps the reviewed names. Sync works with folders on this Mac or a mounted volume; a server folder shows as a failed transfer.
+- **Compare Folders: filters, details and hidden files.** The filters All, Can sync and Same show how many rows they hold; All is the default and comes back when you change the direction. Clicking a file name shows both versions, both paths and the saved version's name. Show hidden turns hidden files on or off; hidden files that are not shown are not synced, and the plan says how many were left out.
+
+### Changed
+- **Compare Folders: Quick and Exact.** The modes "Size + date" and "Checksum" are replaced. Quick (the default) treats files with the same size and date as the same without reading them; same-size files with another date are compared by content, so files whose date changed but whose content did not now show as the same. Exact compares the content of every same-size pair. Content is read side by side and stops at the first difference.
+- **Compare Folders starts right away.** Comparing begins as soon as the dialog opens; Compare again runs it once more.
+
+### Fixed
+- **Archive dialogs close when done.** After a successful extract or a new archive, the dialog now closes. When it fails or you press Stop, it stays open with the error and Escape still closes it. The status line now says "Extract failed: …" instead of "Extracted failed: …", and "Create archive failed: …" instead of "Archive created failed: …".
+
 ## 1.2.0 - 2026-12-11
 
 ### Added

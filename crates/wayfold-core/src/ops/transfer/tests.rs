@@ -6,7 +6,13 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 fn req(mode: TransferMode, sources: &[&Path], dest: &Path) -> TransferRequest {
-    TransferRequest { mode, sources: sources.iter().map(|p| p.to_path_buf()).collect(), dest_dir: dest.to_path_buf(), verify: Verify::Off }
+    TransferRequest {
+        mode,
+        sources: sources.iter().map(|p| p.to_path_buf()).collect(),
+        dest_dir: dest.to_path_buf(),
+        verify: Verify::Off,
+        names: None,
+    }
 }
 
 fn slow() -> Tuning {
@@ -1199,4 +1205,17 @@ fn t370_a_cross_volume_folder_move_whose_source_cannot_be_removed_records_nothin
     assert_eq!(final_state(&ev), TransferState::Failed, "{ev:?}");
     assert!(src.join("a").exists() && d.path().join("dir/a").exists(), "{ev:?}");
     assert!(undo_actions(&ev).is_empty(), "a move that left its source is not undoable: {ev:?}");
+}
+
+#[test]
+fn a_sync_copy_with_a_server_path_fails_without_starting() {
+    let d = tempfile::tempdir().unwrap();
+    let src = d.path().join("a.txt");
+    fs::write(&src, b"a").unwrap();
+    let dest = crate::fs::virtual_path("me@h:22", Path::new("/up"));
+    let r = TransferRequest { names: Some(vec!["a.txt".into()]), ..req(TransferMode::Copy, &[&src], &dest) };
+    let ev = drain(&start_transfer(r), |_, _| {});
+    assert_eq!(final_state(&ev), TransferState::Failed, "{ev:?}");
+    let why = "Sync works only with folders on this Mac or a mounted volume.";
+    assert_eq!(items(&ev).iter().map(|r| &r.outcome).collect::<Vec<_>>(), [&ItemOutcome::Failed(why.into())]);
 }

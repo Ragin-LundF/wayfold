@@ -145,23 +145,24 @@ pub fn field(label: &'static str, control: impl IntoElement) -> impl IntoElement
 }
 
 /// One option of a [`segmented`] control: element id, label, value.
-pub type Segment<T> = (&'static str, &'static str, T);
+pub type Segment<T, L = &'static str> = (&'static str, L, T);
 
 /// Segmented control (D-2): a bordered group of exclusive options on gpui-component's ButtonGroup.
 /// The active segment is a primary (filled) button with a bold label and a check icon, so the state never rests
 /// on color alone; ButtonGroup reports it to screen readers as the pressed (toggled) state, and each
 /// segment is a Tab stop with the house focus ring that Space activates (in a dialog, Return stays the
-/// dialog's confirm key).
-pub fn segmented<T: Copy + PartialEq + 'static>(
+/// dialog's confirm key). Labels may be built at render time, e.g. with a count.
+pub fn segmented<T: Copy + PartialEq + 'static, L: Clone + Into<SharedString>>(
     id: &'static str,
-    options: &[Segment<T>],
+    options: &[Segment<T, L>],
     active: T,
     disabled: impl Fn(T) -> bool,
     on_select: impl Fn(&T, &mut Window, &mut App) + 'static,
 ) -> ButtonGroup {
     let on_select = Rc::new(on_select);
     debug_assert_eq!(options.iter().filter(|o| o.2 == active).count(), 1, "segmented {id}: exactly one option must be active");
-    ButtonGroup::new(id).children(options.iter().map(|&(seg_id, label, value)| {
+    ButtonGroup::new(id).children(options.iter().map(|(seg_id, label, value)| {
+        let (seg_id, label, value) = (*seg_id, label.clone(), *value);
         let on_select = on_select.clone();
         let on = value == active;
         // Every segment reserves the check slot (invisible when off), so labels don't shift on toggle.
@@ -381,6 +382,7 @@ impl Workspace {
             permission_denied: false,
             sources: vec![],
             failed: vec![],
+            sync_names: None,
             verify: None,
             verify_override: None,
             started: std::time::Instant::now(),

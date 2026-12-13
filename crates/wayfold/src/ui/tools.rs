@@ -50,6 +50,7 @@ pub fn open_compare(w: &mut Workspace, window: &mut Window, cx: &mut Context<Wor
     let (left, right) = compared_folders(w);
     let workspace = cx.entity().downgrade();
     let view = cx.new(|cx| CompareView::new(left, right, workspace, window, cx));
+    view.update(cx, |v, cx| v.start(cx));
     #[cfg(test)]
     {
         w.dialog_view = Some(AnyView::from(view.clone()).downgrade());

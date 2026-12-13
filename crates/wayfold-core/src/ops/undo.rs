@@ -119,6 +119,7 @@ pub fn move_back_requests(items: &[MovedAcrossItem], verify: Verify) -> (Vec<Tra
                 sources: vec![item.to.clone()],
                 dest_dir: dir.to_path_buf(),
                 verify,
+                names: None,
             }),
         }
     }
@@ -262,6 +263,7 @@ mod tests {
             sources: vec![a.clone(), c.clone()],
             dest_dir: PathBuf::from("/one"),
             verify: Verify::Size,
+            names: None,
         };
         assert_eq!(requests, vec![expected]);
         assert_eq!(refused.len(), 1);

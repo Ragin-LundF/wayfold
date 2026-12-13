@@ -70,7 +70,7 @@ fn go_to(ws: &Entity<Workspace>, cx: &mut VisualTestContext, path: &std::path::P
     assert_eq!(location(ws, cx), path);
 }
 
-fn double_click_row(ws: &Entity<Workspace>, cx: &mut VisualTestContext, name: &str) {
+pub(super) fn double_click_row(ws: &Entity<Workspace>, cx: &mut VisualTestContext, name: &str) {
     cx.update(|window, cx| window.render_frame(cx));
     let selector: &'static str = Box::leak(format!("list-row-{name}").into_boxed_str());
     let position = cx.debug_bounds(selector).expect("row is drawn").center();

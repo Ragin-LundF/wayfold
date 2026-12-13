@@ -23,7 +23,7 @@ use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
 use gpui_kit::component::{Icon, Side, h_flex, v_flex};
-use gpui_kit::component::{Selectable as _, Sizable as _};
+use gpui_kit::component::{Selectable as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
@@ -750,7 +750,11 @@ fn click_entry(w: &mut Workspace, ix: usize, path: &Path, ev: &ClickEvent, windo
     } else if w.tab().view == ViewMode::Columns {
         w.refresh_visible(cx);
     }
-    w.focus_browser(window, cx);
+    // Opening an archive opens its Extract dialog: the list behind it must not take the dialog's
+    // focus, or the dialog no longer counts as topmost and never closes itself (T-463).
+    if !window.has_active_dialog(cx) {
+        w.focus_browser(window, cx);
+    }
     cx.notify();
 }
 
