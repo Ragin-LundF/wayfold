@@ -7,14 +7,19 @@
 //! own name (T-389), which the badge, the sidebar and the tab show instead of its host; the real
 //! `user@host:port` stays in their tooltip, and the connect sheets always name the real host.
 
+pub mod connect;
+pub mod delete;
+pub mod network;
+pub mod sftp_connect;
+
 use crate::app::actions::*;
-use crate::ui::browser::icon;
-use crate::ui::chrome::sidebar_item;
-use crate::ui::connect::{ServerStore, update_servers};
-use crate::ui::theme::{Palette, palette};
-use crate::ui::workspace::Workspace;
+use crate::ui::browser::{glyph_item, icon};
+use crate::ui::remote::connect::{ServerStore, update_servers};
+use crate::ui::shell::chrome::sidebar_item;
+use crate::ui::shell::theme::{Palette, palette};
+use crate::ui::shell::workspace::Workspace;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
@@ -24,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use wayfold_core::fs::{is_virtual, split_virtual, unregister_remote, virtual_path};
-use wayfold_core::servers;
+use wayfold_core::remote::servers;
 use wayfold_core::sftp::client::CONNECTION_LOST;
 
 /// R9: a connection without a listing for this long is closed.
@@ -69,6 +74,7 @@ refused_on_remote! {
     Share => NEEDS_DOWNLOAD,
     TogglePreview => NO_PREVIEW,
     TogglePreviewMode => NO_PREVIEW,
+    PinReference => NO_PREVIEW,
     EditTags => NO_TAGS,
     GetInfo => NO_INFO,
     ToggleAllSizes => NO_SIZES,
@@ -133,6 +139,10 @@ pub(crate) fn refusal(w: &Workspace, action: &dyn Action) -> Option<&'static str
     if w.preview_open && (action_any.is::<TogglePreview>() || action_any.is::<TogglePreviewMode>()) {
         return None;
     }
+    // Unpinning reads nothing.
+    if w.pin.is_some() && action_any.is::<PinReference>() {
+        return None;
+    }
     let remote = if action_any.is::<CompareFolders>() {
         // Checked first: finding the compared folders sorts the rows, too much for every frame.
         w.panes.iter().any(|p| is_remote(p.tab())) && {
@@ -189,7 +199,7 @@ pub(crate) fn opened(id: &str, known: Known, by: EntityId, cx: &mut App) {
 
 /// Every main window but `except` lists its folders of connection `id` again.
 fn reload_windows(id: &str, except: Option<EntityId>, cx: &mut App) {
-    for ws in crate::ui::windows::main_workspaces(cx).into_iter().filter(|ws| Some(ws.entity_id()) != except) {
+    for ws in crate::ui::shell::windows::main_workspaces(cx).into_iter().filter(|ws| Some(ws.entity_id()) != except) {
         ws.update(cx, |w, cx| w.reload_remote(id, cx));
     }
 }
@@ -233,7 +243,7 @@ fn idle_timer(id: String, cx: &mut App) -> Task<()> {
 
 fn transfer_runs_on(id: &str, cx: &App) -> bool {
     let on_id = |p: &PathBuf| split_virtual(p).is_some_and(|(on, _)| on == id);
-    crate::ui::windows::main_workspaces(cx)
+    crate::ui::shell::windows::main_workspaces(cx)
         .iter()
         .any(|ws| ws.read(cx).transfers.iter().any(|t| !t.state.is_final() && t.sources.iter().chain([&t.dest]).any(on_id)))
 }
@@ -364,7 +374,7 @@ pub(crate) fn badge(id: impl Into<ElementId>, location: &Path, p: &Palette, cx: 
 
 /// The sidebar rows of the open connections: a click opens its start folder, the menu renames
 /// the server or disconnects.
-pub(crate) fn sidebar_items(location: &Path, p: &Palette, cx: &mut Context<Workspace>) -> Vec<AnyElement> {
+pub(crate) fn sidebar_items(location: &Path, row_h: Pixels, p: &Palette, cx: &mut Context<Workspace>) -> Vec<AnyElement> {
     let Some(connections) = cx.try_global::<Connections>() else { return Vec::new() };
     let ids: Vec<String> = connections.open.keys().cloned().collect();
     let shown = split_virtual(location).map(|(id, _)| id);
@@ -376,7 +386,7 @@ pub(crate) fn sidebar_items(location: &Path, p: &Palette, cx: &mut Context<Works
             let home = virtual_path(&id, &home);
             let selector = format!("sftp-{id}");
             let ws = cx.entity().downgrade();
-            let row = sidebar_item(selector.clone().into(), icon("server"), label, shown.as_deref() == Some(id.as_str()), p);
+            let row = sidebar_item(selector.clone().into(), icon("server"), label, shown.as_deref() == Some(id.as_str()), row_h, p);
             with_real_host(row, &id)
                 .test_support()
                 .debug_selector(move || selector.clone())
@@ -386,10 +396,10 @@ pub(crate) fn sidebar_items(location: &Path, p: &Palette, cx: &mut Context<Works
                 }))
                 .context_menu(move |menu, _, _| {
                     let (id, ws, address, name) = (id.clone(), ws.clone(), address.clone(), name.clone());
-                    menu.item(PopupMenuItem::new("Rename…").on_click(move |_, window, cx| {
+                    menu.item(glyph_item("Rename…", "pencil").on_click(move |_, window, cx| {
                         let _ = ws.update(cx, |w, cx| w.rename_server(address.clone(), name.clone(), window, cx));
                     }))
-                    .item(PopupMenuItem::new("Disconnect").on_click(move |_, _, cx| disconnect(id.clone(), cx)))
+                    .item(glyph_item("Disconnect", "unplug").on_click(move |_, _, cx| disconnect(id.clone(), cx)))
                 })
                 .into_any_element()
         })

@@ -1,10 +1,17 @@
 //! Tools dialogs: shared segmented mode control (T-210) and aligned result tables (T-207).
 
-use super::duplicates::click;
+mod checksum;
+pub(super) mod disk_usage_inline;
+pub(super) mod duplicates;
+mod overview;
+
+use super::harness;
+
 use super::harness::{Env, dialog_open, menu_item, open, redraws_over_frames, settle, settle_until};
-use crate::ui::tools_compare::CompareView;
-use crate::ui::tools_diskusage::DiskUsageView;
-use crate::ui::workspace::Workspace;
+use crate::ui::shell::workspace::Workspace;
+use crate::ui::tools::compare::CompareView;
+use crate::ui::tools::diskusage::DiskUsageView;
+use duplicates::click;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
 use gpui_kit::{
@@ -14,8 +21,8 @@ use gpui_kit::{
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 use wayfold_core::archive::{self, ArchiveFormat};
-use wayfold_core::compare::{CompareMode, DiffStatus, Direction};
 use wayfold_core::pool::CancelToken;
+use wayfold_core::tools::compare::{CompareMode, DiffStatus, Direction};
 
 /// A name long enough to overflow the flexible column at any dialog width.
 const LONG_NAME: &str = "a-very-long-file-name-that-would-push-the-other-columns-out-of-line-if-it-could.txt";
@@ -51,10 +58,16 @@ fn compare_view(ws: &Entity<Workspace>, cx: &mut VisualTestContext, env: &Env) -
     cx.update(|window, cx| cx.new(|cx| CompareView::new(left, right, workspace, window, cx)))
 }
 
+/// Disk usage of `work/`, shown in the main area (TH-25), after its scan.
 fn disk_usage_view(ws: &Entity<Workspace>, cx: &mut VisualTestContext, env: &Env) -> Entity<DiskUsageView> {
-    let view = cx.update(|_, cx| cx.new(|cx| DiskUsageView::new(env.work(), ws.downgrade(), cx)));
+    ws.update_in(cx, |w, window, cx| crate::ui::tools::open_disk_usage_at(w, env.work(), window, cx));
+    let view = ws.read_with(cx, |w, _| w.disk_usage.clone()).expect("disk usage shows");
     settle_until(ws, cx, "disk usage scan", |cx| view.read_with(cx, |v, _| !v.running));
     view
+}
+
+fn disk_usage_shown(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+    ws.read_with(cx, |w, _| w.disk_usage_shown)
 }
 
 /// Asserts the active segment shows (and reports) the pressed state and the other does not.
@@ -86,7 +99,6 @@ fn disk_usage_size_mode_switches_by_click_and_keyboard(cx: &mut TestAppContext) 
     let env = Env::new(&["a.txt"]);
     let (ws, cx) = open(cx, &env);
     let view = disk_usage_view(&ws, cx, &env);
-    show(cx, &view, 900.);
     assert_active_segment(cx, "du-alloc", "du-logical");
 
     tab_to(cx, "du-logical");
@@ -139,12 +151,11 @@ fn compare_table_columns_line_up_with_short_and_long_names(cx: &mut TestAppConte
 fn disk_usage_table_columns_line_up_with_short_and_long_names(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt", LONG_NAME]);
     let (ws, cx) = open(cx, &env);
-    let view = disk_usage_view(&ws, cx, &env);
+    disk_usage_view(&ws, cx, &env);
 
-    for width in [900., 640.] {
-        show(cx, &view, width);
+    for width in [1200., 760.] {
+        cx.simulate_resize(gpui_kit::size(px(width), px(800.)));
         assert_rows_aligned(cx, &[("du-h-name", "du-name"), ("du-h-items", "du-items")], 2);
-        cx.update(|window, cx| window.close_dialog(cx));
     }
 }
 
@@ -177,11 +188,9 @@ fn t386_the_scan_bars_move_without_redrawing_their_panels(cx: &mut TestAppContex
         v.running = true;
         cx.notify();
     });
-    show(cx, &disk_usage, 760.);
     assert_eq!(find(cx, "du-progress").role(), Some(Role::ProgressIndicator));
     redraws_over_frames(&disk_usage, cx, 2);
     assert_eq!(redraws_over_frames(&disk_usage, cx, 10), 0, "the disk usage bar moves in the scene");
-    cx.update(|window, cx| window.close_dialog(cx));
 
     let compare = compare_view(&ws, cx, &env);
     show(cx, &compare, 980.);
@@ -207,7 +216,7 @@ fn opening_an_archive_shows_the_extract_dialog(cx: &mut TestAppContext) {
 }
 
 /// Right-clicks the disk usage row whose name is `name` and clicks `label` in its menu.
-fn du_row_menu(ws: &Entity<Workspace>, view: &Entity<DiskUsageView>, cx: &mut VisualTestContext, name: &str, label: &str) {
+pub(super) fn du_row_menu(ws: &Entity<Workspace>, view: &Entity<DiskUsageView>, cx: &mut VisualTestContext, name: &str, label: &str) {
     let ix = view.read_with(cx, |v, _| v.child_index(name)).unwrap_or_else(|| panic!("{name} is a row"));
     cx.update(|window, cx| window.render_frame(cx));
     let selector: &'static str = Box::leak(format!("du-name-{ix}").into_boxed_str());
@@ -230,7 +239,6 @@ fn disk_usage_moves_a_row_to_the_trash_and_shrinks_the_totals(cx: &mut TestAppCo
     let env = Env::new(&["a.txt", "b.txt"]);
     let (ws, cx) = open(cx, &env);
     let view = disk_usage_view(&ws, cx, &env);
-    show(cx, &view, 900.);
     let before = view.read_with(cx, |v, _| v.totals());
 
     du_row_menu(&ws, &view, cx, "a.txt", "Move to Trash");
@@ -243,7 +251,7 @@ fn disk_usage_moves_a_row_to_the_trash_and_shrinks_the_totals(cx: &mut TestAppCo
     assert!(after.1 < before.1 || before.1 == 0, "allocated total did not shrink: {before:?} -> {after:?}");
     assert!(view.read_with(cx, |v, _| v.child_index("b.txt").is_some()), "the other row stays");
     assert_eq!(ws.read_with(cx, |w, _| w.undo_stack.len()), 1, "the trash is undoable in the browser");
-    assert!(dialog_open(cx), "the dialog stays open for the next item");
+    assert!(disk_usage_shown(&ws, cx), "disk usage stays for the next item");
 }
 
 /// A volume without a Trash: the row is deleted after the confirmation and the totals shrink.
@@ -253,19 +261,18 @@ fn disk_usage_deletes_a_row_on_a_volume_without_a_trash(cx: &mut TestAppContext)
     wayfold_core::ops::test_no_trash(true);
     let (ws, cx) = open(cx, &env);
     let view = disk_usage_view(&ws, cx, &env);
-    show(cx, &view, 900.);
     let before = view.read_with(cx, |v, _| v.totals());
 
     du_row_menu(&ws, &view, cx, "a.txt", "Move to Trash");
     settle_until(&ws, cx, "the delete dialog", |cx| cx.update(|window, _| window.try_find("delete-confirm").is_some()));
     assert!(env.work().join("a.txt").exists(), "nothing goes before the confirmation");
-    super::trash::confirm_delete(&ws, cx);
+    crate::ui_tests::fileops::trash::confirm_delete(&ws, cx);
     settle_until(&ws, cx, "row removed", |cx| view.read_with(cx, |v, _| v.child_index("a.txt").is_none()));
 
     assert!(!env.work().join("a.txt").exists());
     assert_eq!(view.read_with(cx, |v, _| v.totals()).2, before.2 - 1, "item count");
     assert!(view.read_with(cx, |v, _| v.trash_error.is_none()), "no error shown");
-    assert!(dialog_open(cx), "Disk Usage stays open");
+    assert!(disk_usage_shown(&ws, cx), "disk usage stays");
 }
 
 #[gpui_kit::test]
@@ -276,11 +283,10 @@ fn disk_usage_shows_a_folder_in_the_browser(cx: &mut TestAppContext) {
     std::fs::write(sub.join("f.bin"), b"xyz").unwrap();
     let (ws, cx) = open(cx, &env);
     let view = disk_usage_view(&ws, cx, &env);
-    show(cx, &view, 900.);
 
     du_row_menu(&ws, &view, cx, "big", "Show in Browser");
 
-    assert!(!dialog_open(cx), "the dialog closes");
+    assert!(!disk_usage_shown(&ws, cx), "back in the browser");
     assert_eq!(ws.read_with(cx, |w, _| w.tab().location.clone()), sub);
 }
 
@@ -537,7 +543,7 @@ fn t463_extract_opened_by_double_click_or_menu_closes_on_success(cx: &mut TestAp
         }
     };
 
-    super::enter_scroll::double_click_row(&ws, cx, "photos.zip");
+    crate::ui_tests::browser::enter_scroll::double_click_row(&ws, cx, "photos.zip");
     assert!(dialog_open(cx), "a double-click on an archive opens the Extract dialog");
     // A real Button press never takes focus (gpui-component prevents it), so `click` matches the app here.
     click(&ws, cx, "arc-extract");

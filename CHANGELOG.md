@@ -2,6 +2,38 @@
 
 All notable changes to WayFold are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 1.4.0 - 2026-12-15
+
+### Added
+- **Six themes and highlight colors.** Settings › Appearance offers Glacier, Linen and Jade (light) and Ink, Dusk and Graphite (dark), each with its own highlight color, or pick Theme default, System, Blue, Purple, Pink, Red, Orange, Yellow, Green, Graphite or Teal. The theme applies to every window, menu and dialog. Toggle Light/Dark Theme switches to the last theme you used in the other family. After the update, a light setup starts in Glacier and a dark one in Ink. Reset appearance puts back only the look (theme, highlight color, compact rows, artwork, your own background image and its strength, contrast, text and terminal size).
+- **Window artwork and your own background.** Each theme paints folded artwork behind the title bar, sidebar and footer; Background artwork turns it off. Choose Image… sets one of your own pictures as the background instead; Theme color over the image (60, 80 or 90 %) sets how strongly the theme covers it, and WayFold raises it a little where needed so text stays readable on any picture. The picture is copied into WayFold's data folder, so moving or deleting the original changes nothing.
+- **Increase contrast and Reduce transparency.** Increase contrast in Settings makes panels opaque, separators stronger and secondary text darker. WayFold also follows macOS Increase Contrast, Reduce Transparency (flat window, no artwork) and Reduce Motion, without changing your settings.
+- **Three modes: Glide, Frame and Stack.** Pick a mode in the title bar, the View menu, the command palette or with ⌃⌘1 / ⌃⌘2 / ⌃⌘3. A mode change keeps your tabs, folders, selection, terminal and transfers, and the mode is kept after a restart.
+  - **Glide** browses with the inspector beside the folder: preview, a filmstrip of the folder's images (hover peeks, click selects), name, kind and size, tags and details.
+  - **Frame** compares files: Pin reference keeps one file in view while you step through others, side by side with labels. For two images, Slide shows them in one view with a wipe divider you drag or move with ← and → (Escape returns to the pair). A renamed reference is still found; a deleted one shows "Reference missing" with Unpin. The pin is not kept after a restart.
+  - **Stack** shows the shelf in the inspector: the last three items as prints, the list of sources (click reveals, × removes, missing items are marked), Add selection and drag-in. "Copy to <folder>…" opens a review sheet first with the destination, the number of items, missing items that will be skipped and names that already exist; Return copies, Move moves, Escape cancels. The shelf keeps its items afterwards. In List view, folders show as pockets with their item count and up to two pictures from inside (local volumes only).
+- **Folders and Files groups.** List and icon views show "Folders" and "Files" headings with counts; click a heading to fold the group. Group by Kind replaces them, and Settings › Browser or the view options turn them off.
+- **Thumbnails in the list.** Image rows show a small picture, and PDFs and other documents show their first page through Quick Look. Thumbnails are made only for the rows you see and never for network folders. Compact rows (Settings › Appearance) brings back the shorter rows without thumbnails; it is on if you used WayFold before.
+- **Disk usage in the window.** Disk usage now opens in the main area instead of a dialog, with a capacity meter, tiles and the largest items; "Browse files" or Escape returns to your folders exactly as you left them, and opening it again shows the last scan. When started from a folder, WayFold asks whether to analyze that folder or the whole disk. The new Disk usage card in the sidebar shows the free space of the active pane's volume and opens it.
+- **Shortcut hints on request.** The key hints that appear while you hold ⌘ are now off by default; turn them on with "Show shortcut hints while holding ⌘" in Settings › General.
+- **Checkmarks in the View menu.** The View menu now shows a checkmark next to what is on in the active window: the view, the mode, the sort order, columns, hidden files, the sidebar, split view, the inspector, the terminal and the queue.
+
+### Changed
+- **New look for the whole window.** A new title bar holds the sidebar and split buttons, the WayFold mark, the mode picker and the saved workspaces, the ⌘K field, the inspector and Appearance buttons, and a ⋯ More menu with Refresh. Back and Forward moved into each pane's path row, next to the breadcrumb and the edit-path and view-option buttons; the view switcher and the filter button sit right of the tabs, and the active tab is underlined.
+- **New footer.** The key bar is replaced by a footer with New folder, Rename and Tags on the left, the status text and the clipboard and activity chips in the middle, and Commands and Terminal on the right. On a narrow window the labels give way to icons.
+- **Sidebar.** Overview and Home are at the top, sections keep their order, folding and menus, and the shelf and activity card stay at the bottom in every mode. The sidebar starts at a width that fits the window; a width you dragged is kept.
+- **Rows, selection bar and split strip.** Rows are taller with illustrated folder and page icons (PDF and ZIP labels), a softer selection and a clear focus ring when you use the keyboard. The selection bar and the strip between split panes show icons only; their names appear as tooltips and stay available to VoiceOver.
+- **Dialogs and Settings.** All dialogs, menus, the terminal, the transfer queue, Overview and search results use the new look. The Settings window is roomier and adapts to short screens.
+- **Icon view.** ↑ and ↓ move to the item above or below, also across the Folders and Files groups. Group headings and tile rows are more compact, thumbnails keep their shape inside the tile, and long names wrap to two lines with an ellipsis. Large folders with everything selected scroll and drag without slowing down.
+- **Internal restructure.** The source code is sorted into feature folders, described in ARCHITECTURE.md. Nothing changes in how the app works.
+
+### Fixed
+- **Moving to an SMB NAS.** Copying or moving a folder onto an SMB or WebDAV share could fail at the end because the share cannot flush a folder to disk. WayFold now finishes such transfers; on a local disk the folder is still flushed.
+- **Increase contrast did not apply.** Turning on macOS Increase Contrast or Reduce Transparency while WayFold was in the background had no effect until you switched windows. WayFold now notices the change right away.
+- **Readable text on every theme.** Secondary text in the sidebar, highlight colors, tag dots and Git badges now keep enough contrast on all six themes, also over the artwork and a custom background.
+- **Narrow windows.** The footer, the list columns (Name shrinks before Size hides) and the Settings window no longer overlap or cut off text on small windows.
+- **Dragging from the second pane.** A quick drag from the pane you were not working in could move only the item under the pointer instead of your selection. WayFold now always moves the selection of the pane you drag from.
+
 ## 1.3.0 - 2026-12-13
 
 ### Added

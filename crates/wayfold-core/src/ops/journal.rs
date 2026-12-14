@@ -4,7 +4,7 @@
 //! operation provably owns and never replays a deletion.
 
 use super::{exists, next_id, rename_excl};
-use crate::storage::{data_dir, path_bytes, write_atomic};
+use crate::store::storage::{data_dir, path_bytes, write_atomic};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};

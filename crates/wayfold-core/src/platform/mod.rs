@@ -2,6 +2,7 @@
 //! External programs are started with argument vectors, never through a shell.
 
 mod accent;
+mod accessibility;
 pub mod admin;
 pub mod app_icon;
 pub mod bonjour;
@@ -19,12 +20,16 @@ pub mod share;
 pub mod spotlight;
 
 pub use accent::accent_color;
+pub use accessibility::{AccessibilityFlags, accessibility_flags, observe_accessibility_flags};
 pub use file_viewer::{app_for_bundle_id, file_viewer, own_bundle_id, set_file_viewer};
-pub use image_io::{DecodedImage, decode_image, decode_image_data};
+#[cfg(test)]
+pub(crate) use image_io::tests::png_header;
+pub use image_io::{DecodedImage, TOO_LARGE, decode_image, decode_image_covering, decode_image_data};
 pub use media::{MediaAsset, MediaPlayerView};
+pub use objc2::MainThreadMarker;
 pub use pdf::{PdfDocument, PdfView};
 pub(crate) use quicklook::wait_or_kill;
-pub use quicklook::{close_quick_look, quick_look, quick_look_thumbnail};
+pub use quicklook::{close_quick_look, document_thumbnail, quick_look, quick_look_thumbnail};
 pub use scene::{MAX_MODEL_BYTES, ModelScene, ModelView};
 
 use objc2::rc::autoreleasepool;

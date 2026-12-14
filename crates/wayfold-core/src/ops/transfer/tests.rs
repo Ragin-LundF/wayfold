@@ -587,7 +587,7 @@ fn fw23_verified_move_removes_source_and_writes_journal_entry() {
     assert!(!dir.exists());
     assert_eq!(fs::read(d.path().join("dir/f")).unwrap().len(), 50_000);
 
-    let journal = fs::read_to_string(crate::storage::data_dir().join("journal.jsonl")).unwrap();
+    let journal = fs::read_to_string(crate::store::storage::data_dir().join("journal.jsonl")).unwrap();
     let records: Vec<serde_json::Value> = journal.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
     let intent = records
         .iter()
@@ -771,7 +771,7 @@ fn fw27_copy_merge_keeps_both_sides_and_clashing_files_follow_the_answer() {
     assert_eq!(fs::read(dst.join("skip")).unwrap(), b"old");
     assert_eq!(fs::read(dst.join("replace")).unwrap(), b"new");
     assert_eq!(fs::read(dst.join("sub/clash 2")).unwrap(), b"new");
-    let trash = crate::storage::data_dir().join("test-trash");
+    let trash = crate::store::storage::data_dir().join("test-trash");
     assert!(
         fs::read_dir(trash).unwrap().any(|e| fs::read(e.unwrap().path()).is_ok_and(|b| b == replaced.as_bytes())),
         "replaced file is in the trash"
@@ -1218,4 +1218,25 @@ fn a_sync_copy_with_a_server_path_fails_without_starting() {
     assert_eq!(final_state(&ev), TransferState::Failed, "{ev:?}");
     let why = "Sync works only with folders on this Mac or a mounted volume.";
     assert_eq!(items(&ev).iter().map(|r| &r.outcome).collect::<Vec<_>>(), [&ItemOutcome::Failed(why.into())]);
+}
+
+#[test]
+fn folder_sync_unsupported_is_told_apart_from_real_errors() {
+    let unsupported = |code| super::worker::sync_unsupported(&std::io::Error::from_raw_os_error(code));
+    for code in [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EINVAL] {
+        assert!(unsupported(code), "{code}");
+    }
+    for code in [libc::EIO, libc::ENOSPC, libc::EDQUOT, libc::EACCES, libc::ENOENT] {
+        assert!(!unsupported(code), "{code}");
+    }
+    assert!(!super::worker::sync_unsupported(&std::io::Error::other("no os code")));
+}
+
+#[test]
+fn a_failed_folder_sync_is_skipped_only_on_a_network_volume() {
+    let skippable = |code, flags| super::worker::folder_sync_skippable(&std::io::Error::from_raw_os_error(code), flags);
+    let local = libc::MNT_LOCAL as u32;
+    assert!(skippable(libc::ENOTSUP, 0), "network volume without folder sync");
+    assert!(!skippable(libc::ENOTSUP, local), "a local volume never skips");
+    assert!(!skippable(libc::EIO, 0), "a real error on a network volume still fails");
 }

@@ -12,12 +12,12 @@
 #   1. builds the release binary and scripts/screenshot-tool.swift (into target/screenshots/);
 #   2. creates a demo tree under target/screenshot-demo.noindex/ (home with projects, photos, documents,
 #      fake volumes and a fake NAS share, a neutral zsh config, demo.json for the sidebar);
-#   3. per scene: writes a fresh data dir (settings.json, session.json, prefs.json), starts the app
+#   3. per scene: writes a fresh data dir (settings.json, session.json, prefs.json, shelf.json), starts the app
 #      with WAYFOLD_DEMO (demo mode, see crates/wayfold/src/demo.rs) and WAYFOLD_DATA_DIR, waits for
 #      the first frame, captures the window with `screencapture -l<window id>` and quits the app.
 #
 # Adding a screenshot: write a `scene_<name>` function below (dashes in the name become
-# underscores) and add the name to SCENES. A scene calls write_settings / write_session /
+# underscores) and add the name to SCENES. A scene calls write_settings / write_session / write_shelf /
 # write_prefs and may set OPEN to actions run after start, e.g. OPEN="wayfold::OpenSettings".
 #
 # Needs: macOS with Xcode command line tools (swiftc), a display of at least 1200x800 points
@@ -30,7 +30,7 @@ root="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$root"
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH" # rustup proxy, so rust-toolchain.toml applies
 
-SCENES="main-dark main-light split-terminal preview settings network"
+SCENES="main-dark main-light split-terminal preview frame stack settings network"
 demo="$root/target/screenshot-demo.noindex"
 work="$root/target/screenshots"
 out="$root/docs/screenshots"
@@ -163,6 +163,8 @@ Designing Data-Intensive Applications"
   tag "home/Pictures/Lisbon 2026/Alfama panorama.jpg" Yellow 5
   photo "home/Pictures/Wallpapers/Dunes.jpg" 52 202607020900
   photo "home/Pictures/Wallpapers/Fjord.jpg" 53 202607020901
+  photo "home/Pictures/Postcard Belem.jpg" 54 202611031015
+  photo "home/Pictures/Tram 28 print.jpg" 55 202611031020
   file "home/Movies/Lisbon trip.mov" 640m 202611021930
   file "home/Music/Playlists/Focus.m3u" - 202609111200 "#EXTM3U"
 
@@ -241,10 +243,11 @@ Small JSON API for the photo archive."
 
 # ----- data dir writers (used by scenes) ---------------------------------------------------
 
-# settings.json; extra JSON members, e.g. '"light_theme": true'. Missing members use defaults.
+# settings.json; extra JSON members, e.g. '"mode": "stack"'. Missing members use defaults.
+# The theme is Ink (dark) unless THEME names another, e.g. THEME=glacier; background artwork is on.
 write_settings() {
-  printf '{ "start": "last_session", "show_network_devices": true, "show_recent_folders": true%s }\n' \
-    "${1:+, $1}" >"$demo/data/settings.json"
+  printf '{ "start": "last_session", "theme": "%s", "background_art": true, "show_network_devices": true, "show_recent_folders": true%s }\n' \
+    "${THEME:-ink}" "${1:+, $1}" >"$demo/data/settings.json"
 }
 
 # tab <path in demo> [List|Icons|Columns]
@@ -283,40 +286,62 @@ write_prefs() {
     "${1:-320}" >"$demo/data/prefs.json"
 }
 
+# write_shelf <path in demo> ...: the shelf, oldest first (Stack shows the last three as prints).
+write_shelf() {
+  printf '{ "paths": [%s] }\n' "$(json_paths "$@")" >"$demo/data/shelf.json"
+}
+
 # ----- scenes ------------------------------------------------------------------------------
 
 scene_main_dark() {
-  write_settings '"light_theme": false'
+  write_settings
   write_session 0 "$(pane 1 "$(tab home/Projects)" "$(tab home/Documents)")"
   write_prefs
 }
 
 scene_main_light() {
-  scene_main_dark
-  write_settings '"light_theme": true'
+  THEME=glacier scene_main_dark
 }
 
 scene_split_terminal() {
-  write_settings '"light_theme": false'
+  write_settings
   write_session 0 "$(pane 0 "$(tab home/Projects/wayfold-site)")" "$(pane 0 "$(tab home/Downloads)")"
   write_prefs
   OPEN="wayfold::ToggleTerminal"
 }
 
 scene_preview() {
-  write_settings '"light_theme": false'
+  write_settings
   write_session 0 "$(pane 0 "$(tab "home/Pictures/Lisbon 2026" Icons)")"
   write_prefs 380
   OPEN="wayfold::SelectFirst,wayfold::TogglePreview"
 }
 
+# Frame: the first photo pinned as the reference, the next one beside it.
+scene_frame() {
+  write_settings
+  write_session 0 "$(pane 0 "$(tab "home/Pictures/Lisbon 2026")")"
+  write_prefs
+  OPEN="wayfold::SelectFirst,wayfold::PinReference,wayfold::SelectNext"
+}
+
+# Stack: a filled shelf in the inspector, the folders of Pictures as pockets.
+scene_stack() {
+  write_settings
+  write_session 0 "$(pane 0 "$(tab home/Pictures)")"
+  write_prefs
+  write_shelf "home/Documents/Invoices/Invoice-2026-0412.pdf" "home/Projects/brand-refresh/palette.md" \
+    "home/Desktop/Moodboard.jpg" "home/Projects/brand-refresh/Logo final v3.jpg" "home/Pictures/Lisbon 2026/Alfama panorama.jpg"
+  OPEN="wayfold::ModeStack"
+}
+
 scene_settings() {
   scene_main_dark
-  OPEN="wayfold::OpenSettings"
+  OPEN="demo::SettingsOnAppearance,wayfold::OpenSettings"
 }
 
 scene_network() {
-  write_settings '"light_theme": false, "sidebar_collapsed": ["favorites", "recent", "tags"]'
+  write_settings '"sidebar_collapsed": ["favorites", "recent", "tags"]'
   write_session 0 "$(pane 0 "$(tab volumes/Media)")"
   write_prefs
 }

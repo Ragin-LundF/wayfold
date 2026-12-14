@@ -27,7 +27,8 @@ raw-window-handle = "0.6"
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
-# PNG fixtures (song covers, T-253); GPUI builds this codec anyway.
-image = { version = "0.25", default-features = false, features = ["png"] }
+# PNG fixtures (song covers, T-253), GPUI builds this codec anyway; JPEG for the artwork contrast test (wayfold-core
+# builds it).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # T-247 footprint measurement (proc_pid_rusage).
 libc.workspace = true

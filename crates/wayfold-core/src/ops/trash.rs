@@ -32,7 +32,7 @@ pub(crate) fn move_to_trash(path: &Path) -> io::Result<PathBuf> {
 
 /// Core tests always redirect, even without the seam set.
 fn test_trash_dir(seam: Option<PathBuf>, core_test: bool) -> Option<PathBuf> {
-    seam.or_else(|| core_test.then(|| crate::storage::data_dir().join("test-trash")))
+    seam.or_else(|| core_test.then(|| crate::store::storage::data_dir().join("test-trash")))
 }
 
 fn move_into(path: &Path, dir: &Path) -> io::Result<PathBuf> {

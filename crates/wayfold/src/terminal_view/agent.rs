@@ -1,5 +1,5 @@
 //! Agent awareness in the terminal panel (spec 08 T5, design "T4 design"): polls each session for
-//! a coding agent, and renders the status row, the tab badges and the key-bar badge.
+//! a coding agent, and renders the status row, the tab badges and the footer badge.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use super::{TerminalPanel, TerminalPanelEvent, TerminalTab};
 use crate::app::settings_model::Settings;
 use crate::ui::browser::{SpinningIcon, icon};
-use crate::ui::theme::{NARROW_W, Palette, STATUS_H, palette};
+use crate::ui::shell::theme::{NARROW_W, Palette, STATUS_H, palette};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -172,7 +172,7 @@ pub(crate) fn session_label(number: usize, state: Option<&AgentState>, now: Inst
     }
 }
 
-/// The hidden panel's hint on the key-bar Terminal key and the activity card's agent line: the most
+/// The hidden panel's hint on the footer Terminal button and the activity card's agent line: the most
 /// urgent session's state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StatusBadge {
@@ -380,7 +380,7 @@ impl TerminalPanel {
         self.tabs.iter().filter_map(|tab| Some((tab.id, tab.agent_session.clone()?))).collect()
     }
 
-    /// Tells the Workspace when the key-bar badge changes; it shows it while the panel is hidden.
+    /// Tells the Workspace when the footer badge changes; it shows it while the panel is hidden.
     pub(super) fn update_status_badge(&mut self, cx: &mut Context<Self>) {
         let badge = status_badge(self.tabs.iter().filter_map(|tab| tab.agent.state()), cx.background_executor().now());
         if badge != self.status_badge {
@@ -442,7 +442,7 @@ impl TerminalPanel {
             .min_h(px(STATUS_H - 8.))
             .gap_2()
             .child(state_dot(tone, row.look.spinning))
-            .when(name, |line| line.child(div().flex_none().font_weight(FontWeight::BOLD).child(row.name)))
+            .when(name, |line| line.child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(row.name)))
             .children(task)
             .child(div().flex_1())
             .child(changes)
@@ -461,8 +461,8 @@ impl TerminalPanel {
                 .px_3()
                 .py_1()
                 .gap_1()
-                .rounded_lg()
-                .bg(p.panel)
+                .rounded(px(10.))
+                .bg(p.paper)
                 .border_1()
                 .border_color(p.line)
                 .shadow_sm()

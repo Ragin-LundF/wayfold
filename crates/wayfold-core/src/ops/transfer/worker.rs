@@ -776,20 +776,47 @@ fn trash_replaced(target: &Path, replace: Option<FileIdentity>) -> io::Result<Op
 }
 
 fn same_content(a: &Path, b: &Path, cancel: &crate::pool::CancelToken) -> bool {
-    match (crate::compare::hash_file(a, cancel), crate::compare::hash_file(b, cancel)) {
+    match (crate::tools::compare::hash_file(a, cancel), crate::tools::compare::hash_file(b, cancel)) {
         (Ok(x), Ok(y)) => x == y,
         _ => false,
     }
 }
 
-/// Makes a folder's rename durable (macOS `fsync` does not flush the drive cache).
+/// Makes a folder's rename durable: `F_FULLFSYNC` also flushes the drive cache, a plain `fsync` is the fallback
+/// where that is refused. A network volume that cannot sync a folder at all (SMB, WebDAV) gets best effort, as each
+/// copied file was already synced; a local volume never skips the sync.
 fn sync_dir(dir: &Path) -> io::Result<()> {
     let f = File::open(dir)?;
+    let fd = f.as_raw_fd();
     // SAFETY: valid open descriptor owned by `f`.
-    if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_FULLFSYNC) } == 0 {
+    if unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) } == 0 {
         return Ok(());
     }
-    f.sync_all()
+    // SAFETY: as above. `File::sync_all` would be `F_FULLFSYNC` again on macOS.
+    if unsafe { libc::fsync(fd) } == 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    // SAFETY: fstatfs fills the zeroed struct for the valid descriptor.
+    let mut s: libc::statfs = unsafe { std::mem::zeroed() };
+    let volume_flags = if unsafe { libc::fstatfs(fd, &mut s) } == 0 { s.f_flags } else { libc::MNT_LOCAL as u32 };
+    if folder_sync_skippable(&e, volume_flags) {
+        tracing::debug!("folder sync not supported on {}: {e}", dir.display());
+        return Ok(());
+    }
+    Err(e)
+}
+
+/// True when a failed folder sync may be skipped: the volume is not local (`statfs` `f_flags`) and does not
+/// support syncing.
+pub(super) fn folder_sync_skippable(e: &io::Error, volume_flags: u32) -> bool {
+    volume_flags & libc::MNT_LOCAL as u32 == 0 && sync_unsupported(e)
+}
+
+/// True when the volume does not support syncing (smbfs answers `ENOTSUP`), as opposed to a real
+/// I/O error such as `EIO` or `ENOSPC`.
+pub(super) fn sync_unsupported(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL))
 }
 
 /// Clears `uchg`/`uappnd` on `path`; returns the original flags when it changed them.

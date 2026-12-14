@@ -13,18 +13,19 @@ tracing.workspace = true
 plist = "1.10"
 ammonia = "4.1"
 csv = "1.4"
-# Only for `RgbaImage`, the pixel buffer previews hand to GPUI; decoding is ImageIO's (T-241).
-image = { version = "0.25", default-features = false }
+# `RgbaImage`, the pixel buffer previews hand to GPUI (decoding is ImageIO's, T-241), and the JPEG
+# encoder for a custom window background (T-538).
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 regex = "1.13"
 # Select by pattern (FW-08); already built for other crates in the tree.
 globset = "0.4"
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL", "NSArray", "NSDictionary", "NSValue", "NSObject", "NSEnumerator", "NSBundle", "NSData"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSNotification", "NSOperation", "NSError", "NSFileManager", "NSString", "NSURL", "NSArray", "NSDictionary", "NSValue", "NSObject", "NSEnumerator", "NSBundle", "NSData"] }
 objc2 = "0.6"
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFBase", "CFData", "CFDictionary", "CFNumber", "CFPreferences", "CFString", "CFURL", "CFCGTypes"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGBitmapContext", "CGColor", "CGColorSpace", "CGContext", "CGImage"] }
 objc2-image-io = { version = "0.3.2", default-features = false, features = ["std", "CGImageSource", "CGImageProperties", "objc2-core-graphics"] }
 block2 = "0.6"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSApplication", "NSImage", "NSResponder", "NSColor", "NSEvent", "NSView", "NSSharingService", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSWindow", "objc2-core-foundation", "objc2-quartz-core"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSAccessibility", "NSPasteboard", "NSPasteboardItem", "NSWorkspace", "NSApplication", "NSImage", "NSResponder", "NSColor", "NSEvent", "NSView", "NSSharingService", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSWindow", "objc2-core-foundation", "objc2-quartz-core"] }
 # PDF reading in the preview panel (T-244).
 objc2-pdf-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-app-kit", "PDFDocument", "PDFView"] }
 # Video and music in the preview (T-249): Apple's own player view.
@@ -35,6 +36,8 @@ objc2-av-kit = { version = "0.3.2", default-features = false, features = ["std",
 # 3D models in the preview (T-252): ModelIO reads the file, SceneKit shows it.
 objc2-model-io = { version = "0.3.2", default-features = false, features = ["std", "MDLAsset", "MDLObject"] }
 objc2-scene-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-app-kit", "objc2-core-foundation", "objc2-model-io", "ModelIO", "SCNBoundingVolume", "SCNCamera", "SCNGeometry", "SCNMaterial", "SCNMaterialProperty", "SCNNode", "SCNScene", "SCNSceneRenderer", "SCNTransaction", "SCNView", "SceneKitTypes"] }
+# Document thumbnails in rows (TH-27): QLThumbnailGenerator.
+objc2-quick-look-thumbnailing = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-core-foundation", "objc2-core-graphics", "QLThumbnailGenerator", "QLThumbnailGenerationRequest", "QLThumbnailRepresentation"] }
 portable-pty = "0.9"
 alacritty_terminal = { version = "0.26", default-features = false }
 blake3 = "1.8"

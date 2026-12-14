@@ -1,17 +1,26 @@
 //! File command handlers (F01–F05, P03, v0.3 tags, R01). Mutations run on worker pools;
 //! the UI only plans, confirms and shows outcomes.
 
+pub mod admin;
+pub mod batch_rename;
+pub mod fda;
+pub mod move_to;
+pub mod open_with;
+pub mod permissions;
+pub mod transfers;
+
 use crate::app::actions::*;
 use crate::app::settings_model::Settings;
-use crate::ui::agent_watch::undo_roots;
-use crate::ui::browser::icon;
-use crate::ui::clipboard::ClipMode;
-use crate::ui::theme::palette;
-use crate::ui::workspace::Workspace;
+use crate::app::state::FileGroup;
+use crate::ui::agent::watch::undo_roots;
+use crate::ui::browser::clipboard::ClipMode;
+use crate::ui::shell::dialog_chrome::{self, field, footer, primary_button};
+use crate::ui::shell::theme::palette;
+use crate::ui::shell::workspace::Workspace;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
-use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{WindowExt as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::cell::Cell;
@@ -74,12 +83,6 @@ pub enum SizeState {
     Done(SizeTotals),
 }
 
-/// Spacious dialog footer: right-aligned actions separated by a rule (v0.3).
-pub fn footer(cx: &App) -> Div {
-    let p = palette(cx);
-    h_flex().w_full().gap_2().justify_end().pt_4().mt_2().border_t_1().border_color(p.line)
-}
-
 /// Byte length of the part of `name` a rename preselects: before the last extension dot,
 /// the whole name for folders, dotfiles and names without extension.
 fn stem_len(name: &str, is_dir: bool) -> usize {
@@ -140,10 +143,6 @@ pub(crate) fn all_have_standard_tag(entries: &[Entry], standard: &tags::Tag, eng
     entries.iter().all(|e| e.tags.iter().any(|t| t.is_standard(standard, english)))
 }
 
-pub fn field(label: &'static str, control: impl IntoElement) -> impl IntoElement {
-    v_flex().gap_2().my_2().child(div().text_sm().child(label)).child(control)
-}
-
 /// One option of a [`segmented`] control: element id, label, value.
 pub type Segment<T, L = &'static str> = (&'static str, L, T);
 
@@ -165,23 +164,20 @@ pub fn segmented<T: Copy + PartialEq + 'static, L: Clone + Into<SharedString>>(
         let (seg_id, label, value) = (*seg_id, label.clone(), *value);
         let on_select = on_select.clone();
         let on = value == active;
-        // Every segment reserves the check slot (invisible when off), so labels don't shift on toggle.
-        let check = if on { icon("check") } else { icon("check").text_color(transparent_black()) };
+        // The accent fill alone marks the choice: no check glyph and no bolder text, so labels never shift (TH-17 N19).
         Button::new(seg_id)
             .small()
             .label(label)
             .selected(on)
             .disabled(disabled(value))
-            .icon(check)
-            // Button draws a border only for the default variant or `outline()`; the outline keeps the group's frame.
-            .when(on, |b| b.primary().font_weight(FontWeight::BOLD))
+            .when(on, |b| b.primary())
             .on_click(move |_, window, cx| on_select(&value, window, cx))
     }))
 }
 
 /// The other-pane confirm title, e.g. `Copy 3 items to “Backup”?`.
 pub(crate) fn other_pane_question(mode: TransferMode, sources: &[PathBuf], dest: &Path) -> String {
-    let verb = crate::ui::transfers::verb(mode);
+    let verb = crate::ui::fileops::transfers::verb(mode);
     format!("{verb} {} to “{}”?", transfer_subject(sources), folder_label(dest))
 }
 
@@ -195,7 +191,9 @@ pub(crate) fn transfer_subject(sources: &[PathBuf]) -> String {
 
 /// Whether an item failed or was skipped for lack of permission.
 fn any_denied(results: &[ops::ItemResult]) -> bool {
-    results.iter().any(|r| matches!(&r.outcome, ItemOutcome::Failed(e) | ItemOutcome::Skipped(e) if crate::ui::fda::denied(e, &r.path)))
+    results
+        .iter()
+        .any(|r| matches!(&r.outcome, ItemOutcome::Failed(e) | ItemOutcome::Skipped(e) if crate::ui::fileops::fda::denied(e, &r.path)))
 }
 
 /// "2 failed: a: why; b: why" for the items that failed or were skipped; `None` when all were done.
@@ -311,13 +309,13 @@ impl Workspace {
         }
         let title = other_pane_question(mode, &sources, &dest);
         let workspace = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |alert, _, _| {
+        dialog_chrome::open_alert(window, cx, move |alert, _, _| {
             let (workspace, sources, dest) = (workspace.clone(), sources.clone(), dest.clone());
             alert
                 .confirm()
                 .title(title.clone())
                 .description(crate::demo::shown_path(&dest))
-                .ok_text(crate::ui::transfers::verb(mode))
+                .ok_text(crate::ui::fileops::transfers::verb(mode))
                 .on_ok(move |_, window, cx| {
                     workspace.update(cx, |w, cx| w.start_transfer(mode, sources.clone(), dest.clone(), window, cx)).ok();
                     true
@@ -368,7 +366,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.transfers.push(crate::ui::transfers::TransferView {
+        self.transfers.push(crate::ui::fileops::transfers::TransferView {
             id: handle.id.clone(),
             label,
             dest,
@@ -494,20 +492,20 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let failures = failures_text(&results);
-        let mut moved = undo.as_ref().map(crate::ui::search::renamed_pairs).unwrap_or_default();
+        let mut moved = undo.as_ref().map(crate::ui::browser::search::renamed_pairs).unwrap_or_default();
         if renames {
             moved.extend(results.iter().filter_map(|r| match &r.outcome {
                 ItemOutcome::Done(to) => Some((r.path.clone(), to.clone())),
                 _ => None,
             }));
         }
-        crate::ui::search::refresh_results(self, &moved, cx);
+        crate::ui::browser::search::refresh_results(self, &moved, cx);
         self.note_own_results(&results, undo.as_ref());
         if let Some(u) = undo {
             self.record_undo(u, cx);
         }
         self.status = Some(failures.unwrap_or_else(|| "Done".into()).into());
-        crate::ui::fda::offer_on_status(self, any_denied(&results), cx);
+        crate::ui::fileops::fda::offer_on_status(self, any_denied(&results), cx);
         self.load(refresh, cx);
         cx.notify();
     }
@@ -609,7 +607,7 @@ impl Workspace {
                         Some(entry) => w.cache.upsert(&parent, entry),
                         None => w.load(parent.clone(), cx),
                     }
-                    w.tab_mut().select_only(&path);
+                    w.select_in_group(&path, if folder { FileGroup::Folders } else { FileGroup::Files });
                     if name != wanted.as_str() {
                         w.notify_status(format!("“{wanted}” already exists, so it is named “{}”", name.to_string_lossy()), cx);
                     }
@@ -713,7 +711,7 @@ impl Workspace {
                 _ => {}
             }
         }));
-        window.open_dialog(cx, move |dialog, window, cx| {
+        dialog_chrome::open(window, cx, move |dialog, window, cx| {
             if first.replace(false) {
                 input.focus_handle(cx).focus(window, cx);
             }
@@ -735,7 +733,7 @@ impl Workspace {
                 .footer(
                     footer(cx)
                         .child(Button::new("cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
-                        .child(Button::new("ok").primary().label(button).on_click(move |_, window, cx| submit(window, cx))),
+                        .child(primary_button("ok").label(button).on_click(move |_, window, cx| submit(window, cx))),
                 )
         });
     }
@@ -767,7 +765,7 @@ impl Workspace {
             Some(orig) if orig.exists() => {
                 if let Some(parent) = orig.parent() {
                     self.navigate(parent.to_path_buf(), cx);
-                    self.tab_mut().select_only(&orig);
+                    self.select_in_group(&orig, if orig.is_dir() { FileGroup::Folders } else { FileGroup::Files });
                 }
             }
             Some(orig) => self.notify_status(format!("Original not found: {}", orig.display()), cx),
@@ -780,7 +778,7 @@ impl Workspace {
         let Some(e) = self.focused_entry() else { return };
         let Some(parent) = e.path.parent() else { return };
         self.navigate(parent.to_path_buf(), cx);
-        self.tab_mut().select_only(&e.path);
+        self.select_in_group(&e.path, FileGroup::of(&e));
     }
 
     // ----- folder size (P03) -----------------------------------------------------------
@@ -839,7 +837,7 @@ impl Workspace {
             let _ = tx.send_blocking((true, t));
         });
         let task = cx.spawn(async move |this, cx| {
-            let _guard = crate::ui::workspace::CancelGuard(cancel);
+            let _guard = crate::ui::shell::workspace::CancelGuard(cancel);
             while let Ok((done, t)) = rx.recv().await {
                 let key = dir.clone();
                 if this
@@ -876,7 +874,7 @@ impl Workspace {
     // ----- dialogs ---------------------------------------------------------------------
 
     /// Tags: toggling a color applies it to all selected items, or removes it when all have it.
-    fn tags_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn tags_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let entries = self.selected_entries();
         if entries.is_empty() {
             self.notify_status("Select files or folders first", cx);
@@ -884,7 +882,7 @@ impl Workspace {
         }
         let standards = self.standard_tags.clone();
         let this = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        dialog_chrome::open(window, cx, move |dialog, _, cx| {
             let p = palette(cx);
             dialog
                 .title("Tags")
@@ -894,13 +892,23 @@ impl Workspace {
                         .text_color(p.muted)
                         .child(SharedString::from(format!("Apply or remove tags on {} selected item(s).", entries.len()))),
                 )
-                .child(h_flex().flex_wrap().gap_2().my_4().children(standards.iter().map(|(name, rgb_color, standard)| {
+                .child(h_flex().flex_wrap().gap_2().my_4().children(standards.iter().map(|(name, standard)| {
                     let all = all_have_standard_tag(&entries, standard, name);
                     let (entries, this, name, standard) = (entries.clone(), this.clone(), *name, standard.clone());
                     Button::new(SharedString::from(format!("tag-{name}")))
                         .selected(all)
                         .accessibility_label(label_tag_chip(&standard.name, all))
-                        .child(h_flex().gap_2().child(div().size(px(11.)).rounded_full().bg(rgb(*rgb_color))).child(standard.name.clone()))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .size(px(11.))
+                                        .rounded_full()
+                                        .bg(crate::ui::shell::theme::tag_color(standard.color, &p).unwrap_or(p.muted)),
+                                )
+                                .child(standard.name.clone()),
+                        )
                         .on_click(move |_, window, cx| {
                             window.close_dialog(cx);
                             let (entries, standard) = (entries.clone(), standard.clone());
@@ -923,19 +931,19 @@ impl Workspace {
                         })
                 })))
                 .child(div().text_xs().text_color(p.muted).child("Tags are stored as Finder tags and preserve custom tags."))
-                .footer(footer(cx).child(Button::new("close").label("Done").on_click(|_, window, cx| window.close_dialog(cx))))
+                .footer(footer(cx).child(primary_button("close").label("Done").on_click(|_, window, cx| window.close_dialog(cx))))
         });
     }
 
     fn connect_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = cx.entity().downgrade();
-        let view = cx.new(|cx| crate::ui::connect::ConnectView::new(workspace, window, cx));
+        let view = cx.new(|cx| crate::ui::remote::connect::ConnectView::new(workspace, window, cx));
         #[cfg(test)]
         {
             self.dialog_view = Some(AnyView::from(view.clone()).downgrade());
         }
         let first = Cell::new(true);
-        window.open_dialog(cx, move |dialog, window, cx| {
+        dialog_chrome::open(window, cx, move |dialog, window, cx| {
             if first.replace(false) {
                 view.read(cx).address_focus(cx).focus(window, cx);
             }
@@ -951,8 +959,7 @@ impl Workspace {
                 })
                 .footer(
                     footer(cx).child(Button::new("cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx))).child(
-                        Button::new("connect")
-                            .primary()
+                        primary_button("connect")
                             .label("Connect")
                             .on_click(move |_, window, cx| connect.update(cx, |v, cx| v.connect(window, cx))),
                     ),
@@ -967,12 +974,12 @@ impl Workspace {
             return;
         }
         let workspace = cx.entity().downgrade();
-        let view = cx.new(|cx| crate::ui::batch_rename::BatchRenameView::new(paths, workspace, window, cx));
+        let view = cx.new(|cx| crate::ui::fileops::batch_rename::BatchRenameView::new(paths, workspace, window, cx));
         #[cfg(test)]
         {
             self.dialog_view = Some(AnyView::from(view.clone()).downgrade());
         }
-        window.open_dialog(cx, move |dialog, _, _| dialog.title("Batch Rename").w(px(720.)).child(view.clone()));
+        dialog_chrome::open(window, cx, move |dialog, _, _| dialog.title("Batch Rename").w(px(720.)).child(view.clone()));
     }
 }
 

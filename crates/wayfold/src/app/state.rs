@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use wayfold_core::fs::{Entry, Visibility, is_virtual};
-use wayfold_core::storage::path_bytes;
+use wayfold_core::store::storage::path_bytes;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 fn next_id() -> u64 {
@@ -97,6 +97,8 @@ pub struct Tab {
     pub overview: bool,
     /// TB-01: a Finder tag color index (`theme::tag_color`) marking the tab; saved with the session.
     pub color: Option<u8>,
+    /// TH-10: collapsed Folders / Files groups (indexed by `FileGroup`); per tab, not saved.
+    pub collapsed_groups: [bool; 2],
 }
 
 impl Tab {
@@ -118,6 +120,7 @@ impl Tab {
             expanded: HashSet::new(),
             overview: false,
             color: None,
+            collapsed_groups: [false; 2],
         }
     }
 
@@ -311,6 +314,44 @@ impl Tab {
         self.selection_mut().retain(|p| present.contains(p.as_path()));
         if self.cursor.as_ref().is_some_and(|c| !present.contains(c.as_path())) {
             self.cursor = None;
+        }
+    }
+}
+
+impl Tab {
+    pub fn group_collapsed(&self, group: FileGroup) -> bool {
+        self.collapsed_groups[group as usize]
+    }
+
+    /// TH-10: rows a collapsed group hides leave the selection; a hidden cursor or anchor is dropped.
+    pub fn forget_hidden(&mut self, hidden: &HashSet<&Path>) {
+        if self.selection.iter().any(|p| hidden.contains(p.as_path())) {
+            self.selection_mut().retain(|p| !hidden.contains(p.as_path()));
+        }
+        for slot in [&mut self.cursor, &mut self.anchor] {
+            if slot.as_ref().is_some_and(|c| hidden.contains(c.as_path())) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+/// TH-10: the top-level groups of the list and icon views, folders before files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileGroup {
+    Folders,
+    Files,
+}
+
+impl FileGroup {
+    pub fn of(e: &Entry) -> Self {
+        if e.is_dir() { Self::Folders } else { Self::Files }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Folders => "Folders",
+            Self::Files => "Files",
         }
     }
 }

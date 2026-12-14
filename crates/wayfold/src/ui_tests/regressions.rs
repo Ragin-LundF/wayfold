@@ -2,7 +2,7 @@
 
 use super::harness::{Env, dialog_open, keys, names, open, settle, settle_until};
 use crate::app::state::SortKey;
-use crate::ui::workspace::Workspace;
+use crate::ui::shell::workspace::Workspace;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 use std::path::Path;
 
@@ -153,7 +153,7 @@ fn u05_rename_of_a_folder_replaces_the_whole_name(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_status_message_clears_itself_and_a_newer_one_gets_its_full_time(cx: &mut TestAppContext) {
-    use crate::ui::workspace::STATUS_FOR;
+    use crate::ui::shell::workspace::STATUS_FOR;
     use std::time::Duration;
     let env = Env::new(&["a.txt"]);
     let (ws, cx) = open(cx, &env);

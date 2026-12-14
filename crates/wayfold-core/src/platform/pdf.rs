@@ -71,7 +71,7 @@ impl PdfView {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use objc2::rc::{Weak, autoreleasepool};
     use objc2::runtime::AnyObject;
@@ -79,7 +79,7 @@ mod tests {
     use objc2_pdf_kit::{PDFDocumentOwnerPasswordOption, PDFDocumentUserPasswordOption};
 
     /// A minimal PDF with `pages` empty pages and a correct cross-reference table.
-    fn write_pdf(path: &Path, pages: usize) {
+    pub(in crate::platform) fn write_pdf(path: &Path, pages: usize) {
         let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", i + 3)).collect();
         let mut objects =
             vec!["<< /Type /Catalog /Pages 2 0 R >>".to_string(), format!("<< /Type /Pages /Kids [{}] /Count {pages} >>", kids.join(" "))];

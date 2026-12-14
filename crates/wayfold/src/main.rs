@@ -1,14 +1,15 @@
 //! Wayfold: macOS-first file manager built with GPUI and gpui-component (no WebView).
 
 mod app;
+mod assets;
 mod demo;
 mod terminal_view;
 mod ui;
 #[cfg(test)]
 mod ui_tests;
 
-use ui::windows::{open_main_window, open_paths};
-use ui::workspace::Start;
+use ui::shell::windows::{open_main_window, open_paths};
+use ui::shell::workspace::Start;
 
 fn main() {
     demo::init();
@@ -25,24 +26,25 @@ fn main() {
     // Folders macOS asks us to open (spec 09). The callback has no app context, and on a cold
     // start it can fire before the window exists, so requests wait in a channel until then.
     let (open_tx, open_rx) = async_channel::unbounded::<Vec<String>>();
-    let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
+    let app = gpui_kit::application().with_assets(assets::Assets);
     app.on_open_urls(move |urls| {
         let _ = open_tx.send_blocking(urls);
     });
     // Opened on the next run-loop turn: the callback comes from AppKit while the app is borrowed.
-    app.on_reopen(|cx| cx.spawn(async |cx| cx.update(ui::windows::reopen)).detach());
+    app.on_reopen(|cx| cx.spawn(async |cx| cx.update(ui::shell::windows::reopen)).detach());
     app.run(move |cx| {
         gpui_kit::init(cx);
         terminal_view::register_bundled_fonts(cx);
         wayfold_core::platform::app_icon::set_dock_icon_unless_bundled(include_bytes!("../assets/icon/AppIcon.icns"));
         let seed_saved = app::settings_model::init(cx);
-        cx.set_global(ui::connect::ServerStore(wayfold_core::servers::Servers::load()));
-        ui::folder_history::init(cx);
-        ui::shelf::init(cx);
+        cx.set_global(ui::remote::connect::ServerStore(wayfold_core::remote::servers::Servers::load()));
+        ui::browser::folder_history::init(cx);
+        ui::stack::shelf::init(cx);
         app::actions::bind_keys(cx);
         app::actions::set_menus(cx);
         cx.on_action(|_: &app::actions::Quit, cx| cx.quit());
-        ui::windows::init(cx);
+        ui::shell::windows::init(cx);
+        ui::shell::theme::watch_system(wayfold_core::platform::MainThreadMarker::new().expect("app.run runs on the main thread"), cx);
 
         let (window, workspace) = open_main_window(cx, Start::Restore);
         // Startup benchmark (T-155): main() to the first drawn scene (about one vsync late; dyld time not counted).
@@ -51,7 +53,7 @@ fn main() {
         });
         demo::run_startup_actions(window, cx);
         if !demo::is_active() {
-            let _ = window.update(cx, |_, window, cx| ui::welcome::offer_welcome(&workspace, window, cx));
+            let _ = window.update(cx, |_, window, cx| ui::shell::welcome::offer_welcome(&workspace, window, cx));
         }
         if seed_saved.is_err() {
             app::settings_model::report_save_failure(cx);

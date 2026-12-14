@@ -18,7 +18,9 @@ pub use vfs::{
     FileSystem, Meta, NewFile, connected_fs, display_path, is_virtual, parent_dir, register_remote, same_connection, split_virtual,
     unregister_remote, virtual_path,
 };
-pub use volumes::{Mount, free_space_at, free_spaces, is_mount_point, is_network_path, mount_of, mounts, refresh_mounts, use_fixed_mounts};
+pub use volumes::{
+    Mount, free_space_at, free_spaces, is_mount_point, is_network_path, mount_at, mount_of, mounts, refresh_mounts, use_fixed_mounts,
+};
 
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
