@@ -1,7 +1,8 @@
 //! Folder comparison, reviewed sync plan and progress from the shared transfer queue.
 
 use crate::ui::browser::{format_time, icon, shorten_middle};
-use crate::ui::fileops::{Segment, field, folder_label, footer, segmented};
+use crate::ui::dialog_chrome::{self, field, footer, primary_button};
+use crate::ui::fileops::{Segment, folder_label, segmented};
 use crate::ui::theme::{Palette, palette};
 use crate::ui::tools::table_cell;
 use crate::ui::transfers::CountingBar;
@@ -354,7 +355,7 @@ impl CompareView {
     fn open_detail(&self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some((left, right)) = self.roots.clone() else { return };
         let (opened, view) = (self.rows[ix].0.clone(), cx.entity().downgrade());
-        window.open_dialog(cx, move |dialog, _, cx| {
+        dialog_chrome::open(window, cx, move |dialog, _, cx| {
             let Some(view) = view.upgrade() else { return dialog };
             let view = view.read(cx);
             let row = view.rows.iter().find(|(row, _)| row.rel == opened.rel).map_or(&opened, |(row, _)| row);
@@ -935,8 +936,7 @@ impl CompareView {
             ))
             .when(!reviewing && !preparing, |d| {
                 d.child(
-                    Button::new("cmp-preview")
-                        .primary()
+                    primary_button("cmp-preview")
                         .label("Review sync plan")
                         .disabled(!idle || count == 0)
                         .on_click(cx.listener(|v, _, _, cx| v.review_plan(cx))),
@@ -951,8 +951,7 @@ impl CompareView {
             })
             .when(reviewing, |d| {
                 d.child(
-                    Button::new("cmp-apply")
-                        .primary()
+                    primary_button("cmp-apply")
                         .label("Apply sync")
                         .disabled(f.busy || f.stale || self.review.as_ref().is_none_or(|plan| plan.count == 0))
                         .on_click(cx.listener(|v, _, window, cx| v.apply_plan(window, cx))),

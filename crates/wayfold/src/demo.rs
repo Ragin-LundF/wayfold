@@ -2,7 +2,8 @@
 //! the prepared folder `<dir>` only: home is `<dir>/home`, the shell config is `<dir>/zsh`, and the
 //! volumes and network servers come from `<dir>/demo.json` instead of the mount table and Bonjour.
 //! Trash, pasteboard, connect and eject go to the test seams, so nothing touches the user's data.
-//! `WAYFOLD_DEMO_OPEN=wayfold::OpenSettings,…` runs actions on the first window after start.
+//! `WAYFOLD_DEMO_OPEN=wayfold::OpenSettings,…` runs actions on the first window after start;
+//! `demo::SettingsOnAppearance` in that list makes Settings open on its Appearance tab.
 
 use crate::ui::network::DiscoverySource;
 use gpui_kit::{AnyWindowHandle, App};
@@ -18,6 +19,9 @@ use wayfold_core::{ops, platform};
 /// How long the startup actions wait for the first listing to show.
 // shortcut: a fixed wait instead of watching the listing; enough for the small demo folders.
 const OPEN_DELAY: Duration = Duration::from_millis(1500);
+
+/// A `WAYFOLD_DEMO_OPEN` name that is no action: the next Settings opens on its Appearance tab.
+const SETTINGS_ON_APPEARANCE: &str = "demo::SettingsOnAppearance";
 
 struct Demo {
     dir: PathBuf,
@@ -222,6 +226,11 @@ pub fn run_startup_actions(window: AnyWindowHandle, cx: &mut App) {
     }
     let mut actions = vec![];
     for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        // No action opens Settings on a tab; the title bar's Appearance button does it by click.
+        if name == SETTINGS_ON_APPEARANCE {
+            crate::ui::settings::open_next_on_appearance(cx);
+            continue;
+        }
         match cx.build_action(name, None) {
             Ok(action) => actions.push(action),
             Err(e) => {

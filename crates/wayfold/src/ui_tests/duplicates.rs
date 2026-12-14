@@ -2,8 +2,7 @@
 //! worker, waits for the user to pick a keeper, trashes only the extras (undoable) and stops with
 //! the dialog.
 
-use super::harness::{Env, dialog_open, keys, menu_item, open, settle, settle_until};
-use crate::app::actions::AnalyzeDiskUsage;
+use super::harness::{Env, keys, menu_item, open, settle, settle_until};
 use crate::ui::tools_diskusage::DiskUsageView;
 use crate::ui::tools_duplicates::{DuplicatesView, Search};
 use crate::ui::workspace::Workspace;
@@ -21,10 +20,8 @@ pub(super) fn twins(env: &Env) {
 }
 
 pub(super) fn disk_usage(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> WeakEntity<DiskUsageView> {
-    cx.dispatch_action(AnalyzeDiskUsage);
-    settle(ws, cx);
-    let view = ws.read_with(cx, |w, _| w.dialog_view.as_ref().and_then(|v| v.upgrade()));
-    let view = view.and_then(|v| v.downcast::<DiskUsageView>().ok()).expect("the dialog shows a DiskUsageView");
+    super::disk_usage_inline::analyze_this_folder(ws, cx);
+    let view = ws.read_with(cx, |w, _| w.disk_usage.clone().filter(|_| w.disk_usage_shown)).expect("disk usage shows");
     settle_until(ws, cx, "disk usage scan", |cx| view.read_with(cx, |v, _| !v.running));
     view.downgrade()
 }
@@ -88,8 +85,8 @@ fn the_keeper_stays_the_extras_go_to_the_trash_and_undo_restores_them(cx: &mut T
     assert_eq!(items_after, items_before - 1, "the Disk Usage totals shrink");
     assert_eq!(ws.read_with(cx, |w, _| w.undo_stack.len()), 1, "one undo record");
 
-    click(&ws, cx, SharedString::from("du-close"));
-    assert!(!dialog_open(cx));
+    click(&ws, cx, SharedString::from("footer-browse"));
+    assert!(!ws.read_with(cx, |w, _| w.disk_usage_shown));
     keys(&ws, cx, "cmd-z");
     settle_until(&ws, cx, "undo restored a.txt", |_| env.work().join("a.txt").exists());
 }
@@ -116,7 +113,7 @@ fn extras_on_a_volume_without_a_trash_are_deleted_after_asking(cx: &mut TestAppC
     assert!(!env.work().join("a.txt").exists() && env.work().join("sub/b.txt").exists(), "the extra went, the keeper stays");
     assert_eq!(du.upgrade().unwrap().read_with(cx, |v, _| v.totals().2), items_before - 1, "the Disk Usage totals shrink");
     assert_eq!(dups(&du, cx).read_with(cx, |v, _| v.note.clone()).as_deref(), Some("1 copies deleted"));
-    assert!(dialog_open(cx), "Disk Usage stays open");
+    assert!(ws.read_with(cx, |w, _| w.disk_usage_shown), "disk usage stays");
 }
 
 /// Each group needs its own keeper: "Move Extras of N Groups" only trashes groups with one.
@@ -192,9 +189,10 @@ fn a_larger_minimum_size_searches_again(cx: &mut TestAppContext) {
     assert!(groups(&du, cx, &env).is_empty(), "the 12-byte twins are under 1 KiB");
 }
 
-/// Stop cancels the search's token; closing the dialog drops the finder and with it the job's cancel guard.
+/// Stop cancels the search's token; disk usage of another folder drops the finder and with it the job's cancel
+/// guard (going back to the browser keeps both for the next visit, TH-25).
 #[gpui_kit::test]
-fn stop_cancels_the_search_and_closing_the_dialog_drops_it(cx: &mut TestAppContext) {
+fn stop_cancels_the_search_and_another_scan_drops_it(cx: &mut TestAppContext) {
     let env = Env::new(&[]);
     twins(&env);
     let (ws, cx) = open(cx, &env);
@@ -210,9 +208,11 @@ fn stop_cancels_the_search_and_closing_the_dialog_drops_it(cx: &mut TestAppConte
 
     click(&ws, cx, SharedString::from("dup-min-any"));
     let finder = dups(&du, cx).downgrade();
-    click(&ws, cx, SharedString::from("du-close"));
-    assert!(!dialog_open(cx));
-    assert!(finder.upgrade().is_none(), "closing kept the finder, so its search keeps running");
+    click(&ws, cx, SharedString::from("footer-browse"));
+    assert!(finder.upgrade().is_some(), "Browse files keeps the finder");
+    ws.update_in(cx, |w, window, cx| crate::ui::tools::open_disk_usage_at(w, env.work().join("sub"), window, cx));
+    settle(&ws, cx);
+    assert!(du.upgrade().is_none() && finder.upgrade().is_none(), "the old scan kept its finder, so its search keeps running");
 }
 
 #[gpui_kit::test]
@@ -239,6 +239,6 @@ fn show_in_browser_reveals_a_copy(cx: &mut TestAppContext) {
     cx.simulate_click(item.bounds().center(), Modifiers::none());
     settle(&ws, cx);
 
-    assert!(!dialog_open(cx), "the dialog closes");
+    assert!(!ws.read_with(cx, |w, _| w.disk_usage_shown), "back in the browser");
     assert_eq!(ws.read_with(cx, |w, _| w.tab().location.clone()), env.work().join("sub"));
 }

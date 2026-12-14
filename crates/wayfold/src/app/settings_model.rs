@@ -18,10 +18,28 @@ pub const MAX_TERMINAL_FONT_SIZE: u8 = 24;
 pub const SAVE_FAILED: &str = "Could not save settings";
 
 /// Every field falls back to its default, so files from older or newer versions still load.
+/// `remote = "Self"` keeps the derived code as inherent functions; the trait impls below wrap them
+/// to migrate files from before TH-01.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(remote = "Self", default)]
 pub struct Settings {
-    pub light_theme: bool,
+    /// TH-01: replaces `light_theme`; an unknown stored name means the default.
+    #[serde(deserialize_with = "known_or_default")]
+    pub theme: Theme,
+    /// D6: the theme `ToggleTheme` switches to; ignored when it is in the same family as `theme`.
+    #[serde(deserialize_with = "known_or_default")]
+    pub other_theme: Theme,
+    /// TH-Q10: 34 pt rows; off = 46 pt with thumbnails. Existing users keep compact rows.
+    pub compact_rows: bool,
+    pub background_art: bool,
+    /// T-538: the user's own background, a downscaled copy in the data folder; `None` = the theme's artwork.
+    pub custom_background: Option<PathBuf>,
+    pub increase_contrast: bool,
+    /// TH-Q9: Folders/Files group headings in the browser.
+    pub group_folders: bool,
+    /// TH-Q12: one mode for the whole app; an unknown stored name means Glide.
+    #[serde(deserialize_with = "known_or_default")]
+    pub mode: Mode,
     /// RD-02: the highlight color; an unknown stored name (a newer version may add one) means Blue.
     #[serde(deserialize_with = "known_or_default")]
     pub accent: Accent,
@@ -66,6 +84,8 @@ pub struct Settings {
     pub sidebar_collapsed: Vec<SidebarSection>,
     /// FW-26: extra keys over the defaults; a user `keymap.json` still wins.
     pub key_preset: KeyPreset,
+    /// FW-11 key badges while ⌘ is held; opt-in (T-535).
+    pub key_hints: bool,
     /// Unused since NW-72 (the welcome sheet replaced the preset question); kept so old files load.
     pub key_preset_asked: bool,
     /// T-369: the one-time tip about folder sync was shown (existing users get it too); it never shows again.
@@ -77,8 +97,15 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            light_theme: false,
-            accent: Accent::default(),
+            theme: Theme::Glacier,
+            other_theme: Theme::Ink,
+            compact_rows: false,
+            background_art: true,
+            custom_background: None,
+            increase_contrast: false,
+            group_folders: true,
+            mode: Mode::Glide,
+            accent: Accent::ThemeDefault,
             shell_integration: false,
             start: StartMode::default(),
             start_folder: String::new(),
@@ -103,6 +130,7 @@ impl Default for Settings {
             sidebar_order: SidebarSection::ALL.to_vec(),
             sidebar_collapsed: Vec::new(),
             key_preset: KeyPreset::default(),
+            key_hints: false,
             key_preset_asked: false,
             sync_tip_shown: false,
             welcome_shown: false,
@@ -111,6 +139,67 @@ impl Default for Settings {
 }
 
 impl Global for Settings {}
+
+impl Serialize for Settings {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Settings::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Settings {
+    /// A file from before TH-01 has no `theme`: the theme follows `light_theme` (D5; missing was dark) and rows
+    /// stay compact (TH-Q10).
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let legacy_light =
+            value.get("theme").is_none().then(|| value.get("light_theme").and_then(serde_json::Value::as_bool).unwrap_or(false));
+        let compact_rows_stored = value.get("compact_rows").is_some();
+        let mut settings = Settings::deserialize(value).map_err(serde::de::Error::custom)?;
+        if let Some(light) = legacy_light {
+            settings.theme = Theme::family_default(light);
+            settings.compact_rows |= !compact_rows_stored;
+        }
+        Ok(settings)
+    }
+}
+
+/// The app-wide theme (TH-Q2). Light family: Glacier, Linen, Jade; dark family: Ink, Dusk, Graphite.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    #[default]
+    Glacier,
+    Ink,
+    Linen,
+    Jade,
+    Dusk,
+    Graphite,
+}
+
+impl Theme {
+    /// Every theme, so per-theme tests cover a new one.
+    #[cfg(test)]
+    pub const ALL: [Self; 6] = [Self::Glacier, Self::Ink, Self::Linen, Self::Jade, Self::Dusk, Self::Graphite];
+
+    pub fn is_light(self) -> bool {
+        matches!(self, Self::Glacier | Self::Linen | Self::Jade)
+    }
+
+    /// The default pair of D6: Glacier for light, Ink for dark.
+    fn family_default(light: bool) -> Self {
+        if light { Self::Glacier } else { Self::Ink }
+    }
+}
+
+/// The window layout mode (R15): Glide browses, Frame compares, Stack collects.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Glide,
+    Frame,
+    Stack,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -149,10 +238,12 @@ pub enum UiSize {
     Large,
 }
 
-/// The highlight color (RD-02): a preset, or `System` to follow the macOS accent (RD-04).
+/// The highlight color (RD-02): a preset, `System` to follow the macOS accent (RD-04), or the theme's own
+/// (TH-01). The enum default is what an unknown stored name loads as; fresh installs use `ThemeDefault`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Accent {
+    ThemeDefault,
     System,
     #[default]
     Blue,
@@ -163,6 +254,7 @@ pub enum Accent {
     Yellow,
     Green,
     Graphite,
+    Teal,
 }
 
 /// NW-37: how long a change counts as recent; `Off` marks nothing.
@@ -252,7 +344,7 @@ fn known_or_default<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeO
 #[derive(Default, Deserialize)]
 struct LegacyPrefs {
     #[serde(default)]
-    light_theme: bool,
+    light_theme: Option<bool>,
     #[serde(default)]
     shell_integration: bool,
 }
@@ -265,10 +357,16 @@ impl Settings {
     pub fn load() -> (Self, io::Result<()>) {
         // A backup of a broken file counts too: reseeding from prefs would bring back stale values.
         if stored() {
-            return (storage::load(FILE), Ok(()));
+            let mut settings: Self = storage::load(FILE);
+            // A deleted copy falls back to the theme's artwork; checked once here, never per frame.
+            settings.custom_background = settings.custom_background.filter(|path| path.exists());
+            return (settings, Ok(()));
         }
         let legacy: LegacyPrefs = storage::load("prefs");
-        let seeded = Self { light_theme: legacy.light_theme, shell_integration: legacy.shell_integration, ..Self::default() };
+        let theme = legacy.light_theme.map_or(Theme::default(), Theme::family_default);
+        // A prefs.json with a theme comes from an existing user, whose rows stay compact (TH-Q10).
+        let compact_rows = legacy.light_theme.is_some();
+        let seeded = Self { theme, compact_rows, shell_integration: legacy.shell_integration, ..Self::default() };
         let saved = storage::save(FILE, &seeded);
         if let Err(e) = &saved {
             tracing::warn!("saving settings failed: {e}");
@@ -311,6 +409,38 @@ impl Settings {
         order.remove(from);
         order.insert(to, section);
         self.sidebar_order = order;
+    }
+
+    /// D6: to the last theme used in the other family, else that family's default.
+    pub fn toggle_theme(&mut self) {
+        let next = self.toggle_target();
+        self.other_theme = std::mem::replace(&mut self.theme, next);
+    }
+
+    /// A theme picked in Settings; leaving a family keeps the old theme as the toggle partner (D6).
+    pub fn choose_theme(&mut self, theme: Theme) {
+        if theme.is_light() != self.theme.is_light() {
+            self.other_theme = self.theme;
+        }
+        self.theme = theme;
+    }
+
+    /// The theme `toggle_theme` switches to.
+    pub fn toggle_target(&self) -> Theme {
+        if self.other_theme.is_light() == self.theme.is_light() { Theme::family_default(!self.theme.is_light()) } else { self.other_theme }
+    }
+
+    /// D7: back to the fresh values of the appearance fields only; every other preference stays.
+    pub fn reset_appearance(&mut self) {
+        let fresh = Self::default();
+        self.theme = fresh.theme;
+        self.accent = fresh.accent;
+        self.compact_rows = fresh.compact_rows;
+        self.background_art = fresh.background_art;
+        self.custom_background = fresh.custom_background;
+        self.increase_contrast = fresh.increase_contrast;
+        self.ui_size = fresh.ui_size;
+        self.terminal_font_size = fresh.terminal_font_size;
     }
 
     pub fn is_collapsed(&self, section: SidebarSection) -> bool {

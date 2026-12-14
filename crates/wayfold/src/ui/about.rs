@@ -1,6 +1,6 @@
 //! About WayFold: the name, the version and a link to the project on GitHub.
 
-use crate::ui::fileops::footer;
+use crate::ui::dialog_chrome::{self, footer, primary_button};
 use crate::ui::theme::palette;
 use gpui_kit::base::actions::Confirm;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -12,7 +12,7 @@ pub const GITHUB_URL: &str = "https://github.com/Ragin-LundF/wayfold";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn open_about(window: &mut Window, cx: &mut App) {
-    window.open_dialog(cx, |dialog, _, cx| {
+    dialog_chrome::open(window, cx, |dialog, _, cx| {
         let p = palette(cx);
         let version = format!("Version {VERSION}");
         dialog
@@ -44,7 +44,7 @@ pub fn open_about(window: &mut Window, cx: &mut App) {
                             .on_action(|_: &Confirm, window, cx| open_github(window, cx)),
                     ),
             )
-            .footer(footer(cx).child(Button::new("about-close").primary().label("Close").on_click(|_, window, cx| window.close_dialog(cx))))
+            .footer(footer(cx).child(primary_button("about-close").label("Close").on_click(|_, window, cx| window.close_dialog(cx))))
     });
 }
 

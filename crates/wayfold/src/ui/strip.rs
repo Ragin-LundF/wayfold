@@ -2,21 +2,18 @@
 //! take the accent with the selection's count once they can run; Compare, Swap and Same follow.
 
 use crate::app::actions::{CompareFolders, CopyToOtherPane, MoveToOtherPane, SameFolderInOtherPane, SwapPanes};
-use crate::ui::browser::shown_name;
+use crate::ui::browser::{icon, shown_name};
 use crate::ui::chrome::PaneCounts;
 use crate::ui::fileops::folder_label;
 use crate::ui::shortcuts::key_in;
 use crate::ui::theme::{BASE_FONT_SIZE, STRIP_W, palette};
 use crate::ui::workspace::Workspace;
-use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::v_flex;
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-
-/// Strip buttons take the strip's width, less its border and a little air.
-const BUTTON_W: f32 = STRIP_W - 4.;
 
 /// The strip; `counts` are the active pane's. Each button hands the focus back to the list before it
 /// acts, so keys keep working and a dialog the action opens returns the focus there.
@@ -36,48 +33,41 @@ pub(crate) fn render(w: &Workspace, counts: &PaneCounts, window: &Window, cx: &A
         [one] => Some(shown_name(w, one)),
         _ => Some(format!("{n} items")),
     };
-    // An arrow over its label; Copy and Move add a count line. The face fills the button (`w_full`,
-    // `min_w_0`), so a label that does not fit overflows it (checked at the largest text size in the tests).
-    let face = |id: &'static str, arrow: &'static str, label: &'static str, tone: Hsla| {
-        v_flex()
-            .debug_selector(move || format!("{id}-face"))
-            .w_full()
-            .min_w_0()
-            .items_center()
-            .gap_px()
-            .text_size(rems(10. / BASE_FONT_SIZE))
-            .text_color(tone)
-            .child(div().text_size(rems(18. / BASE_FONT_SIZE)).line_height(relative(1.)).child(arrow))
-            .child(
-                div()
-                    .debug_selector(move || format!("{id}-label"))
-                    .text_size(rems(11. / BASE_FONT_SIZE))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(label),
-            )
-    };
-    let button = |id: &'static str, a11y: String, tip: String, action: Box<dyn Action>, face: Div| {
+    // TH-14: icon buttons like the title bar's; the text is the tooltip and the accessible name.
+    let button = |id: &'static str, glyph: &'static str, a11y: String, tip: String, action: Box<dyn Action>| {
         let tip = key_in(action.as_ref(), list, window).map_or_else(|| tip.clone(), |key| format!("{tip} ({})", Kbd::format(&key)));
         let list = list.clone();
-        // No side padding: "Compare" needs the whole width at the largest text size (about 62 pt at 125 %).
-        Button::new(id).ghost().h_auto().w(px(BUTTON_W)).px_0().py(px(7.)).accessibility_label(a11y).tooltip(tip).child(face).on_click(
-            move |_, window, cx| {
-                window.focus(&list, cx);
-                window.dispatch_action(action.boxed_clone(), cx);
-            },
-        )
+        Button::new(id).ghost().small().icon(icon(glyph)).accessibility_label(a11y).tooltip(tip).on_click(move |_, window, cx| {
+            window.focus(&list, cx);
+            window.dispatch_action(action.boxed_clone(), cx);
+        })
     };
-    let transfer = |id, arrow, verb: &'static str, action: Box<dyn Action>| {
+    // Copy and Move point toward the inactive pane; ready, they take the accent and show the count as a badge.
+    let transfer = |id: &'static str, glyph: &'static str, verb: &'static str, action: Box<dyn Action>| {
         let subject = what.as_ref().map_or_else(String::new, |what| format!("{what} "));
         let a11y = format!("{verb} {subject}to {side} pane");
         let tip = format!("{verb} {subject}to {}", folder_label(dest));
-        // The count line stays blank while not ready, so both states keep one height.
-        let face =
-            face(id, arrow, verb, if ready { p.accent } else { p.muted }).child(div().h(px(13.)).when(ready, |d| d.child(n.to_string())));
-        button(id, a11y, tip, action, face).disabled(!ready).when(ready, |b| b.bg(p.selection))
+        let button = button(id, glyph, a11y, tip, action).disabled(!ready).when(ready, |b| b.bg(p.selection).text_color(p.accent));
+        div().relative().debug_selector(move || format!("{id}-glyph-{glyph}")).child(button).when(ready, |d| {
+            d.child(
+                div()
+                    .debug_selector(move || format!("{id}-count"))
+                    .absolute()
+                    .top(px(-4.))
+                    .right(px(-5.))
+                    .min_w(px(14.))
+                    .px(px(3.))
+                    .rounded_full()
+                    .bg(p.accent)
+                    .text_color(p.accent_fg)
+                    .text_size(rems(9. / BASE_FONT_SIZE))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_center()
+                    .child(n.to_string()),
+            )
+        })
     };
-    let plain =
-        |id, arrow, label, a11y: &str, action| button(id, a11y.to_owned(), a11y.to_owned(), action, face(id, arrow, label, p.muted));
+    let plain = |id, glyph, a11y: &str, action| button(id, glyph, a11y.to_owned(), a11y.to_owned(), action);
     v_flex()
         .id("pane-strip")
         .test_support()
@@ -89,22 +79,27 @@ pub(crate) fn render(w: &Workspace, counts: &PaneCounts, window: &Window, cx: &A
         .h_full()
         .items_center()
         .justify_center()
-        .gap(px(6.))
+        .gap_1()
         .bg(p.panel)
         .border_r_1()
         .border_color(p.line)
-        .child(transfer("strip-copy", if to_right { "→" } else { "←" }, "Copy", Box::new(CopyToOtherPane)))
-        .child(transfer("strip-move", if to_right { "⇒" } else { "⇐" }, "Move", Box::new(MoveToOtherPane)))
-        .child(div().h(px(10.)))
+        .child(transfer("strip-copy", if to_right { "move-right" } else { "move-left" }, "Copy", Box::new(CopyToOtherPane)))
+        .child(transfer(
+            "strip-move",
+            if to_right { "arrow-right-to-line" } else { "arrow-left-to-line" },
+            "Move",
+            Box::new(MoveToOtherPane),
+        ))
+        // 10 pt between the transfers and the rest, with the two gaps around it.
+        .child(div().h(px(2.)))
         .child(crate::ui::remote::off_if_refused(
-            plain("strip-compare", "⇄", "Compare", "Compare both folders", Box::new(CompareFolders))
+            plain("strip-compare", "git-compare", "Compare both folders", Box::new(CompareFolders))
                 .disabled(w.tab().overview || other.overview),
             w,
             &CompareFolders,
         ))
-        .child(plain("strip-swap", "↹", "Swap", "Swap the two panes", Box::new(SwapPanes)))
+        .child(plain("strip-swap", "arrow-left-right", "Swap the two panes", Box::new(SwapPanes)))
         .child(
-            plain("strip-same", "=", "Same", "Show this folder in the other pane", Box::new(SameFolderInOtherPane))
-                .disabled(w.tab().overview),
+            plain("strip-same", "equal", "Show this folder in the other pane", Box::new(SameFolderInOtherPane)).disabled(w.tab().overview),
         )
 }

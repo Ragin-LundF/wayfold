@@ -1,15 +1,22 @@
 //! Core analysis and archive tools (F07 compare, P04 disk usage, F08 archives).
 //! Entry points dispatched from menus, context menu and the command palette; the dialogs
-//! live in `tools_compare`, `tools_diskusage` and `tools_archive`.
+//! live in `tools_compare` and `tools_archive`; disk usage (`tools_diskusage`) shows in the main area.
 
+use crate::app::state::display_name;
+use crate::ui::dialog_chrome;
+use crate::ui::theme::palette;
 use crate::ui::tools_archive::{CreateArchiveView, ExtractArchiveView};
 use crate::ui::tools_compare::CompareView;
 use crate::ui::tools_diskusage::DiskUsageView;
 use crate::ui::workspace::Workspace;
+use gpui_kit::Focusable as _;
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::Button;
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
 use wayfold_core::archive::ArchiveFormat;
+use wayfold_core::fs as wfs;
 
 /// Cell of a tool result table. Header and rows build their cells from the same widths, so the
 /// columns line up at any dialog width; `None` is the flexible column, which shrinks and truncates
@@ -55,19 +62,83 @@ pub fn open_compare(w: &mut Workspace, window: &mut Window, cx: &mut Context<Wor
     {
         w.dialog_view = Some(AnyView::from(view.clone()).downgrade());
     }
-    window.open_dialog(cx, move |dialog, _, _| dialog.title("Compare Folders").w(px(980.)).overlay_closable(false).child(view.clone()));
+    dialog_chrome::open(window, cx, move |dialog, _, _| {
+        dialog.title("Compare Folders").w(px(980.)).overlay_closable(false).child(view.clone())
+    });
 }
 
+/// Disk usage of the selected folder or the tab's folder. Below a volume's root it asks first whether to scan that
+/// folder or the whole volume (T-537); a volume root, or a folder whose volume is not known yet, scans at once.
 pub fn open_disk_usage(w: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
     let root = w.selected_entries().into_iter().find(|e| e.is_dir()).map(|e| e.path).unwrap_or_else(|| w.tab().location.clone());
-    // The scan and its tree live in the view: closing the dialog drops both and cancels the scan.
-    let workspace = cx.entity().downgrade();
-    let view = cx.new(|cx| DiskUsageView::new(root, workspace, cx));
-    #[cfg(test)]
-    {
-        w.dialog_view = Some(AnyView::from(view.clone()).downgrade());
+    match wfs::mount_at(&root).filter(|volume| volume.path != root) {
+        Some(volume) => ask_disk_usage_root(root, volume, window, cx),
+        None => open_disk_usage_at(w, root, window, cx),
     }
-    window.open_dialog(cx, move |dialog, _, _| dialog.title("Disk Usage").w(px(900.)).overlay_closable(false).child(view.clone()));
+}
+
+/// "This folder" (the default: Return) or "Whole disk"; Escape and Cancel scan nothing.
+fn ask_disk_usage_root(folder: PathBuf, volume: wfs::Mount, window: &mut Window, cx: &mut Context<Workspace>) {
+    let workspace = cx.entity().downgrade();
+    // The names go in the body, where a long one wraps and is cut in the middle; the buttons keep short labels.
+    let question: SharedString =
+        format!("Analyze \u{201c}{}\u{201d} or the whole disk \u{201c}{}\u{201d}?", display_name(&folder), volume.name()).into();
+    // Closed by hand before opening, so the dialog hands the focus back now and not after its exit transition,
+    // which would move it from the disk usage view to the hidden list and end the view again.
+    let scan = move |root: PathBuf| {
+        let workspace = workspace.clone();
+        move |window: &mut Window, cx: &mut App| {
+            window.close_dialog(cx);
+            workspace.update(cx, |w, cx| open_disk_usage_at(w, root.clone(), window, cx)).ok();
+        }
+    };
+    let (scan_folder, scan_volume) = (scan(folder), scan(volume.path));
+    dialog_chrome::open(window, cx, move |dialog, _, cx| {
+        let (on_ok, on_folder, on_volume) = (scan_folder.clone(), scan_folder.clone(), scan_volume.clone());
+        dialog
+            .title("Analyze Disk Usage")
+            .w(px(460.))
+            .child(
+                div()
+                    .w_full()
+                    .text_color(palette(cx).muted)
+                    .line_clamp(3)
+                    .text_ellipsis_middle()
+                    .child(question.clone())
+                    .test_text(question.clone()),
+            )
+            .on_ok(move |_, window, cx| {
+                on_ok(window, cx);
+                false
+            })
+            .footer(
+                dialog_chrome::footer(cx)
+                    .child(Button::new("du-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                    .child(Button::new("du-whole-disk").label("Whole disk").on_click(move |_, window, cx| on_volume(window, cx)))
+                    .child(
+                        dialog_chrome::primary_button("du-this-folder")
+                            .label("This folder")
+                            .on_click(move |_, window, cx| on_folder(window, cx)),
+                    ),
+            )
+    });
+}
+
+/// Disk usage of `root` in the main area (TH-25), in place of the panes; the sidebar's disk card opens it on the
+/// active volume (TH-11). The last scan is kept: the same root shows it again instead of scanning anew.
+pub fn open_disk_usage_at(w: &mut Workspace, root: PathBuf, window: &mut Window, cx: &mut Context<Workspace>) {
+    let view = match w.disk_usage.clone().filter(|v| v.read(cx).root == root) {
+        Some(view) => view,
+        None => {
+            // Replacing the view drops the old scan and its duplicate search with their cancel guards.
+            let workspace = cx.entity().downgrade();
+            cx.new(|cx| DiskUsageView::new(root, workspace, cx))
+        }
+    };
+    window.focus(&view.focus_handle(cx), cx);
+    w.disk_usage = Some(view);
+    w.disk_usage_shown = true;
+    cx.notify();
 }
 
 pub fn open_create_archive(w: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
@@ -80,7 +151,9 @@ pub fn open_create_archive(w: &mut Workspace, window: &mut Window, cx: &mut Cont
     let workspace = cx.entity().downgrade();
     let view = cx.new(|cx| CreateArchiveView::new(sources, dest_dir, workspace, window, cx));
     let child = view.clone();
-    window.open_dialog(cx, move |dialog, _, _| dialog.title("Create Archive").w(px(600.)).overlay_closable(false).child(child.clone()));
+    dialog_chrome::open(window, cx, move |dialog, _, _| {
+        dialog.title("Create Archive").w(px(600.)).overlay_closable(false).child(child.clone())
+    });
     let own = window.focused(cx);
     view.update(cx, |v, _| v.own_dialog.handle = own);
 }
@@ -103,7 +176,9 @@ pub fn open_extract_dialog(w: &mut Workspace, archive: PathBuf, window: &mut Win
     let workspace = cx.entity().downgrade();
     let view = cx.new(|cx| ExtractArchiveView::new(archive, dest_dir, workspace, window, cx));
     let child = view.clone();
-    window.open_dialog(cx, move |dialog, _, _| dialog.title("Extract Archive").w(px(820.)).overlay_closable(false).child(child.clone()));
+    dialog_chrome::open(window, cx, move |dialog, _, _| {
+        dialog.title("Extract Archive").w(px(820.)).overlay_closable(false).child(child.clone())
+    });
     let own = window.focused(cx);
     view.update(cx, |v, _| v.own_dialog.handle = own);
 }

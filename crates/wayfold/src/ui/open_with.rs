@@ -1,6 +1,7 @@
 //! Open With…: a palette of the apps that open the focused file, the default first and the others
 //! A–Z, filtered by the typed letters. "Choose another app…" is always the last row.
 
+use crate::ui::dialog_chrome;
 use crate::ui::settings_tabs::prompt_for_app;
 use crate::ui::theme::{Palette, ROW_H, palette};
 use crate::ui::workspace::Workspace;
@@ -90,7 +91,7 @@ impl Workspace {
 
         let focus = self.pane_focus[self.active_pane].clone();
         let first = Cell::new(true);
-        window.open_dialog(cx, move |dialog, window, cx| {
+        dialog_chrome::open(window, cx, move |dialog, window, cx| {
             if first.replace(false) {
                 state.focus_handle(cx).focus(window, cx);
             }

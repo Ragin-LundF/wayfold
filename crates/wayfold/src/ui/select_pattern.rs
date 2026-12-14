@@ -1,10 +1,10 @@
 //! Select by pattern (FW-08): a glob over the active tab's visible rows with a live match count;
 //! Enter (or Select) replaces the selection with the matches.
 
-use crate::ui::fileops::{field, footer};
+use crate::ui::dialog_chrome::{self, field, footer, primary_button};
 use crate::ui::theme::palette;
 use crate::ui::workspace::Workspace;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, WindowExt as _, v_flex};
 use gpui_kit::*;
@@ -95,7 +95,7 @@ impl Workspace {
             self.dialog_view = Some(AnyView::from(view.clone()).downgrade());
         }
         let first = Cell::new(true);
-        window.open_dialog(cx, move |dialog, window, cx| {
+        dialog_chrome::open(window, cx, move |dialog, window, cx| {
             if first.replace(false) {
                 view.read(cx).input.focus_handle(cx).focus(window, cx);
             }
@@ -112,8 +112,7 @@ impl Workspace {
                     footer(cx)
                         .child(Button::new("select-pattern-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
                         .child(
-                            Button::new("select-pattern-ok")
-                                .primary()
+                            primary_button("select-pattern-ok")
                                 .label("Select")
                                 .disabled(none)
                                 .on_click(move |_, window, cx| select.update(cx, |v, cx| v.select(window, cx))),

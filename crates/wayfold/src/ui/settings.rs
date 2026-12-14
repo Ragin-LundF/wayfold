@@ -5,9 +5,9 @@
 use crate::app::settings_model::Settings;
 use crate::app::state::resolve_input;
 use crate::ui::browser::icon;
-use crate::ui::fileops::footer;
+use crate::ui::dialog_chrome::{self, as_primary, footer, primary_button};
 use crate::ui::settings_tabs;
-use crate::ui::theme::{BASE_FONT_SIZE, palette};
+use crate::ui::theme::{BASE_FONT_SIZE, SHORT_WINDOW_H, palette};
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
@@ -24,6 +24,24 @@ use std::time::Duration;
 use wayfold_core::pool;
 use wayfold_core::terminal::available_shells;
 
+pub(crate) mod background;
+use background::BackgroundNote;
+
+/// T-538: room for labels and hints beside the controls; fits the smallest main window (760 pt).
+const SETTINGS_W: f32 = 720.;
+/// The body's height in a roomy window; smaller windows give it less (`body_height`).
+const BODY_MAX_H: f32 = 520.;
+const BODY_MIN_H: f32 = 160.;
+/// Everything around the body in rems: window margins, title, tab strip, footer and the dialog's padding.
+const BODY_FRAME_REMS: f32 = 22.;
+/// A short window (TH-17 M6): the dialog keeps this margin to the window's top and bottom edge, and its tab strip is
+/// one text row.
+const SHORT_MARGIN: f32 = 16.;
+const SHORT_TABS_H: f32 = 36.;
+/// Everything around the body in a short window: margins, tab row and the dialog's padding in points, title, footer
+/// and gaps in rems (measured in th17_settings_in_the_smallest_window_keep_room_for_their_content).
+const SHORT_FRAME_PX: f32 = 94.;
+const SHORT_FRAME_REMS: f32 = 5.;
 const COPIED_FOR: Duration = Duration::from_secs(2);
 /// Matches `CFBundleIdentifier` in scripts/package-app.sh; used when not running from the bundle.
 const WAYFOLD_BUNDLE_ID: &str = "dev.wayfold.Wayfold";
@@ -233,6 +251,20 @@ pub(crate) fn label_tab(tab: SettingsTab) -> String {
     format!("{} settings", tab.title())
 }
 
+/// The body takes what the window leaves around the dialog's frame, so Done stays on screen in the smallest window
+/// at every text size; a roomy window stops at `BODY_MAX_H`.
+fn body_height(window: &Window) -> Pixels {
+    let frame =
+        if is_short(window) { px(SHORT_FRAME_PX) + window.rem_size() * SHORT_FRAME_REMS } else { window.rem_size() * BODY_FRAME_REMS };
+    (window.viewport_size().height - frame).clamp(px(BODY_MIN_H), px(BODY_MAX_H))
+}
+
+/// A window up to `SHORT_WINDOW_H` high: the dialog sits `SHORT_MARGIN` under the top with a slimmer frame, so the
+/// body keeps room for more than two lines.
+fn is_short(window: &Window) -> bool {
+    window.viewport_size().height.to_f64() as f32 <= SHORT_WINDOW_H
+}
+
 /// The tab a key press switches to: Cmd+1..4 anywhere in the dialog; Left/Right (wrapping),
 /// Home and End only while a tile has focus (`current`), where the strip moves its focus the same way.
 fn tab_for_key(current: SettingsTab, key: &Keystroke, in_strip: bool) -> Option<SettingsTab> {
@@ -290,6 +322,10 @@ pub struct SettingsView {
     /// The shells of `/etc/shells`, read once off the UI thread; `None` until they arrive.
     shells: Option<Vec<PathBuf>>,
     _shells_load: Task<()>,
+    /// Under the background image control: preparing, too small or refused (T-538).
+    background_note: Option<BackgroundNote>,
+    /// The file panel is open or a picked image is being prepared.
+    background_busy: bool,
 }
 
 /// Opens Settings (Cmd+,). Focus starts on Done: a focused button also fires on Return, and Return
@@ -331,6 +367,8 @@ pub fn open_settings(w: &mut Workspace, window: &mut Window, cx: &mut Context<Wo
             focused_section: None,
             shells: None,
             _shells_load: Task::ready(()),
+            background_note: None,
+            background_busy: false,
         };
         view.check_start_folder(start_text, cx);
         view.load_shells(cx);
@@ -343,12 +381,24 @@ pub fn open_settings(w: &mut Workspace, window: &mut Window, cx: &mut Context<Wo
     }
     let first = Cell::new(true);
     // Done lives in the view, not the dialog footer: Cmd+1..4 must reach the view from it.
-    window.open_dialog(cx, move |dialog, window, cx| {
+    dialog_chrome::open(window, cx, move |dialog, window, cx| {
         if first.replace(false) {
             done_focus.focus(window, cx);
         }
-        dialog.title("Settings").w(px(640.)).child(view.clone())
+        let dialog = dialog.title("Settings").w(px(SETTINGS_W)).child(view.clone());
+        if is_short(window) { dialog.margin_top(px(SHORT_MARGIN)) } else { dialog }
     });
+}
+
+/// Opens Settings on `tab` (the title bar's Appearance button, TH-07).
+pub(crate) fn open_settings_at(tab: SettingsTab, w: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    cx.set_global(LastTab(tab));
+    open_settings(w, window, cx);
+}
+
+/// The next Settings opens on Appearance (demo screenshots, `demo::run_startup_actions`).
+pub(crate) fn open_next_on_appearance(cx: &mut App) {
+    cx.set_global(LastTab(SettingsTab::Appearance));
 }
 
 impl SettingsView {
@@ -531,7 +581,10 @@ impl Render for SettingsView {
                 sections
             }
             SettingsTab::Browser => settings_tabs::browser_tab(cx),
-            SettingsTab::Appearance => settings_tabs::appearance_tab(cx),
+            SettingsTab::Appearance => {
+                let background = self.render_background(cx).into_any_element();
+                settings_tabs::appearance_tab(background, self.background_busy, cx)
+            }
             SettingsTab::Compression => settings_tabs::compression_tab(cx),
         };
         self.follow_focus(sections.len(), window, cx);
@@ -540,12 +593,12 @@ impl Render for SettingsView {
         // Capture phase: the strip stops the arrow keys after moving its focus.
         v_flex()
             .capture_key_down(cx.listener(Self::on_key))
-            .child(self.render_tabs(cx))
+            .child(self.render_tabs(is_short(window), cx))
             // Large text or a big terminal sample can outgrow the fixed height: the body scrolls, the frame stays.
             .child(
                 div()
                     .relative()
-                    .h(px(360.))
+                    .h(body_height(window))
                     .child(
                         v_flex()
                             .id("settings-body")
@@ -554,21 +607,28 @@ impl Render for SettingsView {
                             .overflow_y_scroll()
                             .track_scroll(&self.body_scroll)
                             .pt_4()
-                            .gap_3()
+                            .pr_3()
+                            .gap_4()
                             .children(sections),
                     )
                     .vertical_scrollbar(&self.body_scroll),
             )
-            .child(footer(cx).child(
-                Button::new("settings-done").track_focus(&self.done_focus).label("Done").on_click(|_, window, cx| window.close_dialog(cx)),
-            ))
+            .child(
+                footer(cx).when(is_short(window), |d| d.mt_0().pt_2()).child(
+                    primary_button("settings-done")
+                        .track_focus(&self.done_focus)
+                        .label("Done")
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                ),
+            )
     }
 }
 
 impl SettingsView {
     /// A preferences-style toolbar: icon above label. `base::Tabs` gives the tab roles, the roving
     /// focus and the arrow/Home/End focus moves; selecting on those keys stays in `on_key`.
-    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `short`: one row of text tabs, without the icons (TH-17 M6).
+    fn render_tabs(&self, short: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         let rem = |px: f32| rems(px / BASE_FONT_SIZE);
         base::Tabs::new("settings-tabs")
@@ -576,8 +636,7 @@ impl SettingsView {
             .justify_center()
             .gap_1()
             .px_5()
-            .pt_1()
-            .pb(px(10.))
+            .map(|d| if short { d.h(px(SHORT_TABS_H)).items_center() } else { d.pt_1().pb(px(10.)) })
             .border_b_1()
             .border_color(p.line)
             .bg(p.panel)
@@ -587,12 +646,15 @@ impl SettingsView {
                     .selected(on)
                     .accessibility_label(label_tab(t))
                     .on_click(cx.listener(move |v, _, _, cx| v.select(t, cx)))
-                    .flex_col()
-                    .gap(px(3.))
                     .min_w(rem(92.))
                     .px_1()
-                    .pt(px(7.))
-                    .pb(px(6.))
+                    .map(|tile| {
+                        if short {
+                            tile.h(px(28.)).items_center().justify_center()
+                        } else {
+                            tile.flex_col().gap(px(3.)).pt(px(7.)).pb(px(6.))
+                        }
+                    })
                     .rounded(px(8.))
                     .text_size(rem(12.))
                     .map(|tile| {
@@ -612,7 +674,7 @@ impl SettingsView {
                             inset: true,
                         }])
                     })
-                    .child(icon(t.icon()).size(rem(22.)))
+                    .when(!short, |tile| tile.child(icon(t.icon()).size(rem(22.))))
                     .child(t.title());
                 div().track_focus(focus).child(tile)
             }))
@@ -634,7 +696,7 @@ impl SettingsView {
                 h_flex().mt_2().child(
                     Button::new("settings-default")
                         .track_focus(&self.action_focus)
-                        .when(row.primary, |b| b.primary())
+                        .when(row.primary, |b| as_primary(b, "settings-default"))
                         .label(row.button)
                         .accessibility_label(row.button_label)
                         .disabled(!row.enabled)

@@ -1,12 +1,13 @@
 //! Keyboard shortcut cheat sheet (FW-10): built from the registered key bindings, so it never drifts
 //! from `bind_keys`. Labels come from the palette, else from the action name.
-//! Holding ⌘ shows the same keys as badges on the toolbar buttons (FW-11); the key bar shows its keys always.
+//! Holding ⌘ shows the same keys as badges on the toolbar buttons (FW-11); the footer shows its keys always.
 
-use crate::app::actions::{WORKSPACE, palette_commands};
-use crate::ui::theme::palette;
+use crate::app::actions::palette_commands;
+use crate::app::settings_model::Settings;
+use crate::ui::dialog_chrome::{self, section_heading};
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::kbd::Kbd;
-use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 use std::time::Duration;
 
@@ -71,13 +72,6 @@ pub(crate) fn key_in(action: &dyn Action, focus: &FocusHandle, window: &Window) 
     window.bindings_for_action_in(action, focus).iter().rev().find_map(single_stroke)
 }
 
-/// Like [`key_in`], for a key that works anywhere in the window: one bound in the `Workspace` context alone.
-pub(crate) fn key_in_workspace(action: &dyn Action, window: &Window) -> Option<Keystroke> {
-    let mut context = KeyContext::default();
-    context.add(WORKSPACE);
-    window.bindings_for_action_in_context(action, context).iter().rev().find_map(single_stroke)
-}
-
 fn single_stroke(binding: &KeyBinding) -> Option<Keystroke> {
     match binding.keystrokes() {
         [key] => Some(key.inner().clone()),
@@ -124,17 +118,14 @@ pub struct ShortcutSheet {
 
 impl Render for ShortcutSheet {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = palette(cx);
         let sections = self.sections.iter().map(|s| {
-            v_flex().w(px(330.)).gap_1().child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.muted).child(s.title)).children(
-                s.rows.iter().map(|r| {
-                    h_flex()
-                        .gap_2()
-                        .text_sm()
-                        .child(div().flex_1().min_w_0().truncate().child(r.label.clone()))
-                        .children(r.keys.iter().map(|k| Kbd::new(k.clone())))
-                }),
-            )
+            v_flex().w(px(330.)).gap_1().child(section_heading(s.title, cx)).children(s.rows.iter().map(|r| {
+                h_flex()
+                    .gap_2()
+                    .text_sm()
+                    .child(div().flex_1().min_w_0().truncate().child(r.label.clone()))
+                    .children(r.keys.iter().map(|k| Kbd::new(k.clone())))
+            }))
         });
         div()
             .id("shortcut-sheet")
@@ -145,9 +136,9 @@ impl Render for ShortcutSheet {
 }
 
 impl Workspace {
-    /// ⌘ alone starts the badge timer; any other modifier state hides the badges.
+    /// ⌘ alone starts the badge timer when key hints are on; any other modifier state hides the badges.
     pub(crate) fn key_badge_modifiers(&mut self, modifiers: Modifiers, cx: &mut Context<Self>) {
-        if modifiers != Modifiers::command() {
+        if modifiers != Modifiers::command() || !cx.global::<Settings>().key_hints {
             self.hide_key_badges(cx);
             return;
         }
@@ -185,6 +176,6 @@ impl Workspace {
         {
             self.dialog_view = Some(AnyView::from(view.clone()).downgrade());
         }
-        window.open_dialog(cx, move |dialog, _, _| dialog.title("Keyboard Shortcuts").w(px(740.)).child(view.clone()));
+        dialog_chrome::open(window, cx, move |dialog, _, _| dialog.title("Keyboard Shortcuts").w(px(740.)).child(view.clone()));
     }
 }

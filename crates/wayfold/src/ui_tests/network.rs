@@ -2,7 +2,7 @@
 //! saved), connecting from them, their context menu and the "Show network devices" setting.
 //! Discovery runs on a fake source; connects go to the scripted `platform` test seam.
 
-use super::harness::{Env, keys, open, scroll_settings_to, settle, settle_until};
+use super::harness::{Env, keys, open, scroll_settings_to, scroll_sidebar_to, settle, settle_until};
 use crate::app::actions::EjectVolume;
 use crate::app::settings_model::Settings;
 use crate::ui::connect::ServerStore;
@@ -597,6 +597,7 @@ fn t20_the_eject_button_ejects_and_tabs_inside_in_every_window_move_home(cx: &mu
     settle(&ws, cx);
 
     let id = format!("eject-{}", photos.display());
+    scroll_sidebar_to(cx, &format!("net-{}", photos.display()));
     let button = cx.update(|window, cx| {
         window.render_frame(cx);
         window.try_find(SharedString::from(id.clone()))

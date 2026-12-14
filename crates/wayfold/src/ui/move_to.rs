@@ -2,6 +2,7 @@
 //! the typed text. Return runs the dialog's primary mode on the highlighted folder (Move for
 //! "Move or Copy to…", Copy for "Copy to…", RD-13), ⌥Return the other one.
 
+use crate::ui::dialog_chrome;
 use crate::ui::fileops::{folder_label, transfer_subject};
 use crate::ui::folder_history::destination_hits;
 use crate::ui::workspace::Workspace;
@@ -28,7 +29,7 @@ impl Workspace {
         let workspace = cx.entity().downgrade();
         let first = std::cell::Cell::new(true);
         let title: SharedString = dialog_title(primary, &sources).into();
-        window.open_dialog(cx, move |dialog, window, cx| {
+        dialog_chrome::open(window, cx, move |dialog, window, cx| {
             if first.replace(false) {
                 state.focus_handle(cx).focus(window, cx);
             }

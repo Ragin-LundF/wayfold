@@ -4,7 +4,7 @@ use super::folders_first::env_with_dirs;
 use super::harness::{Env, keys, names, open, settle_until};
 use crate::app::actions::{Refresh, ViewIcons, ViewList};
 use crate::app::state::visible_rows;
-use crate::ui::browser::{DisplayItem, display_items};
+use crate::ui::browser::{DisplayItem, Headings, display_items};
 use crate::ui::workspace::Workspace;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
@@ -125,16 +125,33 @@ fn grouping_by_kind_heads_only_top_level_rows(cx: &mut TestAppContext) {
     expand(&ws, cx, &env.work().join("b-dir"));
     let (items, txt) = ws.read_with(cx, |w, _| {
         let tree = w.tree_rows_for(w.tab());
-        let items: Vec<String> = display_items(&tree, true)
-            .iter()
-            .map(|item| match item {
-                DisplayItem::Header(kind) => format!("# {kind}"),
-                DisplayItem::Row(i) => "  ".repeat(tree[*i].depth) + &tree[*i].entry.display_name(),
-            })
-            .collect();
-        (items, format!("# {}", tree.last().unwrap().entry.kind_label()))
+        (shown_items(&tree, &display_items(&tree, Headings::Kind)), format!("# {}", tree.last().unwrap().entry.kind_label()))
     });
     let expected = ["# Folders", "b-dir", "  sub", "  a.txt", "  i.txt", "  z.txt", "d-dir", &txt, "a.txt", "c.txt"];
+    assert_eq!(items, expected);
+}
+
+fn shown_items(tree: &[crate::app::state::TreeRow], items: &[DisplayItem]) -> Vec<String> {
+    items
+        .iter()
+        .map(|item| match item {
+            DisplayItem::Header(kind) => format!("# {kind}"),
+            DisplayItem::Group(group, n) => format!("# {} {n}", group.label()),
+            DisplayItem::Row(i) => "  ".repeat(tree[*i].depth) + &tree[*i].entry.display_name(),
+        })
+        .collect()
+}
+
+#[gpui_kit::test]
+fn folder_groups_count_and_head_only_top_level_rows(cx: &mut TestAppContext) {
+    let env = tree_env();
+    let (ws, cx) = open(cx, &env);
+    expand(&ws, cx, &env.work().join("b-dir"));
+    let items = ws.read_with(cx, |w, _| {
+        let (tree, items) = w.display_for(w.tab());
+        shown_items(&tree, &items)
+    });
+    let expected = ["# Folders 2", "b-dir", "  sub", "  a.txt", "  i.txt", "  z.txt", "d-dir", "# Files 2", "a.txt", "c.txt"];
     assert_eq!(items, expected);
 }
 

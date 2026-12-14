@@ -4,7 +4,7 @@
 //! shared with the sidebar, so two copies never overwrite each other's saves.
 
 use crate::ui::browser::{format_time, icon};
-use crate::ui::fileops::field;
+use crate::ui::dialog_chrome::field;
 use crate::ui::theme::{Palette, palette};
 use crate::ui::workspace::Workspace;
 use gpui_kit::base::actions::Confirm;

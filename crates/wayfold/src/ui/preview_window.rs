@@ -3,8 +3,9 @@
 //! a PDF it shows in PDFKit's reader (T-244) and media in AVKit's player (T-249), which keep the
 //! keyboard when clicked until Esc or until the file goes away.
 
+use crate::app::settings_model::Mode;
 use crate::ui::pdf_reader::{PdfReader, pdf_key};
-use crate::ui::preview::{render_pdf_reader, render_preview};
+use crate::ui::preview::{inspector_title, render_pdf_reader, render_preview};
 use crate::ui::theme::{MIN_LIST_W, NARROW_W, palette};
 use crate::ui::workspace::{Prefs, Workspace};
 use gpui_kit::*;
@@ -13,16 +14,20 @@ use std::time::Duration;
 /// Side pane width limits while dragging its left edge.
 pub const PREVIEW_MIN_W: f32 = 220.;
 pub const PREVIEW_MAX_W: f32 = 900.;
+/// Frame's inspector: its share of the window, and of a window comparing a pair (R16).
+pub const FRAME_SHARE: f32 = 0.42;
+pub const FRAME_PAIR_SHARE: f32 = 0.5;
 /// Top strip of the panel that must stay on a display, so its title bar can be grabbed.
 const TITLE_BAR_H: f32 = 28.;
 const MIN_TITLE_BAR_VISIBLE_W: f32 = 80.;
 const SAVE_DELAY: Duration = Duration::from_millis(300);
 
 /// Widest side pane that leaves the file list usable in a window `viewport_w` wide beside a
-/// `sidebar_w` sidebar. Narrow windows overlay the pane over sidebar and list instead.
-pub fn max_side_preview_width(viewport_w: f32, sidebar_w: f32) -> f32 {
+/// `sidebar_w` sidebar. Narrow windows overlay the pane over sidebar and list instead. Frame's share of a wide window
+/// may pass `PREVIEW_MAX_W` (TH-20).
+pub fn max_side_preview_width(viewport_w: f32, sidebar_w: f32, frame: bool) -> f32 {
     let room = if viewport_w <= NARROW_W { viewport_w - MIN_LIST_W } else { viewport_w - sidebar_w - MIN_LIST_W };
-    room.clamp(PREVIEW_MIN_W, PREVIEW_MAX_W)
+    if frame { room.max(PREVIEW_MIN_W) } else { room.clamp(PREVIEW_MIN_W, PREVIEW_MAX_W) }
 }
 
 impl Workspace {
@@ -56,16 +61,28 @@ impl Workspace {
 
     /// Width the side pane takes in a main window `viewport_w` wide (0 when the preview is hidden
     /// or in a panel). Clamped here too, so a smaller window or a bad prefs value never hides the list.
+    /// Frame has its own width: a share of the window, wider for a pair, until the user drags it (TH-20).
     pub fn side_preview_width(&self, viewport_w: f32) -> f32 {
         if !self.preview_open || self.prefs.preview_window {
             return 0.;
         }
-        self.prefs.preview_width.clamp(PREVIEW_MIN_W, max_side_preview_width(viewport_w, self.sidebar_width(viewport_w)))
+        let wanted = if self.mode == Mode::Frame {
+            let share = if self.pin.is_some() { FRAME_PAIR_SHARE } else { FRAME_SHARE };
+            self.prefs.frame_width.unwrap_or(viewport_w * share)
+        } else {
+            self.prefs.preview_width
+        };
+        wanted.clamp(PREVIEW_MIN_W, max_side_preview_width(viewport_w, self.sidebar_width(viewport_w), self.mode == Mode::Frame))
     }
 
     pub fn resize_side_preview(&mut self, width: f32, viewport_w: f32, cx: &mut Context<Self>) {
-        let width = width.clamp(PREVIEW_MIN_W, max_side_preview_width(viewport_w, self.sidebar_width(viewport_w)));
-        self.update_prefs_soon(cx, |p| p.preview_width = width);
+        let width =
+            width.clamp(PREVIEW_MIN_W, max_side_preview_width(viewport_w, self.sidebar_width(viewport_w), self.mode == Mode::Frame));
+        if self.mode == Mode::Frame {
+            self.update_prefs_soon(cx, |p| p.frame_width = Some(width));
+        } else {
+            self.update_prefs_soon(cx, |p| p.preview_width = width);
+        }
         cx.notify();
     }
 
@@ -105,12 +122,13 @@ fn open_panel(ws: WeakEntity<Workspace>, cx: &mut App) {
         return;
     }
     let main = w.main_window;
+    let title = inspector_title(w.mode);
     let (bounds, display_id) = saved_panel_bounds(w, cx).unwrap_or_else(|| (Bounds::centered(None, size(px(420.), px(560.)), cx), None));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id,
         window_min_size: Some(size(px(240.), px(200.))),
-        titlebar: Some(TitlebarOptions { title: Some("Preview".into()), ..Default::default() }),
+        titlebar: Some(TitlebarOptions { title: Some(title.into()), ..Default::default() }),
         kind: WindowKind::Floating,
         focus: false,
         ..Default::default()
@@ -140,6 +158,8 @@ pub struct PreviewPanel {
     pub(crate) reader: PdfReader,
     /// Focused while a PDF is read, so Esc reaches the panel even after a click on its header.
     focus: FocusHandle,
+    /// The window title, which follows the mode like the header (TH-19).
+    title: &'static str,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -191,7 +211,15 @@ impl PreviewPanel {
                     .ok();
             }),
         ];
-        Self { workspace: ws.downgrade(), main, reader: PdfReader::default(), focus: cx.focus_handle(), _subscriptions: subscriptions }
+        let title = inspector_title(ws.read(cx).mode);
+        Self {
+            workspace: ws.downgrade(),
+            main,
+            reader: PdfReader::default(),
+            focus: cx.focus_handle(),
+            title,
+            _subscriptions: subscriptions,
+        }
     }
 
     /// True while a PDF is read or a player is shown: a click into it keeps the keyboard here.
@@ -217,11 +245,17 @@ impl PreviewPanel {
 impl Render for PreviewPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(ws) = self.workspace.upgrade() else { return div().into_any_element() };
+        let title = inspector_title(ws.read(cx).mode);
+        if title != self.title {
+            self.title = title;
+            window.set_window_title(title);
+        }
         let wanted = ws.read(cx).focused_entry().as_ref().and_then(pdf_key);
         let was_reading = self.keeps_keyboard(cx);
         self.reader.sync(wanted.as_ref(), &ws, window, cx);
         let opening = wanted.as_ref().is_some_and(|key| self.reader.state.is_loading(key));
         let reader = self.reader.shown_view(wanted.as_ref());
+        ws.read(cx).drop_unwanted_thumbnails(window);
         let preview = ws.update(cx, |w, cx| match reader {
             Some(reader) => {
                 w.reset_media(cx);

@@ -2,6 +2,7 @@
 //! state built from these types and never performs I/O itself.
 
 pub mod archive;
+pub mod background;
 pub mod changes;
 pub mod checksum;
 pub mod color;

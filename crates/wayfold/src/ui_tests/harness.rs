@@ -243,6 +243,23 @@ pub fn scroll_to(cx: &mut VisualTestContext, body: &'static str, id: &'static st
     panic!("{id} never scrolled into view");
 }
 
+/// Scrolls the sidebar until the element with the debug selector `selector` lies wholly inside it; also when it is
+/// scrolled out so far that it is not in the test snapshot (TH-26's taller bars leave its bottom rows less room).
+pub fn scroll_sidebar_to(cx: &mut VisualTestContext, selector: &str) {
+    let selector: &'static str = selector.to_owned().leak();
+    for _ in 0..30 {
+        cx.update(|window, cx| window.render_frame(cx));
+        let body = cx.debug_bounds("sidebar-scroll").expect("the sidebar is drawn");
+        let item = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is drawn"));
+        if item.top() >= body.top() && item.bottom() <= body.bottom() {
+            return;
+        }
+        let up = if item.top() < body.top() { 60. } else { -60. };
+        cx.simulate_event(ScrollEvent { position: body.center(), delta: ScrollDelta::Pixels(point(px(0.), px(up))), ..Default::default() });
+    }
+    panic!("{selector} never scrolled into view");
+}
+
 /// True when the control `id` can be clicked inside the scrolled element with the debug selector `body`.
 pub fn in_view(cx: &mut VisualTestContext, body: &'static str, id: &'static str) -> bool {
     let control = cx.update(|window, cx| {

@@ -256,13 +256,13 @@ fn rd19_back_on_the_overview_shows_the_folder_behind_it(cx: &mut TestAppContext)
     let (ws, cx) = open(cx, &env);
 
     keys(&ws, cx, "cmd-t");
-    assert_eq!(find(cx, "back").and_then(|b| b.disabled()), None, "a fresh Overview tab can go back");
-    assert_eq!(find(cx, "fwd").and_then(|b| b.disabled()), Some(true));
-    click(&ws, cx, "back");
+    assert_eq!(find(cx, ("back", 0usize)).and_then(|b| b.disabled()), None, "a fresh Overview tab can go back");
+    assert_eq!(find(cx, ("fwd", 0usize)).and_then(|b| b.disabled()), Some(true));
+    click(&ws, cx, ("back", 0usize));
     assert_eq!((on_overview(&ws, cx), location(&ws, cx)), (false, env.work()));
     assert_eq!(names(&ws, cx), ["a.txt"]);
-    assert_eq!(find(cx, "back").and_then(|b| b.disabled()), Some(true), "no history before the folder");
-    assert_eq!(find(cx, "fwd").and_then(|b| b.disabled()), Some(true), "the Overview is no step to go forward to");
+    assert_eq!(find(cx, ("back", 0usize)).and_then(|b| b.disabled()), Some(true), "no history before the folder");
+    assert_eq!(find(cx, ("fwd", 0usize)).and_then(|b| b.disabled()), Some(true), "the Overview is no step to go forward to");
 }
 
 #[gpui_kit::test]

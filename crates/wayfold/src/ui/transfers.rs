@@ -1,8 +1,9 @@
-//! Transfer queue drawer and conflict dialog (F03), and the sidebar's activity card with its key-bar chip
+//! Transfer queue drawer and conflict dialog (F03), and the sidebar's activity card with its footer chip
 //! (RD-10). Workers report through events; this file only turns them into view state and forwards user decisions.
 
 use crate::terminal_view::StatusBadge;
 use crate::ui::browser::icon;
+use crate::ui::dialog_chrome::{self, footer};
 use crate::ui::theme::{PANE_HEADER_H, Palette, STATUS_H, palette};
 use crate::ui::workspace::Workspace;
 use gpui_kit::base::Progress as BaseProgress;
@@ -388,7 +389,7 @@ fn open_conflict_dialog(handle: Rc<TransferHandle>, source: PathBuf, existing: P
     let folders = !remote && is_folder(&source) && is_folder(&existing);
     let apply_all = Rc::new(Cell::new(false));
     let unanswered = SkipIfUnanswered { handle, answered: Rc::new(Cell::new(false)) };
-    window.open_dialog(cx, move |dialog, _, cx| {
+    dialog_chrome::open(window, cx, move |dialog, _, cx| {
         let (handle, answered) = (&unanswered.handle, &unanswered.answered);
         let p = palette(cx);
         let choose = |action: ConflictAction, handle: Rc<TransferHandle>, apply_all: Rc<Cell<bool>>, answered: Rc<Cell<bool>>| {
@@ -427,13 +428,7 @@ fn open_conflict_dialog(handle: Rc<TransferHandle>, source: PathBuf, existing: P
                     )),
             )
             .footer(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .justify_end()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(p.line)
+                footer(cx)
                     .child(Button::new("skip").label("Skip").on_click(choose(ConflictAction::Skip, h.clone(), a.clone(), d.clone())))
                     .child(Button::new("keep").label("Keep Both").on_click(choose(
                         ConflictAction::KeepBoth,
@@ -479,34 +474,43 @@ pub fn render_queue(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElem
         .id("queue")
         .debug_selector(|| "queue".into())
         .size_full()
-        .bg(p.panel)
         .child(
             h_flex()
                 .flex_none()
                 .h(px(PANE_HEADER_H))
-                .px_4()
+                .px_3()
                 .gap_2()
+                .text_sm()
                 .border_b_1()
                 .border_color(p.line)
-                .child(div().font_weight(FontWeight::SEMIBOLD).child("Transfer queue"))
+                .child(icon("arrow-down-up").small().text_color(p.muted))
+                .child(div().font_weight(FontWeight::MEDIUM).child("Transfer queue"))
                 .child(div().flex_1())
                 .child(Button::new("queue-clear").ghost().label("Clear finished").on_click(cx.listener(|w, _, _, cx| {
                     w.transfers.retain(|t| !t.state.is_final());
                     cx.notify();
                 })))
-                .child(Button::new("queue-close").ghost().icon(icon("x")).tooltip("Close").on_click(cx.listener(|w, _, _, cx| {
-                    w.queue_open = false;
-                    cx.notify();
-                }))),
+                .child(
+                    Button::new("queue-close")
+                        .ghost()
+                        .icon(icon("x"))
+                        .accessibility_label("Close transfers")
+                        .tooltip("Close transfers")
+                        .on_click(cx.listener(|w, _, _, cx| {
+                            w.queue_open = false;
+                            cx.notify();
+                        })),
+                ),
         )
         .child(
             v_flex()
                 .id("queue-list")
                 .flex_1()
                 .overflow_y_scroll()
-                .px_4()
+                .p_2()
+                .gap_1()
                 .when(w.transfers.is_empty(), |d| {
-                    d.child(div().py_3().text_color(p.muted).child("No transfers. Select, copy or cut, navigate, then paste."))
+                    d.child(div().px_1().py_1().text_color(p.muted).child("No transfers. Select, copy or cut, navigate, then paste."))
                 })
                 .children(w.transfers.iter().rev().map(|t| {
                     let pct = t.percent();
@@ -528,11 +532,14 @@ pub fn render_queue(w: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElem
                         ),
                         None => format!("{:?} · calculating…", t.state),
                     };
+                    // TH-16: each transfer is a row of the file list's shape: 10 pt corners, the hover tint.
                     v_flex()
+                        .flex_none()
+                        .px_3()
                         .py_2()
                         .gap_1()
-                        .border_b_1()
-                        .border_color(p.line.opacity(0.5))
+                        .rounded(px(10.))
+                        .hover(|s| s.bg(p.hover))
                         .child(
                             h_flex()
                                 .gap_2()
@@ -737,11 +744,13 @@ pub fn render_activity_card(w: &Workspace, cx: &mut Context<Workspace>) -> Optio
         .role(Role::Status)
         .aria_label(SharedString::from(activity_label(transfers.as_ref(), agent, false)))
         .flex_none()
-        .m_2()
-        .p_2()
+        .mx_2()
+        .mt_2()
+        .px_3()
+        .py_2()
         .gap_2()
-        .rounded_lg()
-        .bg(p.canvas)
+        .rounded_xl()
+        .bg(p.glass)
         .border_1()
         .border_color(p.line)
         .shadow_sm()
@@ -799,7 +808,7 @@ fn transfer_row(t: &TransferView, p: &Palette) -> impl IntoElement {
         .child(
             h_flex()
                 .gap_2()
-                .child(div().flex_1().min_w_0().truncate().child(SharedString::from(t.label.clone())))
+                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(SharedString::from(t.label.clone())))
                 .when_some(percent.filter(|_| !failed), |d, pct| d.child(div().text_xs().text_color(p.muted).child(format!("{pct:.0}%")))),
         )
         .child(match percent {
@@ -888,7 +897,7 @@ fn sliding_segment(track: Bounds<Pixels>, color: Hsla, radius: Pixels, window: &
     Some(segment)
 }
 
-/// The key bar's chip while the sidebar is hidden: a failure or conflict icon, the first live transfer
+/// The footer's chip while the sidebar is hidden: a failure or conflict icon, the first live transfer
 /// with a mini bar and an agent dot; a click shows the sidebar and its card.
 pub fn render_activity_chip(w: &Workspace, cx: &mut Context<Workspace>) -> Option<Button> {
     let transfers = TransferSummary::of(w);

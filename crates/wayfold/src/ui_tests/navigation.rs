@@ -135,7 +135,7 @@ fn rd06_click_on_the_empty_breadcrumb_area_edits_that_pane(cx: &mut TestAppConte
 
     cx.update(|window, cx| window.render_frame(cx));
     let row = cx.debug_bounds(format!("crumbs-{other}").leak()).expect("crumbs not painted");
-    // The row's 12-pt left padding, right of the split handle and before the first crumb.
+    // The row's 9-pt left padding, before the first crumb.
     cx.simulate_click(point(row.left() + px(8.), row.center().y), Modifiers::none());
     settle(&ws, cx);
     let (active, editing) = ws.read_with(cx, |w, _| (w.active_pane, w.path_editing));
@@ -143,6 +143,39 @@ fn rd06_click_on_the_empty_breadcrumb_area_edits_that_pane(cx: &mut TestAppConte
     assert!(painted(cx, &format!("path-field-{other}")));
     let text = ws.read_with(cx, |w, cx| w.path_input.read(cx).value().to_string());
     assert_eq!(text, locations(&ws, cx)[other].display().to_string(), "the field holds the clicked pane's path");
+}
+
+/// TH-08: Back and Forward live in each pane's path row; a press there moves that pane's history and activates it.
+#[gpui_kit::test]
+fn th08_back_and_forward_in_the_path_row_move_only_their_panes_history(cx: &mut TestAppContext) {
+    let env = env_with_dirs(&["a.txt"], &["sub"]);
+    let (work, sub) = (env.work(), env.work().join("sub"));
+    let (ws, cx) = open(cx, &env);
+    cx.dispatch_action(ToggleSplit);
+    ws.update_in(cx, |w, window, cx| {
+        w.activate_pane(1, window, cx);
+        w.navigate(sub.clone(), cx);
+        w.activate_pane(0, window, cx);
+    });
+    settle(&ws, cx);
+    let press = |cx: &mut VisualTestContext, id: &'static str| {
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.click((id, 1usize), cx);
+        });
+        settle(&ws, cx);
+    };
+
+    press(cx, "back");
+    assert_eq!(locations(&ws, cx), [work.clone(), work.clone()], "Back in the right pane's row went back there only");
+    assert_eq!(ws.read_with(cx, |w, _| w.active_pane), 1, "the press activated its pane");
+    press(cx, "fwd");
+    assert_eq!(locations(&ws, cx), [work.clone(), sub], "Forward returns to the folder");
+    let disabled = cx.update(|window, cx| {
+        window.render_frame(cx);
+        (window.find(("back", 1usize)).disabled(), window.find(("fwd", 1usize)).disabled())
+    });
+    assert_eq!(disabled, (None, Some(true)), "the buttons follow the pane's history");
 }
 
 #[gpui_kit::test]

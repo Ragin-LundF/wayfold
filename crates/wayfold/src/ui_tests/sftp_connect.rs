@@ -46,7 +46,7 @@ fn key_blob(seed: u8) -> Vec<u8> {
 }
 
 /// Judges the host key like the real client, then logs every login it is handed.
-struct FakeServer {
+pub(super) struct FakeServer {
     /// A test may swap it between connections (a changed key).
     host_key: Mutex<Vec<u8>>,
     known_hosts_file: PathBuf,
@@ -165,7 +165,7 @@ fn known_hosts_file(env: &Env) -> PathBuf {
     env.root.join("home/.ssh/known_hosts")
 }
 
-fn install(env: &Env, cx: &mut VisualTestContext, agent_works: bool) -> Arc<FakeServer> {
+pub(super) fn install(env: &Env, cx: &mut VisualTestContext, agent_works: bool) -> Arc<FakeServer> {
     install_with(env, cx, (!agent_works).then_some(SftpError::NoAgent))
 }
 
@@ -186,11 +186,11 @@ fn install_with(env: &Env, cx: &mut VisualTestContext, agent_error: Option<SftpE
 }
 
 /// The fake's key is trusted for `host` before the test connects.
-fn pre_trust(env: &Env, host: &str, port: u16) {
+pub(super) fn pre_trust(env: &Env, host: &str, port: u16) {
     HostKeys::at(known_hosts_file(env)).trust(host, port, &key_blob(5)).unwrap();
 }
 
-fn connect(ws: &Entity<Workspace>, cx: &mut VisualTestContext, url: &str) -> Entity<SftpConnectView> {
+pub(super) fn connect(ws: &Entity<Workspace>, cx: &mut VisualTestContext, url: &str) -> Entity<SftpConnectView> {
     start(ws, cx, url);
     sheet(ws, cx)
 }
@@ -206,7 +206,13 @@ fn sheet(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<SftpConne
     view.and_then(|v| v.downcast::<SftpConnectView>().ok()).expect("the dialog shows the SFTP sheet")
 }
 
-fn wait_for(ws: &Entity<Workspace>, view: &Entity<SftpConnectView>, cx: &mut VisualTestContext, what: &str, done: fn(&Stage) -> bool) {
+pub(super) fn wait_for(
+    ws: &Entity<Workspace>,
+    view: &Entity<SftpConnectView>,
+    cx: &mut VisualTestContext,
+    what: &str,
+    done: fn(&Stage) -> bool,
+) {
     settle_until(ws, cx, what, |cx| view.read_with(cx, |v, _| done(&v.stage)));
     cx.update(|window, cx| window.render_frame(cx));
 }
@@ -258,7 +264,7 @@ fn is_host_key(stage: &Stage) -> bool {
     matches!(stage, Stage::HostKey { .. })
 }
 
-fn is_credentials(stage: &Stage) -> bool {
+pub(super) fn is_credentials(stage: &Stage) -> bool {
     matches!(stage, Stage::Credentials { .. })
 }
 

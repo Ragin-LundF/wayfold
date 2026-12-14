@@ -88,6 +88,15 @@ pub fn free_space_at(path: &Path) -> Option<u64> {
     free_space_of(&MOUNTS.read().unwrap(), path)
 }
 
+/// The cached mount holding `path`, hidden mounts included; `None` for a server folder or before the first read
+/// (it never reads the kernel, so it is safe on the UI thread).
+pub fn mount_at(path: &Path) -> Option<Mount> {
+    if super::is_virtual(path) {
+        return None;
+    }
+    mount_of(&MOUNTS.read().unwrap(), path).cloned()
+}
+
 /// The free space of every cached mount as shown ([`format_size`](super::format_size)), hidden ones included:
 /// two reads differ when a shown free space changed, not on every byte written.
 pub fn free_spaces() -> Vec<Option<String>> {

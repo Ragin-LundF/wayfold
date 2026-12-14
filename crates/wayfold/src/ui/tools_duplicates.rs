@@ -3,14 +3,14 @@
 //! keep to the Trash (undoable in the browser). No copy is preselected: the user picks the keeper of
 //! each group (T365-Q2), and there is no control that could trash it.
 
-use crate::ui::browser::format_time;
+use crate::ui::browser::{format_time, glyph_item};
 use crate::ui::fileops::{Segment, segmented};
 use crate::ui::remote_delete::AfterDelete;
 use crate::ui::theme::{Palette, palette};
 use crate::ui::tools_diskusage::DiskUsageView;
 use crate::ui::workspace::{CancelGuard, Workspace};
 use gpui_kit::component::button::Button;
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
@@ -441,7 +441,7 @@ impl DuplicatesView {
             .child(div().flex_none().w(px(56.)).text_xs().text_color(if role == "keeper" { p.accent } else { p.muted }).child(role))
             .context_menu(move |menu, _, _| {
                 let (path, disk_usage) = (path.clone(), disk_usage.clone());
-                menu.item(PopupMenuItem::new("Show in Browser").on_click(move |_, window, cx| {
+                menu.item(glyph_item("Show in Browser", "folder-search").on_click(move |_, window, cx| {
                     disk_usage.update(cx, |du, cx| du.reveal_path(path.clone(), window, cx)).ok();
                 }))
             })

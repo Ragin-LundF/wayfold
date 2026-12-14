@@ -6,7 +6,7 @@ use crate::ui::media_player::{STAND_IN_PLAYERS, media_key};
 use crate::ui::pdf_reader::{ReaderState, pdf_key};
 use crate::ui::preview::{PreviewKey, RECENT_IMAGE_BYTES, RECENT_IMAGES};
 use crate::ui::preview_window::{PREVIEW_MAX_W, PREVIEW_MIN_W, PreviewPanel};
-use crate::ui::theme::{MIN_LIST_W, PREVIEW_W, SIDEBAR_W};
+use crate::ui::theme::{MIN_LIST_W, PREVIEW_W, default_sidebar_w};
 use crate::ui::workspace::{Prefs, Workspace};
 use gpui_kit::base::Root;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
@@ -287,10 +287,11 @@ fn the_side_preview_leaves_the_file_list_usable_in_a_window_just_over_narrow(cx:
     cx.dispatch_action(TogglePreview);
 
     drag_handle_to(cx, 10., None);
-    let widest = 950. - SIDEBAR_W - MIN_LIST_W;
+    let sidebar_w = default_sidebar_w(950.);
+    let widest = 950. - sidebar_w - MIN_LIST_W;
     assert_eq!(ws.read_with(cx, |w, _| w.prefs.preview_width), widest);
     let handle = resize_handle(cx).expect("handle after drag");
-    assert_eq!(handle.left(), px(SIDEBAR_W + MIN_LIST_W), "sidebar and list keep their room");
+    assert_eq!(handle.left(), px(sidebar_w + MIN_LIST_W), "sidebar and list keep their room");
 }
 
 #[gpui_kit::test]
@@ -929,7 +930,7 @@ fn the_preview_says_a_model_opens_and_decodes_nothing_meanwhile(cx: &mut TestApp
 
 /// The image's height limit follows the window instead of a fixed 480 pt box: a portrait photo in a
 /// tall window with a wide pane is decoded and drawn taller than that, its element as tall as the
-/// drawn image (no empty bands), with the size line still in view.
+/// drawn image (no empty bands), with the details still in view.
 #[gpui_kit::test]
 fn the_image_uses_the_height_of_a_tall_window(cx: &mut TestAppContext) {
     let env = Env::new(&[]);
@@ -944,10 +945,11 @@ fn the_image_uses_the_height_of_a_tall_window(cx: &mut TestAppContext) {
     let height = painted_image(&ws, cx).size(0).height.0 as f32;
     let scale = cx.update(|window, _| window.scale_factor());
     assert!(height > 480. * scale, "decoded {height} px high at scale {scale}");
-    let (drawn, size_line) = drawn_image(cx, 2. / 3.);
+    let (drawn, _) = drawn_image(cx, 2. / 3.);
     assert!(drawn.size.height > px(480.), "drawn {drawn:?}");
-    // Limited by the window's height: the size line ends just above the window's bottom.
-    assert!(size_line.bottom() <= px(1200.) && size_line.bottom() > px(1100.), "the size line stays in view: {size_line:?}");
+    // Limited by the window's height: the details under the image end just above the window's bottom.
+    let details = cx.debug_bounds("preview-info").expect("details are drawn");
+    assert!(details.bottom() <= px(1200.) && details.bottom() > px(1100.), "the details stay in view: {details:?}");
 }
 
 /// A portrait image in a short window is limited by the window's height, so a taller window decodes
@@ -1067,6 +1069,34 @@ fn a_song_shows_its_cover_file_or_a_placeholder_and_frees_the_cover_with_the_pla
     assert!(!painted(cx, "preview-cover"), "no cover for a song without one");
     assert_eq!(Arc::strong_count(&cover), 1, "only this test still holds the old cover");
     assert!(!cx.update(|window, _| window.has_image_atlas_entry(&cover)), "its texture is freed");
+    close_preview(&ws, cx);
+}
+
+/// TH-13b F1: a peek at a film item hides the playing song's player but keeps it; leaving shows the same player.
+#[gpui_kit::test]
+fn hovering_a_film_item_keeps_the_playing_song(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    write_wav(&env.work().join("song.wav"));
+    for name in ["song.png", "pic.png"] {
+        image::RgbImage::from_pixel(30, 20, image::Rgb([200, 90, 20])).save(env.work().join(name)).unwrap();
+    }
+    STAND_IN_PLAYERS.set(true);
+    let (ws, cx) = open(cx, &env);
+    cx.dispatch_action(TogglePreview);
+    select(&ws, cx, env.work().join("song.wav"));
+    settle_until(&ws, cx, "the song's player is shown", |cx| painted(cx, "preview-player"));
+    let cover = shown_cover(&ws, cx).expect("the player holds the cover");
+
+    let film = cx.debug_bounds("film-pic.png").expect("the picture is in the filmstrip");
+    cx.simulate_mouse_move(film.center(), None, gpui_kit::Modifiers::none());
+    settle(&ws, cx);
+    assert!(!painted(cx, "preview-player"), "the stage shows the candidate");
+    assert!(shown_cover(&ws, cx).is_some_and(|c| Arc::ptr_eq(&c, &cover)), "the player stays");
+
+    cx.simulate_mouse_move(point(px(5.), px(5.)), None, gpui_kit::Modifiers::none());
+    settle(&ws, cx);
+    assert!(painted(cx, "preview-player"), "leaving shows the player again");
+    assert!(shown_cover(&ws, cx).is_some_and(|c| Arc::ptr_eq(&c, &cover)), "the same player, not a new open");
     close_preview(&ws, cx);
 }
 

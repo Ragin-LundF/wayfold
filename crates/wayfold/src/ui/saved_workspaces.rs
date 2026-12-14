@@ -4,10 +4,10 @@
 use crate::app::actions::{DeleteWorkspace, RenameWorkspace, SaveWorkspace, SwitchWorkspace};
 use crate::app::saved_workspace::{SavedTerminal, SavedWorkspace, load_all, read_all, update_all};
 use crate::app::state::restore_panes;
-use crate::ui::fileops::{field, footer};
+use crate::ui::dialog_chrome::{self, field, footer, primary_button};
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::command::{Command, CommandItem, CommandState};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::*;
@@ -131,7 +131,7 @@ impl Workspace {
         }
         let what = if running == 1 { "1 transfer is".to_string() } else { format!("{running} transfers are") };
         let workspace = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |alert, _, _| {
+        dialog_chrome::open_alert(window, cx, move |alert, _, _| {
             let (workspace, name) = (workspace.clone(), name.clone());
             alert
                 .confirm()
@@ -193,7 +193,7 @@ impl Workspace {
         let state = cx.new(|cx| CommandState::new(window, cx));
         let workspace = cx.entity().downgrade();
         let first = Cell::new(true);
-        window.open_dialog(cx, move |dialog, window, cx| {
+        dialog_chrome::open(window, cx, move |dialog, window, cx| {
             if first.replace(false) {
                 state.focus_handle(cx).focus(window, cx);
             }
@@ -254,7 +254,7 @@ impl Workspace {
             })
         };
         let first = Cell::new(true);
-        window.open_dialog(cx, move |dialog, window, cx| {
+        dialog_chrome::open(window, cx, move |dialog, window, cx| {
             if first.replace(false) {
                 input.focus_handle(cx).focus(window, cx);
                 input.update(cx, |s, cx| s.select_all(window, cx));
@@ -268,7 +268,7 @@ impl Workspace {
                 .footer(
                     footer(cx)
                         .child(Button::new("workspace-name-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
-                        .child(Button::new("workspace-name-ok").primary().label(ok).on_click(move |_, window, cx| {
+                        .child(primary_button("workspace-name-ok").label(ok).on_click(move |_, window, cx| {
                             if on_click(window, cx) {
                                 window.close_dialog(cx);
                             }

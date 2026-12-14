@@ -350,7 +350,7 @@ fn rd10_the_card_lists_three_transfers_and_a_more_line_opens_the_queue(cx: &mut 
 fn rd10_pause_and_cancel_fit_in_the_card_at_the_narrowest_sidebar(cx: &mut TestAppContext) {
     let (_env, _out, ws, cx) = paused_transfer(cx);
     ws.update(cx, |w, cx| {
-        w.prefs.sidebar_width = crate::ui::pane_resize::SIDEBAR_MIN_W;
+        w.prefs.sidebar_width = Some(crate::ui::pane_resize::SIDEBAR_MIN_W);
         cx.notify();
     });
     let id = ws.read_with(cx, |w, _| w.transfers[0].id.clone());
@@ -474,7 +474,7 @@ fn rd10_the_chip_shows_the_running_transfer_and_an_alert_for_a_failed_one(cx: &m
     ws.update_in(cx, |w, window, cx| w.toggle_sidebar(window, cx));
     let running = ws.read_with(cx, |w, _| w.transfers[1].id.clone());
 
-    assert!(try_find(cx, "activity-chip").is_some(), "the key bar shows the chip");
+    assert!(try_find(cx, "activity-chip").is_some(), "the footer shows the chip");
     assert!(cx.debug_bounds(format!("activity-chip-transfer-{running}").leak()).is_some(), "the chip names the running transfer");
     assert!(cx.debug_bounds("activity-chip-alert").is_some(), "the alert icon tells about the failure");
     cancel_all(&ws, cx);
@@ -550,7 +550,7 @@ fn rd10_a_hidden_sidebar_shows_the_chip_and_clicking_it_shows_the_sidebar(cx: &m
 
     ws.update_in(cx, |w, window, cx| w.toggle_sidebar(window, cx));
     assert!(try_find(cx, "activity-card").is_none(), "the card went with the sidebar");
-    let label = label_of(cx, "activity-chip").expect("the key bar shows the chip");
+    let label = label_of(cx, "activity-chip").expect("the footer shows the chip");
     assert!(label.starts_with("Show activity: 1 transfer"), "{label}");
 
     cx.update(|window, cx| window.click("activity-chip", cx));

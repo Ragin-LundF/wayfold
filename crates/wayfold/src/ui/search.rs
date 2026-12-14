@@ -1,11 +1,13 @@
 //! Search (S01/S02): Filter (default, current folder), scoped Spotlight, recursive filename
 //! scan, content/regex. A new query drops the previous task, which cancels its worker.
 
+use crate::app::settings_model::Settings;
 use crate::app::state::TabId;
-use crate::ui::browser::{entry_context_menu, entry_icon, format_time, select_for_context, size_cell, tag_dots};
-use crate::ui::fileops::{field, footer};
+use crate::ui::browser::{entry_context_menu, format_time, row_look, select_for_context, size_cell, tag_dots};
+use crate::ui::dialog_chrome::{self, field, footer, primary_button};
+use crate::ui::file_visual::entry_visual;
 use crate::ui::keyboard_menu::{anchor_path, is_anchor, record_row};
-use crate::ui::theme::{PANE_HEADER_H, ROW_H, palette};
+use crate::ui::theme::{self, PANE_HEADER_H, ROW_H, palette};
 use crate::ui::workspace::{CancelGuard, Workspace};
 use gpui_kit::base::{ElementExt as _, TestTextExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -88,14 +90,15 @@ enum Hit {
     Content(Vec<search::ContentHit>),
 }
 
-pub fn open_search_dialog(w: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+/// The Search dialog on the active tab, starting on `scope` (⌘F: the remembered one; the pane's filter button: Filter).
+pub fn open_search_dialog(w: &mut Workspace, scope: Scope, window: &mut Window, cx: &mut Context<Workspace>) {
     let initial = w.tab().filter.clone();
     let query = cx.new(|cx| InputState::new(window, cx).placeholder("Name, text or pattern").default_value(initial));
     let exts = {
         let e = w.search.extensions.clone();
         cx.new(|cx| InputState::new(window, cx).placeholder("e.g. rs, md, txt (empty = all)").default_value(e))
     };
-    let scope = Rc::new(Cell::new(w.search.scope));
+    let scope = Rc::new(Cell::new(scope));
     let regex = Rc::new(Cell::new(w.search.regex));
     let this = cx.entity().downgrade();
     let location = w.tab().location.clone();
@@ -123,7 +126,7 @@ pub fn open_search_dialog(w: &mut Workspace, window: &mut Window, cx: &mut Conte
             window.defer(cx, move |window, cx| s2(window, cx));
         }
     }));
-    window.open_dialog(cx, move |dialog, window, cx| {
+    dialog_chrome::open(window, cx, move |dialog, window, cx| {
         if first.replace(false) {
             query.focus_handle(cx).focus(window, cx);
         }
@@ -173,12 +176,13 @@ pub fn open_search_dialog(w: &mut Workspace, window: &mut Window, cx: &mut Conte
                         let _ = this2.update(cx, |w, cx| {
                             w.tab_mut().filter.clear();
                             w.search.clear();
+                            w.forget_hidden_rows();
                             cx.notify();
                         });
                         let _ = &submit_clear;
                         window.close_dialog(cx);
                     }))
-                    .child(Button::new("go").primary().label("Search").on_click(move |_, window, cx| submit(window, cx))),
+                    .child(primary_button("go").label("Search").on_click(move |_, window, cx| submit(window, cx))),
             )
     });
 }
@@ -195,6 +199,7 @@ pub(crate) fn run_search_with(w: &mut Workspace, query: String, scope: Scope, ro
     if scope == Scope::Filter || query.is_empty() {
         w.search.clear();
         w.tab_mut().filter = query;
+        w.forget_hidden_rows();
         cx.notify();
         return;
     }
@@ -440,6 +445,9 @@ fn start(
     cx.notify();
 }
 
+/// A result row's least height: a name line and a folder or snippet line.
+const TWO_LINE_ROW_H: f32 = ROW_H + 8.;
+
 /// Results list for the tab that owns the search; shows each result's folder path.
 pub fn render_results(w: &Workspace, ix: usize, room: Pixels, cx: &mut Context<Workspace>) -> AnyElement {
     let p = palette(cx);
@@ -452,10 +460,9 @@ pub fn render_results(w: &Workspace, ix: usize, room: Pixels, cx: &mut Context<W
         .px_3()
         .gap_2()
         .text_sm()
-        .bg(p.panel)
         .border_b_1()
         .border_color(p.line)
-        .child(div().font_weight(FontWeight::SEMIBOLD).child(SharedString::from(s.title.clone())))
+        .child(div().font_weight(FontWeight::MEDIUM).child(SharedString::from(s.title.clone())))
         .child({
             let text = SharedString::from(format!("{count} result(s){}", if s.running { " · searching…" } else { "" }));
             div().text_color(p.muted).child(text.clone()).test_text(text)
@@ -472,6 +479,7 @@ pub fn render_results(w: &Workspace, ix: usize, room: Pixels, cx: &mut Context<W
         .child(Button::new("search-close").ghost().label("Close results").on_click(cx.listener(|w, _, _, cx| {
             w.search.clear();
             w.tag_filter = None;
+            w.forget_hidden_rows();
             cx.notify();
         })));
     let list = uniform_list(
@@ -479,6 +487,8 @@ pub fn render_results(w: &Workspace, ix: usize, room: Pixels, cx: &mut Context<W
         count,
         cx.processor(move |w: &mut Workspace, range: std::ops::Range<usize>, _, cx| {
             let p = palette(cx);
+            // TH-16: the file rows' height and look; never below the old height, so the second line keeps its room.
+            let row_h = theme::file_row_h(cx.global::<Settings>()).max(TWO_LINE_ROW_H);
             let sel = w.panes[ix].tab().selection.clone();
             let anchor = anchor_path(w, ix);
             let rows = w.rows_for(w.panes[ix].tab());
@@ -491,6 +501,7 @@ pub fn render_results(w: &Workspace, ix: usize, room: Pixels, cx: &mut Context<W
                     let is_sel = sel.contains(&e.path);
                     let entry = e.clone();
                     let path2 = e.path.clone();
+                    let thumbnail = w.thumbnail(e, cx);
                     let row = h_flex()
                         .id(SharedString::from(format!("sr-{}", e.path.display())))
                         .debug_selector(|| format!("result-row-{}", e.path.display()))
@@ -498,18 +509,27 @@ pub fn render_results(w: &Workspace, ix: usize, room: Pixels, cx: &mut Context<W
                         .aria_label(SharedString::from(format!("{} in {}", e.display_name(), parent)))
                         .aria_selected(is_sel)
                         .w_full()
-                        .h(px(ROW_H + 8.))
+                        .h(px(row_h))
                         .px_3()
                         .gap_2()
                         .text_sm()
-                        .bg(crate::ui::browser::row_bg(is_sel, &e.tags, &p))
-                        .when(!is_sel, |d| d.hover(|s| s.bg(p.hover)))
-                        .child(entry_icon(e).small().text_color(if e.is_dir() { p.accent } else { p.muted }))
+                        .border_b_1()
+                        .border_color(p.line.opacity(0.4));
+                    let row = row_look(row, is_sel, false, &e.tags, &p)
+                        .child(entry_visual(e, theme::file_visual_size(row_h), thumbnail, &p))
                         .child(
                             v_flex()
+                                .ml(rems(theme::NAME_EXTRA_GAP_REMS))
                                 .flex_1()
                                 .min_w_0()
-                                .child(h_flex().gap_2().child(div().truncate().child(e.display_name())).child(tag_dots(e)))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(
+                                            div().truncate().when(is_sel, |d| d.font_weight(FontWeight::SEMIBOLD)).child(e.display_name()),
+                                        )
+                                        .child(tag_dots(e, &p)),
+                                )
                                 .child(div().text_xs().text_color(p.muted).truncate().child(SharedString::from(snippet.unwrap_or(parent)))),
                         )
                         .child(div().w(px(90.)).text_color(p.muted).child(size_cell(w, e, &p)))

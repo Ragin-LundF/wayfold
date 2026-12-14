@@ -23,6 +23,8 @@ use std::path::Path;
 const MAX_IMAGE_PIXELS: usize = 250_000_000;
 /// TIFF is read whole (see the module docs): 100 MP of 8-bit RGBA is about 400 MB.
 const MAX_TIFF_PIXELS: usize = 100_000_000;
+/// The start of the error for an image over the pixel cap.
+pub const TOO_LARGE: &str = "Image too large to preview";
 
 /// A decoded image: `width` × `height` is the file's size as shown (after EXIF orientation);
 /// `pixels` is fitted into the requested box, in the straight-alpha BGRA GPUI's `RenderImage` draws.
@@ -41,6 +43,19 @@ pub fn decode_image(path: &Path, fit_box: (u32, u32)) -> Result<DecodedImage, St
     decode_source(&source, fit_box)
 }
 
+/// Decodes `path` scaled to cover `cover_box` (both sides at least the box's, never enlarged), for a crop that fills it.
+pub fn decode_image_covering(path: &Path, (box_w, box_h): (u32, u32)) -> Result<DecodedImage, String> {
+    let url = CFURL::from_file_path(path).ok_or("Invalid image path")?;
+    // SAFETY: `url` is a valid CFURL and no options are passed.
+    let source = unsafe { CGImageSource::with_url(&url, None) }.ok_or("Unreadable image")?;
+    // SAFETY: as in `decode_source`.
+    let (width, height) = oriented_size(&source, unsafe { source.primary_image_index() }).ok_or("Unreadable image")?;
+    let scale = (f64::from(box_w) / width as f64).max(f64::from(box_h) / height as f64);
+    // The fitting box of the covering size: `fitted_longest_side` then picks that scale (capped at 1).
+    let fit = |side: usize| (side as f64 * scale).ceil().min(f64::from(u32::MAX)) as u32;
+    decode_source(&source, (fit(width), fit(height)))
+}
+
 /// Decodes the image file held in `data` (e.g. a song's embedded cover), like `decode_image`.
 pub fn decode_image_data(data: &CFData, fit_box: (u32, u32)) -> Result<DecodedImage, String> {
     // SAFETY: `data` is a valid CFData and no options are passed.
@@ -55,7 +70,7 @@ fn decode_source(source: &CGImageSource, fit_box: (u32, u32)) -> Result<DecodedI
     // SAFETY: `source` is a valid image source.
     let is_tiff = unsafe { source.r#type() }.is_some_and(|uti| uti.to_string() == "public.tiff");
     if width.saturating_mul(height) > if is_tiff { MAX_TIFF_PIXELS } else { MAX_IMAGE_PIXELS } {
-        return Err(format!("Image too large to preview ({width}×{height})"));
+        return Err(format!("{TOO_LARGE} ({width}×{height})"));
     }
     let thumbnail = thumbnail(source, index, fitted_longest_side((width, height), fit_box)).ok_or("Unreadable image")?;
     Ok(DecodedImage { width, height, pixels: to_bgra(&thumbnail)? })
@@ -101,7 +116,7 @@ fn thumbnail(source: &CGImageSource, index: usize, max_px: u32) -> Option<CFReta
 
 /// Draws `image` into a BGRA buffer (32-bit little-endian, premultiplied alpha first, sRGB) and
 /// un-premultiplies it: GPUI's own loader hands straight alpha to the renderer.
-fn to_bgra(image: &CGImage) -> Result<RgbaImage, String> {
+pub(super) fn to_bgra(image: &CGImage) -> Result<RgbaImage, String> {
     let (width, height) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
     let mut pixels = RgbaImage::new(u32::try_from(width).map_err(|e| e.to_string())?, u32::try_from(height).map_err(|e| e.to_string())?);
     // SAFETY: the sRGB name constant is immutable and always initialized.
@@ -125,7 +140,7 @@ fn to_bgra(image: &CGImage) -> Result<RgbaImage, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use image::codecs::jpeg::JpegEncoder;
     use image::{ImageEncoder as _, Rgb, RgbImage, Rgba};
@@ -201,7 +216,7 @@ mod tests {
     /// A PNG claiming `width` × `height`, as a decompression bomb would. ImageIO only reports the size
     /// when the pixel data is long enough to be plausible (deflate packs at most ~1000:1), so it is
     /// padded with zeros that are never decoded.
-    fn png_header(width: u32, height: u32) -> Vec<u8> {
+    pub(crate) fn png_header(width: u32, height: u32) -> Vec<u8> {
         let crc = |bytes: &[u8]| {
             let mut crc = !0u32;
             for byte in bytes {

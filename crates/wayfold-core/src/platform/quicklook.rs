@@ -1,10 +1,21 @@
 //! Quick Look through `qlmanage`: the panel and thumbnails. No child process is left behind: a
 //! new panel replaces the old one, and a thumbnail stops when its preview is no longer wanted.
+//! Row thumbnails of documents come from QLThumbnailGenerator in-process instead (TH-27).
 
+use super::image_io::to_bgra;
 use crate::pool::CancelToken;
+use block2::RcBlock;
+use image::RgbaImage;
+use objc2::AllocAnyThread as _;
+use objc2_core_foundation::CGSize;
+use objc2_foundation::{NSError, NSURL};
+use objc2_quick_look_thumbnailing::{
+    QLThumbnailGenerationRequest, QLThumbnailGenerationRequestRepresentationTypes, QLThumbnailGenerator, QLThumbnailRepresentation,
+};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -72,6 +83,59 @@ pub fn quick_look_thumbnail(path: &Path, size: u32, out_dir: &Path, cancel: &Can
     if status.success() && png.exists() { Ok(png) } else { Err(io::Error::other("no Quick Look thumbnail available")) }
 }
 
+/// Quick Look's thumbnail of a document (a PDF's first page, a Keynote cover) fitted into `max_px` × `max_px`, in the
+/// BGRA `decode_image` gives. Blocking; call on a worker. Only a real thumbnail counts, never the generic file icon.
+/// Given up when `cancel` is set or after `THUMBNAIL_PATIENCE`.
+pub fn document_thumbnail(path: &Path, max_px: u32, cancel: &CancelToken) -> Result<RgbaImage, String> {
+    let url = NSURL::from_file_path(path).ok_or("Invalid path")?;
+    let side = f64::from(max_px);
+    // SAFETY: a fresh request for a file URL with a positive size.
+    let request = unsafe {
+        QLThumbnailGenerationRequest::initWithFileAtURL_size_scale_representationTypes(
+            QLThumbnailGenerationRequest::alloc(),
+            &url,
+            CGSize::new(side, side),
+            1.0,
+            QLThumbnailGenerationRequestRepresentationTypes::Thumbnail,
+        )
+    };
+    let (sender, receiver) = sync_channel(1);
+    let handler = RcBlock::new(move |representation: *mut QLThumbnailRepresentation, _: *mut NSError| {
+        // SAFETY: Quick Look passes a valid representation, or null when it made none.
+        let pixels = match unsafe { representation.as_ref() } {
+            Some(representation) => to_bgra(&*unsafe { representation.CGImage() }),
+            None => Err("No thumbnail".to_string()),
+        };
+        let _ = sender.try_send(pixels);
+    });
+    // SAFETY: the shared generator is thread-safe; the handler is called once when the request is over.
+    let generator = unsafe { QLThumbnailGenerator::sharedGenerator() };
+    unsafe { generator.generateBestRepresentationForRequest_completionHandler(&request, &handler) };
+    // SAFETY: `request` is the one handed to this generator above.
+    wait_for_thumbnail(&receiver, cancel, THUMBNAIL_PATIENCE, || unsafe { generator.cancelRequest(&request) })
+}
+
+/// Waits for the generator's answer; calls `stop` and gives up when `cancel` is set or after `patience`.
+fn wait_for_thumbnail<T>(
+    receiver: &Receiver<Result<T, String>>,
+    cancel: &CancelToken,
+    patience: Duration,
+    stop: impl FnOnce(),
+) -> Result<T, String> {
+    let deadline = Instant::now() + patience;
+    loop {
+        match receiver.recv_timeout(WAIT_SLICE) {
+            Ok(pixels) => return pixels,
+            Err(RecvTimeoutError::Disconnected) => return Err("No thumbnail".into()),
+            Err(RecvTimeoutError::Timeout) if cancel.is_cancelled() || Instant::now() >= deadline => {
+                stop();
+                return Err("Thumbnail stopped".into());
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
 /// Waits for `child`; kills and reaps it when `cancel` is set or after `patience` (then `None`).
 pub(crate) fn wait_or_kill(mut child: Child, cancel: &CancelToken, patience: Duration) -> io::Result<Option<ExitStatus>> {
     let deadline = Instant::now() + patience;
@@ -137,6 +201,53 @@ mod tests {
         let started = Instant::now();
         assert_eq!(wait_or_kill(child, &CancelToken::new(), Duration::from_millis(100)).unwrap(), None, "overdue");
         assert!(reaped(pid) && started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_pdf_gets_its_page_as_thumbnail_fitted_into_the_box() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("page.pdf");
+        crate::platform::pdf::tests::write_pdf(&path, 1);
+        let pixels = document_thumbnail(&path, 96, &CancelToken::new()).expect("Quick Look draws a PDF");
+        assert!(pixels.width() > 0 && pixels.width() <= 96 && pixels.height() <= 96, "{}×{}", pixels.width(), pixels.height());
+    }
+
+    #[test]
+    fn a_broken_or_cancelled_document_gets_no_thumbnail() {
+        let t = tempfile::tempdir().unwrap();
+        let broken = t.path().join("broken.pdf");
+        std::fs::write(&broken, b"%PDF-1.4\nnot really").unwrap();
+        assert!(document_thumbnail(&broken, 96, &CancelToken::new()).is_err());
+
+        let page = t.path().join("page.pdf");
+        crate::platform::pdf::tests::write_pdf(&page, 1);
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let started = Instant::now();
+        // Done in one wait slice or stopped by the cancel, never the full patience.
+        let _ = document_thumbnail(&page, 96, &cancel);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_thumbnail_that_never_answers_is_stopped_on_cancel_or_after_the_patience() {
+        let (_sender, receiver) = sync_channel::<Result<(), String>>(1);
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let mut stopped = false;
+        assert!(wait_for_thumbnail(&receiver, &cancel, Duration::from_secs(30), || stopped = true).is_err());
+        assert!(stopped, "a cancel stops the request");
+
+        let mut stopped = false;
+        let started = Instant::now();
+        assert!(wait_for_thumbnail(&receiver, &CancelToken::new(), Duration::from_millis(120), || stopped = true).is_err());
+        assert!(stopped && started.elapsed() >= Duration::from_millis(120), "the patience ran out first");
+
+        let (sender, receiver) = sync_channel(1);
+        sender.send(Ok(7)).unwrap();
+        let mut stopped = false;
+        assert_eq!(wait_for_thumbnail(&receiver, &cancel, Duration::ZERO, || stopped = true), Ok(7), "an answer wins");
+        assert!(!stopped);
     }
 
     #[test]

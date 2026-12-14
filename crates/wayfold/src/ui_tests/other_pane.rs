@@ -15,7 +15,7 @@ use crate::ui::tools_compare::CompareView;
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
-use gpui_kit::{Action as _, Entity, Keystroke, OwnedMenuItem, TestAppContext, VisualTestContext, px};
+use gpui_kit::{Action as _, Entity, Keystroke, OwnedMenuItem, TestAppContext, VisualTestContext};
 use std::path::{Path, PathBuf};
 use wayfold_core::ops::TransferMode;
 
@@ -412,25 +412,38 @@ fn rd16_copy_and_move_point_away_from_the_active_pane_and_need_a_selection(cx: &
 }
 
 #[gpui_kit::test]
-fn rd16_every_strip_label_fits_its_button_at_the_largest_text_size(cx: &mut TestAppContext) {
+fn th14_strip_buttons_are_icons_with_their_text_in_the_tooltip(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt", "b.txt"]);
     let (_ws, cx, _) = split_with_selection(cx, &env);
     set_ui_size(cx, UiSize::Large);
-    // Headless text is 0.6 em a glyph: "Compare" is 58 pt here, about 62 pt in the real system font, so
-    // each label keeps that much room to spare.
-    let real_font_slack = px(4.);
-    for (face, label) in [
-        ("strip-copy-face", "strip-copy-label"),
-        ("strip-move-face", "strip-move-label"),
-        ("strip-compare-face", "strip-compare-label"),
-        ("strip-swap-face", "strip-swap-label"),
-        ("strip-same-face", "strip-same-label"),
+    for (id, tip) in [
+        ("strip-copy", "Copy 2 items to out"),
+        ("strip-move", "Move 2 items to out"),
+        ("strip-compare", "Compare both folders"),
+        ("strip-swap", "Swap the two panes"),
+        ("strip-same", "Show this folder in the other pane"),
     ] {
-        let room = cx.debug_bounds(face).expect("the button face is drawn");
-        let label = cx.debug_bounds(label).expect("the label is drawn");
-        let fits = label.left() >= room.left() && label.right() <= room.right();
-        assert!(fits && label.size.width + real_font_slack <= room.size.width, "{label:?} overflows its button's room {room:?}");
+        let button = strip_button(cx, id);
+        assert!(button.description().is_some_and(|d| d.starts_with(tip)), "{id}: tooltip {:?}", button.description());
+        let b = button.bounds();
+        assert_eq!(b.size.width, b.size.height, "{id} is a square icon button, no label beside the glyph: {b:?}");
+        let strip = strip_button(cx, "pane-strip").bounds();
+        assert!(b.left() >= strip.left() && b.right() <= strip.right(), "{id} {b:?} fits the strip {strip:?} at the largest text size");
     }
+    assert!(cx.debug_bounds("strip-copy-count").is_some() && cx.debug_bounds("strip-move-count").is_some(), "ready: counts show");
+}
+
+#[gpui_kit::test]
+fn th14_copy_and_move_glyphs_point_toward_the_inactive_pane(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt", "b.txt"]);
+    let (ws, cx, _) = split_with_selection(cx, &env);
+    assert!(cx.debug_bounds("strip-copy-glyph-move-right").is_some(), "left pane active: Copy points right");
+    assert!(cx.debug_bounds("strip-move-glyph-arrow-right-to-line").is_some(), "and Move too");
+
+    keys(&ws, cx, "tab");
+    assert!(cx.debug_bounds("strip-copy-glyph-move-left").is_some(), "right pane active: Copy points left");
+    assert!(cx.debug_bounds("strip-move-glyph-arrow-left-to-line").is_some(), "and Move too");
+    assert!(cx.debug_bounds("strip-copy-count").is_none(), "no selection, no count badge");
 }
 
 #[gpui_kit::test]

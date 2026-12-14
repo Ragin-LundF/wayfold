@@ -1,4 +1,4 @@
-//! Spec 08 T5: the agent status row, the tab badges, the hidden panel's key-bar badge, the
+//! Spec 08 T5: the agent status row, the tab badges, the hidden panel's footer badge, the
 //! disabled follow controls, the folder chip and the agent poll. A real `/bin/zsh` runs in the
 //! sessions; the agent is fed to the tracker (`feed_agent`) or stands in as a fake foreground
 //! (`test_foreground`). No real agent ever runs. Spec 08 T6: the one-time jump to a new agent's folder.
@@ -131,22 +131,22 @@ fn t5_the_hidden_panel_puts_the_most_urgent_agent_state_on_the_terminal_button(c
     let fg = claude_in(env.work());
     feed(&panel, cx, 0, fg.clone(), vec![status(ProgramState::Working)]);
     settle(&ws, cx);
-    assert_eq!(label(cx, "key-terminal").as_deref(), Some("Terminal"), "panel shown: no badge");
+    assert_eq!(label(cx, "footer-terminal").as_deref(), Some("Terminal"), "panel shown: no badge");
 
     ws.update_in(cx, |w, window, cx| w.toggle_terminal(window, cx));
     settle(&ws, cx);
-    assert_eq!(label(cx, "key-terminal").as_deref(), Some("Terminal, Agent working"));
+    assert_eq!(label(cx, "footer-terminal").as_deref(), Some("Terminal, Agent working"));
 
-    // Changes while hidden reach the key bar without any other redraw.
+    // Changes while hidden reach the footer without any other redraw.
     feed(&panel, cx, 0, fg.clone(), vec![AgentStatus { kind: Some(BlockedKind::Question), ..status(ProgramState::Blocked) }]);
     settle(&ws, cx);
-    assert_eq!(label(cx, "key-terminal").as_deref(), Some("Terminal, Agent waiting"));
+    assert_eq!(label(cx, "footer-terminal").as_deref(), Some("Terminal, Agent waiting"));
     feed(&panel, cx, 0, fg.clone(), vec![status(ProgramState::Done)]);
     settle(&ws, cx);
-    assert_eq!(label(cx, "key-terminal").as_deref(), Some("Terminal, Agent finished"));
+    assert_eq!(label(cx, "footer-terminal").as_deref(), Some("Terminal, Agent finished"));
     feed(&panel, cx, 0, fg, vec![status(ProgramState::Idle)]);
     settle(&ws, cx);
-    assert_eq!(label(cx, "key-terminal").as_deref(), Some("Terminal"), "nothing for Ready");
+    assert_eq!(label(cx, "footer-terminal").as_deref(), Some("Terminal"), "nothing for Ready");
     close_terminal(&panel, cx);
 }
 
@@ -168,7 +168,7 @@ fn rd10_the_activity_card_shows_the_agent_and_a_click_opens_and_focuses_the_term
     settle(&ws, cx);
     let ready = agent_row(cx).expect("a Ready agent shows in the card too");
     assert!(ready.starts_with("Claude Code: ") && ready.ends_with(", show terminal"), "{ready}");
-    assert_eq!(label(cx, "key-terminal").as_deref(), Some("Terminal"), "the key still shows nothing for Ready");
+    assert_eq!(label(cx, "footer-terminal").as_deref(), Some("Terminal"), "the key still shows nothing for Ready");
 
     feed(&panel, cx, 0, claude_in(env.work()), vec![status(ProgramState::Working)]);
     settle(&ws, cx);
@@ -263,9 +263,9 @@ fn t5_a_working_spinner_redraws_neither_the_panel_nor_the_workspace(cx: &mut gpu
 
     ws.update_in(cx, |w, window, cx| w.toggle_terminal(window, cx));
     settle(&ws, cx);
-    assert_eq!(label(cx, "key-terminal").as_deref(), Some("Terminal, Agent working"));
+    assert_eq!(label(cx, "footer-terminal").as_deref(), Some("Terminal, Agent working"));
     redraws_over_frames(&ws, &panel, cx, 2);
-    assert_eq!(redraws_over_frames(&ws, &panel, cx, 10), 0, "the key-bar spinner turns in the scene");
+    assert_eq!(redraws_over_frames(&ws, &panel, cx, 10), 0, "the footer spinner turns in the scene");
     close_terminal(&panel, cx);
 }
 

@@ -2,10 +2,10 @@
 //! the status line and the listing error get a "Grant Full Disk Access…" button, and the first such
 //! error per session opens the help card once. Never shown up front, never blocking.
 
-use crate::ui::fileops::footer;
+use crate::ui::dialog_chrome::{self, as_primary, footer, primary_button};
 use crate::ui::theme::palette;
 use crate::ui::workspace::Workspace;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{WindowExt as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -97,7 +97,7 @@ pub(crate) fn open_card(own: Option<WeakEntity<Workspace>>, window: &mut Window,
             cx.update(recheck);
         }
     });
-    window.open_dialog(cx, move |dialog, _, cx| {
+    dialog_chrome::open(window, cx, move |dialog, _, cx| {
         // The dialog owns the poll: closing it drops the builder and so ends the task.
         let _poll = &poll;
         let granted = granted(cx);
@@ -122,7 +122,7 @@ pub(crate) fn open_card(own: Option<WeakEntity<Workspace>>, window: &mut Window,
                     })
                     .child(
                         Button::new("fda-open-settings")
-                            .when(!granted, |b| b.primary())
+                            .when(!granted, |b| as_primary(b, "fda-open-settings"))
                             .label("Open System Settings")
                             .on_click(|_, window, cx| report(platform::open_full_disk_access_settings(), window, cx)),
                     )
@@ -137,7 +137,7 @@ pub(crate) fn open_card(own: Option<WeakEntity<Workspace>>, window: &mut Window,
                         )
                     })
                     .when_some(relaunch, |d, bundle| {
-                        d.child(Button::new("fda-relaunch").primary().label("Quit & Reopen").on_click(move |_, window, cx| {
+                        d.child(primary_button("fda-relaunch").label("Quit & Reopen").on_click(move |_, window, cx| {
                             quit_and_reopen(&bundle, window, cx);
                         }))
                     }),

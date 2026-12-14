@@ -8,13 +8,13 @@
 //! `user@host:port` stays in their tooltip, and the connect sheets always name the real host.
 
 use crate::app::actions::*;
-use crate::ui::browser::icon;
+use crate::ui::browser::{glyph_item, icon};
 use crate::ui::chrome::sidebar_item;
 use crate::ui::connect::{ServerStore, update_servers};
 use crate::ui::theme::{Palette, palette};
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
@@ -69,6 +69,7 @@ refused_on_remote! {
     Share => NEEDS_DOWNLOAD,
     TogglePreview => NO_PREVIEW,
     TogglePreviewMode => NO_PREVIEW,
+    PinReference => NO_PREVIEW,
     EditTags => NO_TAGS,
     GetInfo => NO_INFO,
     ToggleAllSizes => NO_SIZES,
@@ -131,6 +132,10 @@ pub(crate) fn is_remote(tab: &crate::app::state::Tab) -> bool {
 pub(crate) fn refusal(w: &Workspace, action: &dyn Action) -> Option<&'static str> {
     let action_any = action.as_any();
     if w.preview_open && (action_any.is::<TogglePreview>() || action_any.is::<TogglePreviewMode>()) {
+        return None;
+    }
+    // Unpinning reads nothing.
+    if w.pin.is_some() && action_any.is::<PinReference>() {
         return None;
     }
     let remote = if action_any.is::<CompareFolders>() {
@@ -364,7 +369,7 @@ pub(crate) fn badge(id: impl Into<ElementId>, location: &Path, p: &Palette, cx: 
 
 /// The sidebar rows of the open connections: a click opens its start folder, the menu renames
 /// the server or disconnects.
-pub(crate) fn sidebar_items(location: &Path, p: &Palette, cx: &mut Context<Workspace>) -> Vec<AnyElement> {
+pub(crate) fn sidebar_items(location: &Path, row_h: Pixels, p: &Palette, cx: &mut Context<Workspace>) -> Vec<AnyElement> {
     let Some(connections) = cx.try_global::<Connections>() else { return Vec::new() };
     let ids: Vec<String> = connections.open.keys().cloned().collect();
     let shown = split_virtual(location).map(|(id, _)| id);
@@ -376,7 +381,7 @@ pub(crate) fn sidebar_items(location: &Path, p: &Palette, cx: &mut Context<Works
             let home = virtual_path(&id, &home);
             let selector = format!("sftp-{id}");
             let ws = cx.entity().downgrade();
-            let row = sidebar_item(selector.clone().into(), icon("server"), label, shown.as_deref() == Some(id.as_str()), p);
+            let row = sidebar_item(selector.clone().into(), icon("server"), label, shown.as_deref() == Some(id.as_str()), row_h, p);
             with_real_host(row, &id)
                 .test_support()
                 .debug_selector(move || selector.clone())
@@ -386,10 +391,10 @@ pub(crate) fn sidebar_items(location: &Path, p: &Palette, cx: &mut Context<Works
                 }))
                 .context_menu(move |menu, _, _| {
                     let (id, ws, address, name) = (id.clone(), ws.clone(), address.clone(), name.clone());
-                    menu.item(PopupMenuItem::new("Rename…").on_click(move |_, window, cx| {
+                    menu.item(glyph_item("Rename…", "pencil").on_click(move |_, window, cx| {
                         let _ = ws.update(cx, |w, cx| w.rename_server(address.clone(), name.clone(), window, cx));
                     }))
-                    .item(PopupMenuItem::new("Disconnect").on_click(move |_, _, cx| disconnect(id.clone(), cx)))
+                    .item(glyph_item("Disconnect", "unplug").on_click(move |_, _, cx| disconnect(id.clone(), cx)))
                 })
                 .into_any_element()
         })

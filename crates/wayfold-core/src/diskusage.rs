@@ -5,6 +5,8 @@
 //! - Symlinks are counted as the link itself and never followed.
 //! - The scan stays on the root's volume (like `du -x`); other mounts are skipped.
 //! - Hardlinks: a file with more than one link is counted once per scan (first path seen).
+//! - A folder reachable by two paths (macOS firmlinks: `/Users` and `/System/Volumes/Data/Users` share
+//!   device and inode) is scanned once, at the first path seen.
 //! - Logical bytes = file length; allocated bytes = `st_blocks * 512`. Folders themselves add
 //!   no bytes; only their contents do.
 //! - Unreadable folders/files are counted as errors with their path; the scan continues.
@@ -76,6 +78,7 @@ struct Shared<'a> {
     dev: u64,
     cancel: &'a CancelToken,
     progress: &'a (dyn Fn(u64, u64) + Sync),
+    /// (device, inode) of hard-linked files and of every folder seen so far.
     seen_inodes: Mutex<HashSet<(u64, u64)>>,
     errors: Mutex<(u64, Vec<(PathBuf, String)>)>,
     items: AtomicU64,
@@ -89,6 +92,10 @@ impl Shared<'_> {
         if g.1.len() < MAX_ERROR_PATHS {
             g.1.push((path.to_path_buf(), e.to_string()));
         }
+    }
+
+    fn first_sight(&self, md: &fs::Metadata) -> bool {
+        self.seen_inodes.lock().unwrap().insert((md.dev(), md.ino()))
     }
 
     fn count(&self, allocated: u64) {
@@ -123,7 +130,12 @@ pub fn scan(root: &Path, cancel: &CancelToken, progress: &(dyn Fn(u64, u64) + Sy
         items: AtomicU64::new(0),
         allocated: AtomicU64::new(0),
     };
-    let root_node = if md.is_dir() { scan_root_parallel(root, name, &shared) } else { file_node(name, &md, &shared) };
+    let root_node = if md.is_dir() {
+        shared.first_sight(&md);
+        scan_root_parallel(root, name, &shared)
+    } else {
+        file_node(name, &md, &shared)
+    };
     let (error_count, errors) = shared.errors.into_inner().unwrap();
     progress(shared.items.into_inner(), shared.allocated.into_inner());
     UsageReport { root: root_node, error_count, errors, cancelled: cancel.is_cancelled() }
@@ -193,7 +205,7 @@ fn read_children(dir: &Path, shared: &Shared) -> (Vec<UsageNode>, Vec<(PathBuf, 
             }
         };
         if md.is_dir() {
-            if md.dev() == shared.dev {
+            if md.dev() == shared.dev && shared.first_sight(&md) {
                 dirs.push((path, entry.file_name()));
             }
         } else {
@@ -204,7 +216,7 @@ fn read_children(dir: &Path, shared: &Shared) -> (Vec<UsageNode>, Vec<(PathBuf, 
 }
 
 fn file_node(name: OsString, md: &fs::Metadata, shared: &Shared) -> UsageNode {
-    let counted = md.nlink() <= 1 || shared.seen_inodes.lock().unwrap().insert((md.dev(), md.ino()));
+    let counted = md.nlink() <= 1 || shared.first_sight(md);
     let (logical, allocated) = if counted { (md.len(), md.blocks() * 512) } else { (0, 0) };
     shared.count(allocated);
     UsageNode { name, is_dir: false, logical, allocated, items: 1, children: Vec::new(), folded: false }
@@ -327,6 +339,30 @@ mod tests {
         let a = child(&r.root, "a").logical + child(&r.root, "hard.bin").logical;
         assert_eq!(a, 100_000, "the hardlinked inode is counted exactly once");
         assert!(r.root.children.windows(2).all(|w| w[0].allocated >= w[1].allocated), "children sorted largest first");
+    }
+
+    #[test]
+    fn a_folder_seen_before_is_not_scanned_again() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir_all(t.path().join("users/me")).unwrap();
+        fs::write(t.path().join("users/me/doc.bin"), vec![1u8; 1000]).unwrap();
+        fs::write(t.path().join("top.txt"), b"abc").unwrap();
+        let cancel = CancelToken::new();
+        let no_progress = no_progress();
+        let shared = Shared {
+            dev: fs::metadata(t.path()).unwrap().dev(),
+            cancel: &cancel,
+            progress: &no_progress,
+            seen_inodes: Mutex::new(HashSet::new()),
+            errors: Mutex::new((0, Vec::new())),
+            items: AtomicU64::new(0),
+            allocated: AtomicU64::new(0),
+        };
+        // Stands in for the firmlinked twin path that reached `users` first.
+        assert!(shared.first_sight(&fs::metadata(t.path().join("users")).unwrap()));
+        let root = scan_root_parallel(t.path(), "root".into(), &shared);
+        assert_eq!(root.logical, 3);
+        assert!(root.children.iter().all(|c| c.name != "users"));
     }
 
     #[test]

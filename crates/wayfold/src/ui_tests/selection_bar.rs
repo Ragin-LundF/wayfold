@@ -1,12 +1,12 @@
 //! RD-14: the floating selection bar in the active pane: its actions, its keys, focus and scroll room.
 //! RD-24: the bar minimized to a pill.
 
-use super::harness::{Env, dialog_open, keys, menu_item, names, open, settle, settle_until};
+use super::harness::{Env, dialog_open, keys, menu_item, names, open, set_ui_size, settle, settle_until};
 use crate::app::actions::{OpenItems, Share, ToggleActionsBar, ToggleSplit, palette_commands, set_menus};
+use crate::app::settings_model::UiSize;
 use crate::ui::selection_bar::test_share;
 use crate::ui::shortcuts::{key_for, shortcut_sections};
 use crate::ui::workspace::{Prefs, Workspace};
-use gpui_kit::base::test_support::texts;
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{Action as _, Entity, Keystroke, OwnedMenuItem, TestAppContext, VisualTestContext, px, size};
@@ -117,15 +117,6 @@ fn rd14_tab_reaches_the_bar_from_the_list_and_a_dialog_returns_the_focus_to_the_
     assert!(list_focused(&ws, cx), "the focus is back in the list");
 }
 
-/// The text painted on button `id`: only its key line records text (the label is plain text).
-fn key_line(cx: &mut VisualTestContext, id: &'static str) -> Vec<String> {
-    cx.update(|window, cx| {
-        window.render_frame(cx);
-        let button = window.find(id).bounds();
-        texts(window).iter().filter(|t| button.contains(&t.bounds().center())).map(|t| t.text().to_owned()).collect()
-    })
-}
-
 #[gpui_kit::test]
 fn rd14_hints_follow_keymap_json_and_stay_blank_when_unbound(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt"]);
@@ -136,10 +127,38 @@ fn rd14_hints_follow_keymap_json_and_stay_blank_when_unbound(cx: &mut TestAppCon
     let tip = |cx: &mut VisualTestContext, id| find(cx, id).and_then(|e| e.description().map(str::to_owned));
     let shown = |key: &'static str| Kbd::format(&Keystroke::parse(key).unwrap());
     assert_eq!(tip(cx, "sel-rename"), Some(format!("Rename {}", shown("cmd-e"))), "the user's key wins");
-    assert_eq!(key_line(cx, "sel-rename"), [shown("cmd-e")], "the button shows the user's key");
-    assert_eq!(key_line(cx, "sel-open"), [shown("cmd-o")], "Open shows ⌘O, not its second key ⌘↓");
+    assert_eq!(tip(cx, "sel-open"), Some(format!("Open {}", shown("cmd-o"))), "Open shows ⌘O, not its second key ⌘↓");
     assert_eq!(tip(cx, "sel-copy-to").as_deref(), Some("Copy to…"), "Copy to… has no key in the Finder preset");
-    assert!(key_line(cx, "sel-copy-to").is_empty(), "an unbound action's key line stays blank");
+}
+
+#[gpui_kit::test]
+fn th14_bar_buttons_are_icons_with_their_label_and_key_in_the_tooltip(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt", "b.txt"]);
+    let (ws, cx) = open(cx, &env);
+    test_share::set_supported(true);
+    keys(&ws, cx, "down");
+    let shown = |key: &'static str| Kbd::format(&Keystroke::parse(key).unwrap());
+    for (id, tip) in [
+        ("sel-open", format!("Open {}", shown("cmd-o"))),
+        ("sel-copy-to", "Copy to…".to_owned()),
+        ("sel-move-to", format!("Move to… {}", shown("shift-cmd-m"))),
+        ("sel-rename", format!("Rename {}", shown("enter"))),
+        ("sel-share", "Share…".to_owned()),
+        ("sel-trash", format!("Trash… {}", shown("cmd-backspace"))),
+        ("sel-minimize", "Minimize actions bar".to_owned()),
+    ] {
+        assert_square_with_tooltip(cx, id, &tip);
+    }
+
+    keys(&ws, cx, "shift-down");
+    assert_square_with_tooltip(cx, "sel-rename", &format!("Rename all… {}", shown("cmd-shift-r")));
+}
+
+fn assert_square_with_tooltip(cx: &mut VisualTestContext, id: &'static str, tip: &str) {
+    let button = find(cx, id).unwrap_or_else(|| panic!("{id} shows"));
+    assert_eq!(button.description(), Some(tip), "{id}: the tooltip is the label and key");
+    let b = button.bounds();
+    assert_eq!(b.size.width, b.size.height, "{id} is a square icon button, no label beside the glyph: {b:?}");
 }
 
 #[gpui_kit::test]
@@ -228,10 +247,21 @@ fn rd14_move_to_and_rename_open_their_dialogs(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn rd14_the_last_row_scrolls_above_the_bar(cx: &mut TestAppContext) {
+    the_last_row_scrolls_above_the_bar(cx, UiSize::Standard);
+}
+
+/// TH-14: the bar is taller with Large text (two summary lines); its scroll room must still fit it.
+#[gpui_kit::test]
+fn th14_the_last_row_scrolls_above_the_bar_with_large_text(cx: &mut TestAppContext) {
+    the_last_row_scrolls_above_the_bar(cx, UiSize::Large);
+}
+
+fn the_last_row_scrolls_above_the_bar(cx: &mut TestAppContext, ui_size: UiSize) {
     let files: Vec<String> = (10..50).map(|i| format!("f{i}.txt")).collect();
     let env = Env::new(&files.iter().map(String::as_str).collect::<Vec<_>>());
     let (ws, cx) = open(cx, &env);
     cx.simulate_resize(size(px(1000.), px(500.)));
+    set_ui_size(cx, ui_size);
     keys(&ws, cx, "end");
 
     let bar = find(cx, "selection-bar").expect("the bar shows").bounds();
@@ -284,9 +314,10 @@ fn rd17_share_opens_the_picker_for_the_selection_beside_its_button(cx: &mut Test
 #[gpui_kit::test]
 fn rd17_share_opens_above_the_bar_when_its_button_is_scrolled_out(cx: &mut TestAppContext) {
     test_share::set_supported(true);
-    let env = Env::new(&["a.txt"]);
+    // TH-14: the icon bar fits 420 pt with a short name; a long one fills the summary.
+    let env = Env::new(&["a-file-with-a-name-long-enough-to-fill-the-summary.txt"]);
     let (ws, cx) = open(cx, &env);
-    cx.simulate_resize(size(px(420.), px(500.)));
+    cx.simulate_resize(size(px(360.), px(500.)));
     keys(&ws, cx, "down");
     let bar = find(cx, "selection-bar").expect("the bar shows").bounds();
     let button = find(cx, "sel-share").expect("the Share button is laid out").bounds();

@@ -5,11 +5,12 @@
 //! workspace: closing the dialog during Apply cancels it between items, and the undo step for what
 //! was done is still recorded and failures reported.
 
-use crate::ui::fileops::{Segment, field, footer, segmented};
+use crate::ui::dialog_chrome::{self, field, footer, primary_button};
+use crate::ui::fileops::{Segment, segmented};
 use crate::ui::preview::permissions_text;
 use crate::ui::theme::palette;
 use crate::ui::workspace::{CancelGuard, Workspace};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::progress::Progress;
@@ -454,13 +455,12 @@ impl Workspace {
         {
             self.dialog_view = Some(AnyView::from(view.clone()).downgrade());
         }
-        window.open_dialog(cx, move |dialog, _, cx| {
+        dialog_chrome::open(window, cx, move |dialog, _, cx| {
             let (on_enter, action) = (view.clone(), view.clone());
             let action_button = if view.read(cx).applying() {
                 Button::new("perm-cancel").label("Cancel").on_click(move |_, _, cx| action.update(cx, |v, cx| v.cancel(cx)))
             } else {
-                Button::new("perm-apply")
-                    .primary()
+                primary_button("perm-apply")
                     .label("Apply")
                     .disabled(!view.read(cx).can_apply())
                     .on_click(move |_, _, cx| action.update(cx, |v, cx| v.apply(cx)))

@@ -1,7 +1,7 @@
 //! FW-17: the sidebar shelf collects files from several folders, copies or moves them into the
 //! current folder, and Cmd+Z in the shelf brings back a Clear.
 
-use super::harness::{Env, keys, menu_item, open, right_click_row, set_ui_size, settle, settle_until};
+use super::harness::{Env, keys, menu_item, open, right_click_row, scroll_sidebar_to, scroll_to, set_ui_size, settle, settle_until};
 use crate::app::actions::{AddToShelf, CopyShelfHere, MoveShelfHere};
 use crate::app::settings_model::UiSize;
 use crate::ui::shelf::ShelfStore;
@@ -25,12 +25,30 @@ fn shelf(cx: &mut VisualTestContext) -> (Vec<PathBuf>, Vec<PathBuf>) {
 }
 
 fn click(ws: &Entity<Workspace>, cx: &mut VisualTestContext, id: &'static str) {
+    // The shelf ends the sidebar's scrolled list, which may not fit above the Disk usage card (TH-11).
+    // Items and their x carry a debug selector, found also when scrolled out of the snapshot.
+    cx.update(|window, cx| window.render_frame(cx));
+    if cx.debug_bounds(id).is_some() {
+        scroll_sidebar_to(cx, id);
+    } else if cx.update(|window, _| window.try_find(id).is_some()) {
+        scroll_to(cx, "sidebar-scroll", id);
+    }
     // Buttons are in the test snapshot; plain divs only have a debug selector.
     let button = cx.update(|window, cx| {
         window.render_frame(cx);
         window.try_find(id).map(|e| e.bounds().center())
     });
     let center = button.or_else(|| cx.debug_bounds(id).map(|b| b.center())).unwrap_or_else(|| panic!("{id} is drawn"));
+    cx.simulate_click(center, Modifiers::none());
+    settle(ws, cx);
+}
+
+/// A button of the pinned shelf summary: it never scrolls.
+fn click_pinned(ws: &Entity<Workspace>, cx: &mut VisualTestContext, id: &'static str) {
+    let center = cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.find(id).bounds().center()
+    });
     cx.simulate_click(center, Modifiers::none());
     settle(ws, cx);
 }
@@ -77,6 +95,7 @@ fn fw17_shelf_copies_and_moves_here_and_undoes_clear(cx: &mut TestAppContext) {
     go(&ws, cx, &copies);
     let transfers = ws.read_with(cx, |w, _| w.transfers.len());
     cx.dispatch_action(CopyShelfHere);
+    settle(&ws, cx);
     assert_eq!(ws.read_with(cx, |w, _| w.transfers.len()), transfers, "no transfer for missing items");
 
     click(&ws, cx, "shelf-clear");
@@ -165,8 +184,8 @@ fn fw17_copy_here_skips_items_of_this_folder_and_folders_into_themselves(cx: &mu
     keys(&ws, cx, "down");
     cx.dispatch_action(AddToShelf);
     cx.dispatch_action(CopyShelfHere);
+    settle_until(&ws, cx, "the check done", |cx| status(&ws, cx) == "No shelf items to put here");
     assert_eq!(ws.read_with(cx, |w, _| w.transfers.len()), 0);
-    assert_eq!(status(&ws, cx), "No shelf items to put here");
 
     // A folder can't go into itself, but the other items still go.
     cx.update(|_, cx| crate::ui::shelf::update_shelf(cx, |s| _ = s.add([&one, &b])));
@@ -177,9 +196,46 @@ fn fw17_copy_here_skips_items_of_this_folder_and_folders_into_themselves(cx: &mu
     let _watch =
         cx.update(|_, cx| cx.observe(&ws, move |ws, cx| log.borrow_mut().push(ws.read(cx).status.clone().unwrap_or_default().to_string())));
     cx.dispatch_action(CopyShelfHere);
-    assert!(seen.borrow().iter().any(|s| s == "1 folder skipped: a folder can't be put inside itself"), "{:?}", seen.borrow());
     settle_until(&ws, cx, "a and b copied", |_| one.join("a.txt").exists() && one.join("b.txt").exists());
+    assert!(seen.borrow().iter().any(|s| s == "1 folder skipped: a folder can't be put inside itself"), "{:?}", seen.borrow());
     assert!(!one.join("one").exists());
+}
+
+/// Puts `a.txt` of the work folder on the shelf and shows the empty `<root>/to`.
+fn shelf_and_go_to<'a>(env: &Env, cx: &'a mut TestAppContext) -> (Entity<Workspace>, &'a mut VisualTestContext, PathBuf) {
+    let to = env.root.join("to");
+    std::fs::create_dir(&to).unwrap();
+    let (ws, cx) = open(cx, env);
+    keys(&ws, cx, "down");
+    cx.dispatch_action(AddToShelf);
+    go(&ws, cx, &to);
+    (ws, cx, to)
+}
+
+#[gpui_kit::test]
+fn t526_a_double_copy_here_starts_one_transfer(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx, to) = shelf_and_go_to(&env, cx);
+    ws.update_in(cx, |w, window, cx| {
+        w.transfer_shelf_here(wayfold_core::ops::TransferMode::Copy, window, cx);
+        w.transfer_shelf_here(wayfold_core::ops::TransferMode::Copy, window, cx);
+    });
+    settle_until(&ws, cx, "a copied", |_| to.join("a.txt").exists());
+    assert_eq!(ws.read_with(cx, |w, _| w.transfers.len()), 1);
+}
+
+#[gpui_kit::test]
+fn t526_move_here_into_a_read_only_folder_transfers_nothing_and_says_why(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx, to) = shelf_and_go_to(&env, cx);
+    std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o555)).unwrap();
+    cx.dispatch_action(MoveShelfHere);
+    let status = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| ws.read_with(cx, |w, _| w.status.clone().unwrap_or_default());
+    // `to` stays empty, so even a failed test leaves a temp folder that can be removed.
+    settle_until(&ws, cx, "the read-only note", |cx| status(&ws, cx) == "You can't add items to “to”");
+    assert_eq!(ws.read_with(cx, |w, _| w.transfers.len()), 0);
+    assert!(env.work().join("a.txt").exists());
 }
 
 /// RD-23: in the slim sidebar of a narrow window, large text wraps the shelf's actions instead of
@@ -199,4 +255,51 @@ fn rd23_the_shelf_actions_stay_in_the_slim_sidebar_at_the_largest_text_size(cx: 
         let button = cx.update(|window, _| window.find(id).bounds());
         assert!(button.right() <= sidebar.right(), "{id} {button:?} leaves the sidebar {sidebar:?}");
     }
+}
+
+/// TH-17 M8: however long the sidebar list is, a filled shelf shows its count pinned above the Disk usage card, and
+/// the status after Add to Shelf names the shelf's new total. The summary is a shelf place (F2): files dropped on it
+/// are added, and Cmd+Z after its Clear brings the shelf back instead of undoing the last file operation.
+#[gpui_kit::test]
+fn th17_a_filled_shelf_stays_in_sight_with_its_count(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt", "b.txt", "c.txt"]);
+    let (ws, cx) = open(cx, &env);
+    cx.simulate_resize(size(px(1360.), px(874.)));
+    cx.update(|window, cx| window.render_frame(cx));
+    assert!(cx.debug_bounds("shelf-summary").is_none(), "an empty shelf pins nothing");
+
+    keys(&ws, cx, "down");
+    cx.dispatch_action(AddToShelf);
+    settle(&ws, cx);
+    keys(&ws, cx, "down");
+    cx.dispatch_action(AddToShelf);
+    settle(&ws, cx);
+    let status = ws.read_with(cx, |w, _| w.status.clone().map(|s| s.to_string()));
+    assert_eq!(status.as_deref(), Some("1 item added to the shelf (2 in all)"));
+
+    cx.update(|window, cx| window.render_frame(cx));
+    let summary = cx.debug_bounds("shelf-summary").expect("the shelf summary is drawn");
+    let card = cx.debug_bounds("disk-card").expect("the disk card is drawn");
+    assert!(summary.bottom() <= card.top() && summary.top() >= px(0.), "pinned above the Disk usage card, in the window");
+    let count = cx.update(|window, _| window.find("shelf-summary-count").label().map(str::to_owned));
+    assert_eq!(count.as_deref(), Some("2 items on the shelf"));
+
+    let from = cx.debug_bounds("list-row-c.txt").expect("row is drawn").center();
+    cx.update(|window, cx| window.drag(from, summary.center(), cx));
+    settle(&ws, cx);
+    let on_shelf: Vec<PathBuf> = ["a.txt", "b.txt", "c.txt"].map(|n| env.work().join(n)).into();
+    assert_eq!(shelf(cx).0, on_shelf, "a row dropped on the summary is added");
+
+    let dest = env.root.join("dest");
+    std::fs::create_dir(&dest).unwrap();
+    go(&ws, cx, &dest);
+    click_pinned(&ws, cx, "shelf-summary-copy");
+    settle_until(&ws, cx, "all copied", |_| ["a.txt", "b.txt", "c.txt"].iter().all(|n| dest.join(n).exists()));
+
+    click_pinned(&ws, cx, "shelf-summary-clear");
+    assert_eq!(shelf(cx).0, Vec::<PathBuf>::new());
+    assert!(cx.debug_bounds("shelf-summary").is_none(), "an emptied shelf pins nothing");
+    keys(&ws, cx, "cmd-z");
+    assert_eq!(shelf(cx).0, on_shelf, "Cmd+Z after the summary's Clear restores the shelf");
+    assert!(dest.join("a.txt").exists(), "the copy is not undone");
 }

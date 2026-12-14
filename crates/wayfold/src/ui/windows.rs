@@ -2,6 +2,7 @@
 //! who saves the session once the primary window has closed or the app quits.
 
 use crate::app::actions::{MinimizeWindow, NewWindow, ToggleFullScreen, ZoomWindow};
+use crate::ui::theme::title_bar_h;
 use crate::ui::workspace::{Prefs, Start, Workspace, save_job};
 use gpui_kit::*;
 use std::path::PathBuf;
@@ -102,11 +103,11 @@ pub fn open_main_window(cx: &mut App, start: Start) -> (AnyWindowHandle, Entity<
 }
 
 /// NW-05: the toolbar is the title bar (`component::TitleBar` drags and zooms); the title stays for the
-/// Window menu and Mission Control, macOS hides its text. The lights centre in the 44 pt bar.
+/// Window menu and Mission Control, macOS hides its text. The lights centre in the bar (TH-26).
 fn main_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
     let titlebar = TitlebarOptions {
         title: Some("WayFold".into()),
-        traffic_light_position: Some(point(px(16.), px(15.))),
+        traffic_light_position: Some(traffic_lights_at(bounds.size.height.to_f64() as f32)),
         ..component::TitleBar::title_bar_options()
     };
     WindowOptions {
@@ -115,6 +116,26 @@ fn main_window_options(bounds: Bounds<Pixels>) -> WindowOptions {
         titlebar: Some(titlebar),
         ..component::TitleBar::window_options()
     }
+}
+
+/// The traffic lights for a window `viewport_h` high: 16 pt in, centred in its title bar (AppKit's buttons are 14 pt).
+fn traffic_lights_at(viewport_h: f32) -> Point<Pixels> {
+    point(px(16.), px((title_bar_h(viewport_h) - 14.) / 2.))
+}
+
+/// Re-centres the traffic lights when a resize changes the title bar's height (TH-Q24). Placed once up front too:
+/// macOS may change the window's size while creating it.
+pub fn follow_title_bar_height(window: &mut Window, cx: &mut Context<Workspace>) -> Subscription {
+    let lights_for = |window: &Window| traffic_lights_at(window.viewport_size().height.to_f64() as f32);
+    let mut placed = lights_for(window);
+    window.set_traffic_light_position(placed);
+    cx.observe_window_bounds(window, move |_, window, _| {
+        let lights = lights_for(window);
+        if lights != placed {
+            placed = lights;
+            window.set_traffic_light_position(lights);
+        }
+    })
 }
 
 /// Called by a Workspace whose window became active.
@@ -153,7 +174,7 @@ pub fn main_workspaces(cx: &App) -> Vec<Entity<Workspace>> {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: the glob of gpui_kit brings its own `test` macro, which shadows the built-in one.
-    use super::main_window_options;
+    use super::{main_window_options, traffic_lights_at};
     use gpui_kit::{Bounds, point, px, size};
 
     #[test]
@@ -163,6 +184,12 @@ mod tests {
         let titlebar = options.titlebar.expect("title bar options");
         assert!(titlebar.appears_transparent);
         assert_eq!(titlebar.title.as_deref(), Some("WayFold"), "the Window menu and Mission Control name the window");
-        assert_eq!(titlebar.traffic_light_position, Some(point(px(16.), px(15.))));
+        assert_eq!(titlebar.traffic_light_position, Some(point(px(16.), px(24.))), "centred in the 62 pt bar");
+    }
+
+    #[test]
+    fn the_lights_stay_centred_in_the_short_title_bar() {
+        assert_eq!(traffic_lights_at(740.), point(px(16.), px(18.5)), "51 pt bar up to 740 pt");
+        assert_eq!(traffic_lights_at(741.), point(px(16.), px(24.)), "62 pt bar above");
     }
 }

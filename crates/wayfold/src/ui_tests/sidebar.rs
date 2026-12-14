@@ -7,7 +7,7 @@ use super::settings_tabs::saved_settings_match;
 use crate::app::actions::{AddFavorite, ToggleSidebar, palette_commands, set_menus};
 use crate::app::settings_model::{Settings, SidebarSection};
 use crate::ui::chrome::label_section_heading;
-use crate::ui::theme::SIDEBAR_W;
+use crate::ui::theme::default_sidebar_w;
 use crate::ui::workspace::{Prefs, Workspace};
 use SidebarSection::{Cloud, Favorites, Locations, Network, Recent, Tags};
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
@@ -217,12 +217,12 @@ fn t19_sections_missing_from_the_stored_order_show_after_their_default_predecess
     let env = Env::new(&[]);
     std::fs::write(
         env.root.join("data/settings.json"),
-        r#"{"light_theme":true,"sidebar_order":["network","clipboard","tags","network"],"sidebar_collapsed":["clipboard","tags"]}"#,
+        r#"{"light_theme":false,"sidebar_order":["network","clipboard","tags","network"],"sidebar_collapsed":["clipboard","tags"]}"#,
     )
     .unwrap();
     let (_ws, cx) = open(cx, &env);
 
-    assert!(cx.read(|cx| cx.global::<Settings>().light_theme), "an unknown section does not break the file");
+    assert!(!cx.read(|cx| cx.global::<Settings>().theme.is_light()), "an unknown section does not break the file");
     // Favorites has no predecessor, so it goes first; Recent follows (hidden) Cloud; Locations follows Tags.
     assert_eq!(shown_sections(cx), [Favorites, Recent, Network, Tags, Locations]);
     assert_eq!(heading_label(cx, Tags), label_section_heading(Tags, true));
@@ -293,6 +293,29 @@ fn nw101_escape_in_the_remove_favorite_alert_keeps_the_favorite(cx: &mut TestApp
     assert_eq!(std::fs::read(env.root.join("data/prefs.json")).unwrap(), saved, "prefs.json is untouched");
 }
 
+/// TH-17 F4: the hover-only x has a way without the pointer: the favourite's context menu asks the same question.
+#[gpui_kit::test]
+fn th17_the_favorite_menu_removes_the_favorite(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, cx) = open(cx, &env);
+    cx.dispatch_action(AddFavorite);
+    let home = env.root.join("home");
+    assert_eq!(ws.read_with(cx, |w, _| w.prefs.favorites.clone()), [home.clone(), env.work()]);
+
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.right_click(format!("fav-{}", env.work().display()), cx);
+    });
+    settle(&ws, cx);
+    let item = menu_item(cx, "Remove from Favorites").expect("the favourite's menu offers Remove from Favorites");
+    cx.simulate_click(item.bounds().center(), Modifiers::none());
+    settle(&ws, cx);
+    assert!(dialog_open(cx), "the menu asks first, as the x does");
+    keys(&ws, cx, "enter");
+    assert_eq!(ws.read_with(cx, |w, _| w.prefs.favorites.clone()), [home]);
+    assert!(env.work().exists(), "the folder is kept");
+}
+
 fn sidebar_shown(cx: &mut VisualTestContext) -> bool {
     cx.update(|window, cx| window.render_frame(cx));
     cx.debug_bounds("sidebar-pane").is_some()
@@ -319,8 +342,9 @@ fn rd05_toggle_sidebar_hides_and_shows_it_widens_the_panes_and_keeps_collapsed_s
     assert!(!sidebar_shown(cx));
     assert!(cx.debug_bounds("sidebar-resize").is_none(), "no resize handle without a sidebar");
     let full_width = row_bounds(cx);
-    assert_eq!(full_width.left(), beside_sidebar.left() - px(SIDEBAR_W), "the pane starts at the window edge");
-    assert_eq!(full_width.size.width, beside_sidebar.size.width + px(SIDEBAR_W), "the pane takes the sidebar's room");
+    let sidebar_w = px(default_sidebar_w(cx.update(|window, _| window.viewport_size().width.to_f64() as f32)));
+    assert_eq!(full_width.left(), beside_sidebar.left() - sidebar_w, "the pane starts at the window edge");
+    assert_eq!(full_width.size.width, beside_sidebar.size.width + sidebar_w, "the pane takes the sidebar's room");
 
     cx.dispatch_action(ToggleSidebar);
     settle(&ws, cx);
@@ -383,4 +407,174 @@ fn rd05_toggle_sidebar_is_in_the_view_menu_and_the_palette(cx: &mut TestAppConte
         view.items.iter().any(|item| matches!(item, OwnedMenuItem::Action { action, .. } if action.name() == ToggleSidebar.name()));
     assert!(in_view);
     assert!(palette_commands().iter().any(|(label, a)| *label == "Toggle Sidebar" && a.name() == ToggleSidebar.name()));
+}
+
+fn label_of(cx: &mut VisualTestContext, id: &'static str) -> Option<String> {
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.try_find(id).and_then(|e| e.label().map(str::to_owned))
+    })
+}
+
+fn shown_dialog<V: 'static>(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<Entity<V>> {
+    ws.read_with(cx, |w, _| w.dialog_view.as_ref().and_then(|v| v.upgrade())).and_then(|v| v.downcast::<V>().ok())
+}
+
+#[gpui_kit::test]
+fn th11_home_is_the_row_under_overview_and_not_repeated_in_favorites(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, cx) = open(cx, &env);
+    let home = ws.update(cx, |w, cx| {
+        let home = w.home.clone();
+        w.update_prefs(cx, |p| p.favorites = vec![home.clone(), env.work()]);
+        home
+    });
+    settle(&ws, cx);
+    let fav = |p: &std::path::Path| format!("fav-{}", p.display()).leak() as &'static str;
+    assert!(cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.try_find(fav(&home)).is_none() && window.try_find(fav(&env.work())).is_some()
+    }));
+    let y = |cx: &mut VisualTestContext, id: &'static str| cx.update(|window, _| window.try_find(id).map(|e| e.bounds().origin.y));
+    let (overview, home_row) = (y(cx, "sidebar-overview").expect("Overview shown"), y(cx, "sidebar-home").expect("Home shown"));
+    assert!(overview < home_row, "Overview, then Home");
+
+    click(&ws, cx, "sidebar-home".into());
+    assert_eq!(ws.read_with(cx, |w, _| w.tab().location.clone()), home);
+    assert_eq!(ws.read_with(cx, |w, _| w.prefs.favorites.clone()), vec![home, env.work()], "Home stays stored");
+}
+
+#[gpui_kit::test]
+fn th11_disk_card_shows_the_active_volumes_free_space_or_unavailable(cx: &mut TestAppContext) {
+    use super::pane_footer::{mount, set_mounts};
+    let env = Env::new(&[]);
+    let (ws, cx) = open(cx, &env);
+
+    let _reset = set_mounts(&ws, cx, vec![mount("/", true, Some(5_000_000_000))]);
+    assert_eq!(label_of(cx, "disk-card").as_deref(), Some("Disk usage, Macintosh HD · 5.00 GB free"));
+
+    let volume = env.work().display().to_string();
+    let _reset = set_mounts(&ws, cx, vec![mount("/", true, Some(5_000_000_000)), mount(&volume, false, Some(7_000_000_000))]);
+    assert_eq!(label_of(cx, "disk-card").as_deref(), Some("Disk usage, work · 7.00 GB free"), "the volume holding the pane");
+
+    let _reset = set_mounts(&ws, cx, vec![mount("/", true, None)]);
+    assert_eq!(label_of(cx, "disk-card").as_deref(), Some("Disk usage, Macintosh HD · unavailable"));
+}
+
+#[gpui_kit::test]
+fn th11_clicking_the_disk_card_scans_the_whole_volume_of_the_active_pane(cx: &mut TestAppContext) {
+    use super::pane_footer::{mount, set_mounts};
+    use crate::ui::tools_diskusage::DiskUsageView;
+    let env = Env::new(&[]);
+    std::fs::create_dir(env.work().join("sub")).unwrap();
+    let (ws, cx) = open(cx, &env);
+    ws.update(cx, |w, cx| w.navigate(env.work().join("sub"), cx));
+    settle(&ws, cx);
+    let volume = env.work().display().to_string();
+    let _reset = set_mounts(&ws, cx, vec![mount("/", true, Some(5_000_000_000)), mount(&volume, false, Some(7_000_000_000))]);
+
+    click(&ws, cx, "disk-card".into());
+    let view: Option<Entity<DiskUsageView>> = ws.read_with(cx, |w, _| w.disk_usage.clone().filter(|_| w.disk_usage_shown));
+    let view = view.expect("disk usage shows in the main area");
+    assert_eq!(view.read_with(cx, |v, _| v.root.clone()), env.work(), "the volume's root, not the pane's folder");
+    let current = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.find("disk-card").selected()
+        })
+    };
+    assert_eq!(current(cx), Some(true), "the card is the current item while disk usage shows (TH-25)");
+    click(&ws, cx, "footer-browse".into());
+    assert_eq!(current(cx), Some(false));
+}
+
+#[gpui_kit::test]
+fn th11_footer_buttons_open_settings_and_the_keyboard_shortcuts(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let _fake = super::settings::fake_viewer(None, true);
+    let (ws, cx) = open(cx, &env);
+
+    click(&ws, cx, "sidebar-settings".into());
+    assert!(shown_dialog::<crate::ui::settings::SettingsView>(&ws, cx).is_some(), "Settings opened");
+    keys(&ws, cx, "escape");
+    assert!(!dialog_open(cx));
+
+    click(&ws, cx, "sidebar-shortcuts".into());
+    assert!(shown_dialog::<crate::ui::shortcuts::ShortcutSheet>(&ws, cx).is_some(), "Keyboard shortcuts opened");
+}
+
+#[gpui_kit::test]
+fn th11_home_shows_once_even_after_removing_it_from_favorites(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, cx) = open(cx, &env);
+    let home = ws.update(cx, |w, cx| {
+        let home = w.home.clone();
+        w.update_prefs(cx, |p| {
+            p.favorites = vec![env.work()];
+            p.recents = vec![home.clone()];
+        });
+        w.navigate(home.clone(), cx);
+        home
+    });
+    settle(&ws, cx);
+    let recent_home = format!("recent-{}", home.display()).leak() as &'static str;
+    assert!(cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.try_find(recent_home).is_none()
+    }));
+
+    cx.dispatch_action(AddFavorite);
+    settle(&ws, cx);
+    assert_eq!(ws.read_with(cx, |w, _| w.prefs.favorites.clone()), vec![env.work()], "+ at Home stores no duplicate of the Home row");
+}
+
+#[gpui_kit::test]
+fn th11_disk_card_on_a_server_folder_is_unavailable_and_no_button(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, cx) = open(cx, &env);
+    ws.update(cx, |w, cx| {
+        w.tab_mut().location = wayfold_core::fs::virtual_path("me@srv.test:22", std::path::Path::new("/"));
+        cx.notify();
+    });
+    let card = cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.try_find("disk-card").expect("the card is shown")
+    });
+    assert_eq!(card.label(), Some("Disk usage, Unavailable"));
+    assert_ne!(card.role(), Some(gpui_kit::Role::Button));
+
+    // No listing of the fake server ever finishes, so no `settle` here.
+    cx.update(|window, cx| window.click("disk-card", cx));
+    cx.run_until_parked();
+    assert!(!dialog_open(cx), "an unavailable card opens nothing");
+}
+
+/// TH-17 M5: the smallest window (760 x 500) gets a 168 pt sidebar, 32 pt rows (30 to 44 by the guide), a one-line
+/// Disk usage card, and a favourite's remove x laid over the row's end instead of taking width from its name.
+#[gpui_kit::test]
+fn th17_the_smallest_window_gets_a_denser_wider_sidebar(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, cx) = open(cx, &env);
+    ws.update(cx, |w, cx| w.update_prefs(cx, |p| p.favorites = vec![env.work()]));
+    settle(&ws, cx);
+    let bounds = |cx: &mut VisualTestContext, selector: &'static str| {
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is drawn"))
+    };
+    let home = |cx: &mut VisualTestContext| cx.update(|window, _| window.find("sidebar-home").bounds());
+
+    cx.simulate_resize(size(px(1360.), px(874.)));
+    let tall = (home(cx).size.height, bounds(cx, "disk-card").size.height);
+    cx.simulate_resize(size(px(760.), px(500.)));
+    let row = home(cx);
+    let card = bounds(cx, "disk-card");
+    assert_eq!(bounds(cx, "sidebar-pane").size.width, px(168.), "narrow sidebar");
+    assert!(row.size.height >= px(30.) && row.size.height < px(33.) && row.size.height < tall.0, "row {row:?}");
+    assert!(card.size.height <= px(42.) && card.size.height < tall.1, "one-line card {card:?}");
+    assert_eq!(label_of(cx, "disk-card").map(|l| l.starts_with("Disk usage, ")), Some(true), "the card keeps its name");
+
+    let fav: &'static str = format!("fav-{}", env.work().display()).leak();
+    let remove: &'static str = format!("fav-rm-{}", env.work().display()).leak();
+    let (fav, remove) = (bounds(cx, fav), bounds(cx, remove));
+    assert!(fav.contains(&remove.center()) && remove.right() <= fav.right(), "the x lies over the row's end");
 }

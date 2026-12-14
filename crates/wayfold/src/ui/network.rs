@@ -5,14 +5,14 @@
 
 use crate::app::settings_model::Settings;
 use crate::app::state::{Tab, TabId};
-use crate::ui::browser::icon;
+use crate::ui::browser::{glyph_item, icon};
 use crate::ui::chrome::sidebar_item;
 use crate::ui::connect::{ServerStore, now_secs, record_connect, update_servers};
 use crate::ui::theme::Palette;
 use crate::ui::workspace::{CancelGuard, Workspace};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::{BTreeMap, HashSet};
@@ -644,7 +644,7 @@ pub(crate) fn eject_button(volume: &Mount, cx: &mut Context<Workspace>) -> Butto
 
 /// The NETWORK rows as sidebar items: a share row (indented under its server) opens the share, a
 /// server row connects. A share row has an eject button and an Eject menu item.
-pub(crate) fn network_items(w: &Workspace, loc: &Path, p: &Palette, cx: &mut Context<Workspace>) -> Vec<AnyElement> {
+pub(crate) fn network_items(w: &Workspace, loc: &Path, row_h: Pixels, p: &Palette, cx: &mut Context<Workspace>) -> Vec<AnyElement> {
     w.network_rows(cx)
         .into_iter()
         .map(|row| match row.kind.clone() {
@@ -653,7 +653,7 @@ pub(crate) fn network_items(w: &Workspace, loc: &Path, p: &Palette, cx: &mut Con
                 let selector = format!("net-{}", path.display());
                 let eject = w.volumes.iter().find(|m| m.path == path).map(|m| eject_button(m, cx));
                 let (ws, menu_path) = (cx.entity().downgrade(), path.clone());
-                sidebar_item(selector.clone().into(), icon("network"), name.clone(), loc == path, p)
+                sidebar_item(selector.clone().into(), icon("network"), name.clone(), loc == path, row_h, p)
                     .pl(px(SHARE_INDENT))
                     .aria_label(label_network_row(&row))
                     .debug_selector(move || selector.clone())
@@ -665,15 +665,15 @@ pub(crate) fn network_items(w: &Workspace, loc: &Path, p: &Palette, cx: &mut Con
                     .children(eject)
                     .context_menu(move |menu, _, _| {
                         let (ws, path) = (ws.clone(), menu_path.clone());
-                        menu.item(PopupMenuItem::new("Eject").on_click(move |_, _, cx| {
+                        menu.item(glyph_item("Eject", "eject").on_click(move |_, _, cx| {
                             let _ = ws.update(cx, |w, cx| w.eject(&path, cx));
                         }))
                     })
                     .into_any_element()
             }
-            NetworkRowKind::Discovered { ref server, .. } => server_item(format!("net-found-{server}"), &row, false, p, cx),
-            NetworkRowKind::Saved { ref url } => server_item(format!("net-saved-{url}"), &row, true, p, cx),
-            NetworkRowKind::MountSource { .. } => server_item(format!("net-server-{}", row.name), &row, false, p, cx),
+            NetworkRowKind::Discovered { ref server, .. } => server_item(format!("net-found-{server}"), &row, false, row_h, p, cx),
+            NetworkRowKind::Saved { ref url } => server_item(format!("net-saved-{url}"), &row, true, row_h, p, cx),
+            NetworkRowKind::MountSource { .. } => server_item(format!("net-server-{}", row.name), &row, false, row_h, p, cx),
         })
         .collect()
 }
@@ -687,7 +687,7 @@ fn full_name_tooltip(name: SharedString) -> impl Fn(&mut Window, &mut App) -> An
 /// others); right-click offers Connect (not while connecting), Copy Address and, for a saved one,
 /// Rename… (SFTP only, T-389) and Remove from Saved (R26). A saved row's tooltip adds its address,
 /// so a server's own name never hides which host it is.
-fn server_item(id: String, row: &NetworkRow, saved: bool, p: &Palette, cx: &mut Context<Workspace>) -> AnyElement {
+fn server_item(id: String, row: &NetworkRow, saved: bool, row_h: Pixels, p: &Palette, cx: &mut Context<Workspace>) -> AnyElement {
     let (name, connecting) = (SharedString::from(row.name.clone()), row.connecting);
     let address = match &row.kind {
         NetworkRowKind::Saved { url } => Some(SharedString::from(url.clone())),
@@ -695,14 +695,14 @@ fn server_item(id: String, row: &NetworkRow, saved: bool, p: &Palette, cx: &mut 
     };
     let tip = address.as_ref().map_or_else(|| name.clone(), |url| format!("{name}, {url}").into());
     let selector = id.clone();
-    let item = sidebar_item(id.into(), icon("network"), name.clone(), false, p)
+    let item = sidebar_item(id.into(), icon("network"), name.clone(), false, row_h, p)
         .test_support()
-        .when(row.mounted == 0, |d| d.text_color(p.muted))
+        .when(row.mounted == 0, |d| d.text_color(p.sidebar_muted))
         .aria_label(label_network_row(row))
         .when_some(address, |d, url| d.aria_description(url))
         .debug_selector(move || selector.clone())
         .tooltip(full_name_tooltip(tip))
-        .when(saved, |d| d.child(icon("star").xsmall().text_color(p.muted)))
+        .when(saved, |d| d.child(icon("star").xsmall().text_color(p.sidebar_muted)))
         .when(connecting, |d| d.child(div().flex_none().text_xs().child("Connecting…")));
     let Some(url) = row.url().map(str::to_owned) else { return item.into_any_element() };
     let ws = cx.entity().downgrade();
@@ -715,22 +715,22 @@ fn server_item(id: String, row: &NetworkRow, saved: bool, p: &Palette, cx: &mut 
             let (connect_url, copy_url, unsave_url, rename_url) = (url.clone(), url.clone(), url.clone(), url.clone());
             let shown = name.to_string();
             menu.when(!connecting, |m| {
-                m.item(PopupMenuItem::new("Connect").on_click(move |_, window, cx| {
+                m.item(glyph_item("Connect", "plug").on_click(move |_, window, cx| {
                     let _ = connect_ws.update(cx, |w, cx| w.connect_address(&connect_url, window, cx));
                 }))
             })
-            .item(PopupMenuItem::new("Copy Address").on_click(move |_, _, cx| {
+            .item(glyph_item("Copy Address", "copy").on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
                 let _ = copy_ws.update(cx, |w, cx| w.notify_status("Address copied", cx));
             }))
             .when(saved && is_sftp(&url), |m| {
-                m.item(PopupMenuItem::new("Rename…").on_click(move |_, window, cx| {
+                m.item(glyph_item("Rename…", "pencil").on_click(move |_, window, cx| {
                     let _ = rename_ws.update(cx, |w, cx| w.rename_server(rename_url.clone(), shown.clone(), window, cx));
                 }))
             })
             .when(saved, |m| {
                 m.separator().item(
-                    PopupMenuItem::new("Remove from Saved")
+                    glyph_item("Remove from Saved", "star-off")
                         .on_click(move |_, _, cx| update_servers(cx, |s| s.set_saved(&unsave_url, false, now_secs()))),
                 )
             })

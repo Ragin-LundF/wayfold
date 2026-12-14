@@ -17,7 +17,7 @@ fn footer(cx: &mut VisualTestContext, id: &'static str, pane: usize) -> Option<S
     })
 }
 
-fn mount(path: &str, user_visible: bool, free: Option<u64>) -> Mount {
+pub(super) fn mount(path: &str, user_visible: bool, free: Option<u64>) -> Mount {
     Mount {
         path: path.into(),
         fs_type: "apfs".into(),
@@ -31,7 +31,7 @@ fn mount(path: &str, user_visible: bool, free: Option<u64>) -> Mount {
 }
 
 /// The mount table is process-wide: Env's lock keeps other UI tests out while it is fixed.
-struct KernelMounts;
+pub(super) struct KernelMounts;
 impl Drop for KernelMounts {
     fn drop(&mut self) {
         use_fixed_mounts(None);
@@ -39,7 +39,7 @@ impl Drop for KernelMounts {
 }
 
 /// Fixes the mount table and lets the workspace read it like its volume poll does.
-fn set_mounts(ws: &Entity<Workspace>, cx: &mut VisualTestContext, mounts: Vec<Mount>) -> KernelMounts {
+pub(super) fn set_mounts(ws: &Entity<Workspace>, cx: &mut VisualTestContext, mounts: Vec<Mount>) -> KernelMounts {
     let free: Vec<Option<String>> = mounts.iter().map(|m| m.free.map(format_size)).collect();
     use_fixed_mounts(Some(mounts));
     ws.update(cx, |_, cx| Workspace::refresh_volumes_now(cx));
@@ -74,7 +74,7 @@ fn rd08_free_space_shows_only_while_the_volume_reports_it(cx: &mut gpui_kit::Tes
     let (ws, cx) = open(cx, &env);
 
     let _reset = set_mounts(&ws, cx, vec![mount("/", true, Some(5_000_000_000))]);
-    assert_eq!(footer(cx, "pane-free", 0).as_deref(), Some("5.00 GB free"));
+    assert_eq!(footer(cx, "pane-free", 0).as_deref(), Some("5.00 GB available"));
 
     let _reset = set_mounts(&ws, cx, vec![mount("/", true, None)]);
     assert_eq!(footer(cx, "pane-free", 0), None, "no free-space text when it is unknown");
@@ -88,14 +88,14 @@ fn rd08_a_folder_on_a_hidden_mount_shows_that_mounts_space_never_the_startup_dis
     let share = env.root.to_string_lossy().into_owned();
 
     let _reset = set_mounts(&ws, cx, vec![mount("/", true, Some(5_000_000_000)), mount(&share, false, Some(7_000_000_000))]);
-    assert_eq!(footer(cx, "pane-free", 0).as_deref(), Some("7.00 GB free"));
+    assert_eq!(footer(cx, "pane-free", 0).as_deref(), Some("7.00 GB available"));
 
     let redraws = Rc::new(Cell::new(0));
     let counter = redraws.clone();
     let _observe = cx.update(|_, cx| cx.observe(&ws, move |_, _| counter.set(counter.get() + 1)));
     let _reset = set_mounts(&ws, cx, vec![mount("/", true, Some(5_000_000_000)), mount(&share, false, Some(8_000_000_000))]);
     assert!(redraws.get() > 0, "a change on a hidden mount alone redraws the footer");
-    assert_eq!(footer(cx, "pane-free", 0).as_deref(), Some("8.00 GB free"));
+    assert_eq!(footer(cx, "pane-free", 0).as_deref(), Some("8.00 GB available"));
 
     let _reset = set_mounts(&ws, cx, vec![mount("/", true, Some(5_000_000_000)), mount(&share, false, None)]);
     assert_eq!(footer(cx, "pane-free", 0), None, "unknown stays unknown, never root's");

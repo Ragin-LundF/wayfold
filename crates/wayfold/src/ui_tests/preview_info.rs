@@ -3,7 +3,7 @@
 use super::harness::{Env, keys, open, settle_until};
 use crate::app::actions::TogglePreview;
 use crate::ui::fileops::SizeState;
-use crate::ui::preview::{info_details, permissions_text, selection_summary};
+use crate::ui::preview::{info_details, kind_and_size, permissions_text, selection_summary};
 use crate::ui::workspace::Workspace;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Entity, VisualTestContext};
@@ -12,8 +12,12 @@ use std::os::unix::fs::PermissionsExt as _;
 fn details(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
     ws.read_with(cx, |w, _| {
         let e = w.focused_entry().expect("an entry is selected");
-        info_details(w, &e).iter().map(ToString::to_string).collect()
+        info_details(w, &e).iter().map(|(label, value)| format!("{label} {value}")).collect()
     })
+}
+
+fn kind_line(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> String {
+    ws.read_with(cx, |w, _| kind_and_size(w, &w.focused_entry().expect("an entry is selected")).to_string())
 }
 
 fn summary(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<String> {
@@ -35,9 +39,9 @@ fn selecting_a_file_shows_its_size_dates_and_permissions(cx: &mut gpui_kit::Test
     settle_until(&ws, cx, "permissions read", |cx| details(&ws, cx).iter().any(|l| l.starts_with("Created ")));
 
     let lines = details(&ws, cx);
-    assert_eq!(lines[0], "Text · 1 B · 1 byte");
-    assert!(lines[1].starts_with("Modified 2"), "modified date shown: {lines:?}");
-    assert!(lines[2].ends_with(" · rw-r-----"), "permissions shown: {lines:?}");
+    assert_eq!(kind_line(&ws, cx), "Text · 1 B · 1 byte");
+    assert!(lines[0].starts_with("Modified 2"), "modified date shown: {lines:?}");
+    assert!(lines.contains(&"Permissions rw-r-----".to_string()), "permissions shown: {lines:?}");
     assert!(info_painted(cx, "preview-info"));
     assert_eq!(summary(&ws, cx), None, "one item has no multi-selection summary");
 }
@@ -94,5 +98,5 @@ fn selecting_a_folder_starts_its_size_job(cx: &mut gpui_kit::TestAppContext) {
         ws.read_with(cx, |w, _| matches!(w.folder_sizes.get(&folder), Some(SizeState::Done(t)) if t.bytes == 300))
     };
     settle_until(&ws, cx, "folder sized", sized);
-    assert!(details(&ws, cx)[0].contains("300 B"), "the Info section shows the folder's size: {:?}", details(&ws, cx));
+    assert!(kind_line(&ws, cx).contains("300 B"), "the Info section shows the folder's size: {:?}", kind_line(&ws, cx));
 }

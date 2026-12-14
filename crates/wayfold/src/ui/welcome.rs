@@ -3,12 +3,12 @@
 
 use crate::app::settings_model::Settings;
 use crate::terminal_view::FOLDER_SYNC_SETTING;
-use crate::ui::fileops::footer;
+use crate::ui::dialog_chrome::{self, footer, primary_button};
 use crate::ui::settings::{HandlerIo, follow_focus, handler_io, handler_row, is_wayfold, macos_limit, make_default_viewer, viewer_name};
 use crate::ui::settings_tabs::{LABEL_KEY_PRESET, fda_status, folder_sync_checkbox, hint, key_preset_control, section, section_with_icon};
 use crate::ui::theme::palette;
 use crate::ui::workspace::Workspace;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -58,13 +58,15 @@ pub(crate) fn open_welcome(workspace: WeakEntity<Workspace>, window: &mut Window
     });
     let done_focus = cx.focus_handle();
     let first = Cell::new(true);
-    window.open_dialog(cx, move |dialog, window, cx| {
+    dialog_chrome::open(window, cx, move |dialog, window, cx| {
         if first.replace(false) {
             done_focus.focus(window, cx);
         }
-        dialog.title("Welcome to WayFold").w(px(560.)).child(view.clone()).footer(footer(cx).child(
-            Button::new("welcome-done").primary().track_focus(&done_focus).label("Done").on_click(|_, window, cx| window.close_dialog(cx)),
-        ))
+        dialog.title("Welcome to WayFold").w(px(560.)).child(view.clone()).footer(
+            footer(cx).child(
+                primary_button("welcome-done").track_focus(&done_focus).label("Done").on_click(|_, window, cx| window.close_dialog(cx)),
+            ),
+        )
     });
 }
 
@@ -92,8 +94,7 @@ impl WelcomeSheet {
             .or(state.reason.map(|r| (r.to_string(), p.muted)));
         row.child(
             h_flex().child(
-                Button::new("welcome-default")
-                    .primary()
+                primary_button("welcome-default")
                     .label(state.button)
                     .accessibility_label(state.button_label)
                     .disabled(!state.enabled)

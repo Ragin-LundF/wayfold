@@ -145,6 +145,29 @@ pub fn sanitize_markdown(md: &str) -> String {
     html_img.replace_all(&s, "").into_owned()
 }
 
+/// Extensions (lowercase) that `decode_image` reads. Animated GIF and WebP show their first frame only.
+const IMAGE_EXTS: [&str; 24] = [
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "tiff", "tif", "ico", "heic", "heif", "avif", "psd", "dng", "cr2", "cr3", "nef", "nrw",
+    "arw", "raf", "orf", "rw2", "pef", "srw",
+];
+
+/// Whether `path` names an image file that `decode_image` reads, by its extension.
+pub fn is_image(path: &Path) -> bool {
+    has_extension_in(path, &IMAGE_EXTS)
+}
+
+/// Documents whose rows show Quick Look's thumbnail (TH-27).
+const DOCUMENT_EXTS: [&str; 8] = ["pdf", "key", "pages", "numbers", "docx", "xlsx", "pptx", "rtf"];
+
+/// Whether `path` names a document Quick Look draws a thumbnail of, by its extension.
+pub fn is_document(path: &Path) -> bool {
+    has_extension_in(path, &DOCUMENT_EXTS)
+}
+
+fn has_extension_in(path: &Path, exts: &[&str]) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| exts.iter().any(|x| x.eq_ignore_ascii_case(e)))
+}
+
 /// Decode a preview for `path`. Blocking; run on the CPU/IO pool. Images come back fitted into
 /// `fit_box` (width × height in pixels, each at most `MAX_PREVIEW_PX`). `thumb_dir` receives Quick Look PNGs for the
 /// time of the call; `cancel` skips a job that is no longer wanted and stops a running thumbnail.
@@ -169,18 +192,14 @@ pub fn load(path: &Path, thumb_dir: &Path, fit_box: (u32, u32), cancel: &CancelT
             Err(e) => Preview::Unsupported(e),
         },
         "csv" | "tsv" => csv_preview(path, if ext == "tsv" { b'\t' } else { b',' }),
-        // Animated GIF and WebP show their first frame only.
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tiff" | "tif" | "ico" | "heic" | "heif" | "avif" | "psd" | "dng" | "cr2"
-        | "cr3" | "nef" | "nrw" | "arw" | "raf" | "orf" | "rw2" | "pef" | "srw" => match decode_image(path, fit_box) {
+        e if IMAGE_EXTS.contains(&e) => match decode_image(path, fit_box) {
             Ok(DecodedImage { width, height, pixels }) => Preview::Image { width, height, pixels },
             Err(e) => Preview::Unsupported(e),
         },
-        "pdf" | "svg" | "key" | "pages" | "numbers" | "docx" | "xlsx" | "pptx" | "rtf" | "mov" | "mp4" => {
-            match thumbnail(path, thumb_dir, fit_box, cancel) {
-                Ok(pixels) => Preview::Thumbnail(pixels),
-                Err(e) => Preview::Unsupported(e),
-            }
-        }
+        e if DOCUMENT_EXTS.contains(&e) || matches!(e, "svg" | "mov" | "mp4") => match thumbnail(path, thumb_dir, fit_box, cancel) {
+            Ok(pixels) => Preview::Thumbnail(pixels),
+            Err(e) => Preview::Unsupported(e),
+        },
         _ => match text(MAX_TEXT_BYTES) {
             Ok((text, truncated)) => Preview::Text { text, truncated },
             Err(e) => Preview::Unsupported(e),

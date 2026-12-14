@@ -5,19 +5,21 @@ use crate::app::actions::choose_key_preset;
 use crate::app::keymap::KeymapProblems;
 use crate::app::settings_model::{
     Accent, DEFAULT_TERMINAL_FONT_SIZE, Destination, FolderClick, KeyPreset, MAX_TERMINAL_FONT_SIZE, MIN_TERMINAL_FONT_SIZE, RecentChanges,
-    Settings, StartMode, UiSize, app_display_name,
+    Settings, StartMode, Theme, UiSize, app_display_name,
 };
 use crate::terminal_view::app_terminal_font;
 use crate::ui::browser::icon;
+use crate::ui::dialog_chrome::section_heading;
 use crate::ui::fileops::{Segment, segmented};
 use crate::ui::recent_changes::window_words;
-use crate::ui::theme::{self, palette};
+use crate::ui::theme::{self, Palette, palette};
 use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -52,14 +54,23 @@ const RECENT_CHANGES: [Segment<RecentChanges>; 6] = [
 ];
 const KEY_PRESETS: [Segment<KeyPreset>; 2] =
     [("settings-keys-finder", "Finder", KeyPreset::Finder), ("settings-keys-commander", "Commander", KeyPreset::Commander)];
-const THEMES: [Segment<bool>; 2] = [("settings-theme-dark", "Dark", false), ("settings-theme-light", "Light", true)];
+/// TH-03: the design guide's order, light and dark side by side in the three-column grid.
+pub(crate) const THEMES: [Segment<Theme>; 6] = [
+    ("settings-theme-glacier", "Glacier", Theme::Glacier),
+    ("settings-theme-ink", "Ink", Theme::Ink),
+    ("settings-theme-linen", "Linen", Theme::Linen),
+    ("settings-theme-jade", "Jade", Theme::Jade),
+    ("settings-theme-dusk", "Dusk", Theme::Dusk),
+    ("settings-theme-graphite", "Graphite", Theme::Graphite),
+];
 const UI_SIZES: [Segment<UiSize>; 3] = [
     ("settings-ui-small", "Small", UiSize::Small),
     ("settings-ui-default", "Default", UiSize::Standard),
     ("settings-ui-large", "Large", UiSize::Large),
 ];
-/// RD-03: System first, then the presets in the order of the spec's table.
-pub(crate) const ACCENTS: [Segment<Accent>; 9] = [
+/// RD-03, TH-03: Theme default and System first, then the presets in the order of R2.
+pub(crate) const ACCENTS: [Segment<Accent>; 11] = [
+    ("settings-accent-default", "Theme default", Accent::ThemeDefault),
     ("settings-accent-system", "System", Accent::System),
     ("settings-accent-blue", "Blue", Accent::Blue),
     ("settings-accent-purple", "Purple", Accent::Purple),
@@ -69,6 +80,7 @@ pub(crate) const ACCENTS: [Segment<Accent>; 9] = [
     ("settings-accent-yellow", "Yellow", Accent::Yellow),
     ("settings-accent-green", "Green", Accent::Green),
     ("settings-accent-graphite", "Graphite", Accent::Graphite),
+    ("settings-accent-teal", "Teal", Accent::Teal),
 ];
 const ARCHIVE_DESTINATIONS: [Segment<Destination>; 2] =
     [("settings-archive-same", "Same folder", Destination::SameFolder), ("settings-archive-ask", "Ask each time", Destination::Ask)];
@@ -82,12 +94,14 @@ pub(crate) const LABEL_FOLDER_CLICK: &str = "Right-click on a folder, extra menu
 pub(crate) const LABEL_SIZE_BASE: &str = "File size units";
 pub(crate) const LABEL_VERIFY: &str = "Check copies";
 pub(crate) const LABEL_RECENT_CHANGES: &str = "Changed recently";
+pub(crate) const LABEL_FOLDER_GROUPS: &str = "Group folders and files";
 const GIT_HINT: &str =
     "Marks changed files with a letter (M, A, D, ?) in Git folders. Needs Git installed; other folders are never touched.";
 pub(crate) const LABEL_THEME: &str = "Theme";
 pub(crate) const LABEL_ACCENT: &str = "Highlight color";
 pub(crate) const LABEL_UI_SIZE: &str = "Interface text size";
 pub(crate) const LABEL_TERMINAL_FONT: &str = "Terminal font size";
+pub(crate) const LABEL_RESET_APPEARANCE: &str = "Reset appearance";
 pub(crate) const AUTOMATIC_SHELL: &str = "Automatic ($SHELL)";
 pub(crate) const NO_APP: &str = "None";
 pub(crate) const NOT_AN_APP: &str = "Choose an application (.app)";
@@ -104,7 +118,15 @@ pub(crate) fn size_example(base: SizeBase) -> String {
 }
 
 pub(crate) fn label_accent(name: &str, selected: bool) -> String {
-    format!("{LABEL_ACCENT} {name}{}", if selected { ", selected" } else { "" })
+    choice_label(LABEL_ACCENT, name, selected)
+}
+
+pub(crate) fn label_theme(name: &str, selected: bool) -> String {
+    choice_label(LABEL_THEME, name, selected)
+}
+
+fn choice_label(group: &str, name: &str, selected: bool) -> String {
+    format!("{group} {name}{}", if selected { ", selected" } else { "" })
 }
 
 pub(crate) fn label_terminal_smaller(size: u8) -> String {
@@ -117,6 +139,9 @@ pub(crate) fn label_terminal_larger(size: u8) -> String {
     format!("Make terminal text larger, now {size} points{end}")
 }
 
+/// A Settings section card: canvas on the window's paper, a row's 10 pt radius (TH-15).
+const SECTION_RADIUS: f32 = 10.;
+
 /// A titled card with the section's icon beside the title.
 pub(crate) fn section(title: &'static str, icon_name: &str, cx: &App) -> Div {
     section_with_icon(title, icon(icon_name).text_color(palette(cx).muted), cx)
@@ -124,13 +149,14 @@ pub(crate) fn section(title: &'static str, icon_name: &str, cx: &App) -> Div {
 
 pub(crate) fn section_with_icon(title: &'static str, icon: Icon, cx: &App) -> Div {
     let p = palette(cx);
-    v_flex().gap_2().p_3().bg(p.panel).border_1().border_color(p.line).rounded_lg().child(
-        h_flex()
-            .gap_2()
-            .items_center()
-            .child(icon.size(rems(15. / theme::BASE_FONT_SIZE)))
-            .child(div().text_sm().font_weight(FontWeight::BOLD).child(title)),
-    )
+    v_flex()
+        .gap_3()
+        .p_4()
+        .bg(p.canvas)
+        .border_1()
+        .border_color(p.line)
+        .rounded(px(SECTION_RADIUS))
+        .child(h_flex().gap_2().items_center().child(icon.size(rems(15. / theme::BASE_FONT_SIZE))).child(section_heading(title, cx)))
 }
 
 /// Names a button group for screen readers; the visible section title is not tied to it.
@@ -224,6 +250,15 @@ pub(crate) fn browser_tab(cx: &App) -> Vec<AnyElement> {
                     .on_click(|checked, _, cx| Settings::update(cx, |s| s.show_scrollbars = *checked)),
             )
             .into_any_element(),
+        section("Folders and files", "folder", cx)
+            .child(
+                Checkbox::new("settings-folder-groups")
+                    .label(LABEL_FOLDER_GROUPS)
+                    .checked(settings.group_folders)
+                    .on_click(|checked, _, cx| Settings::update(cx, |s| s.group_folders = *checked)),
+            )
+            .child(hint("Folders and files get headings that fold away. Not with Group by Kind or with Folders First off.", cx))
+            .into_any_element(),
         section(LABEL_RECENT_CHANGES, "clock", cx)
             .child(group(LABEL_RECENT_CHANGES, recent))
             .child(hint(
@@ -268,7 +303,12 @@ pub(crate) fn key_preset_section(cx: &App) -> impl IntoElement {
         KeyPreset::Commander => COMMANDER_KEYS,
     };
     let section = section(LABEL_KEY_PRESET, "keyboard", cx).child(key_preset_control(cx)).child(hint(text, cx));
-    section.when(preset == KeyPreset::Commander, |s| s.child(hint(FN_KEYS_HINT, cx)))
+    section.when(preset == KeyPreset::Commander, |s| s.child(hint(FN_KEYS_HINT, cx))).child(
+        Checkbox::new("settings-key-hints")
+            .label("Show shortcut hints while holding ⌘")
+            .checked(cx.global::<Settings>().key_hints)
+            .on_click(|checked, _, cx| Settings::update(cx, |s| s.key_hints = *checked)),
+    )
 }
 
 /// Finder / Commander keys; shared by Settings and the welcome sheet.
@@ -548,18 +588,8 @@ pub(crate) fn compression_tab(cx: &App) -> Vec<AnyElement> {
     ]
 }
 
-pub(crate) fn appearance_tab(cx: &App) -> Vec<AnyElement> {
+pub(crate) fn appearance_tab(background: AnyElement, background_busy: bool, cx: &App) -> Vec<AnyElement> {
     let settings = cx.global::<Settings>();
-    let theme = segmented(
-        "settings-theme",
-        &THEMES,
-        settings.light_theme,
-        |_| false,
-        |light, _, cx| {
-            Settings::update(cx, |s| s.light_theme = *light);
-            theme::apply(cx);
-        },
-    );
     let ui_size = segmented(
         "settings-ui-size",
         &UI_SIZES,
@@ -571,17 +601,112 @@ pub(crate) fn appearance_tab(cx: &App) -> Vec<AnyElement> {
         },
     );
     vec![
-        section("Theme", "sun-moon", cx).child(group(LABEL_THEME, theme)).into_any_element(),
+        section("Theme", "sun-moon", cx).child(theme_swatches(settings, cx)).into_any_element(),
         section(LABEL_ACCENT, "palette", cx)
             .child(accent_swatches(settings.accent, cx))
             .child(hint("Marks the selection, the active pane and focus. Light and dark keep their own shade.", cx))
             .into_any_element(),
+        section("Look", "layout-list", cx)
+            .child(appearance_switch("settings-compact-rows", "Compact rows", settings.compact_rows, |s, on| s.compact_rows = on))
+            .child(hint("Shorter rows without thumbnails, so more files fit.", cx))
+            .child(appearance_switch("settings-background-art", "Background artwork", settings.background_art, |s, on| {
+                s.background_art = on
+            }))
+            .child(hint(
+                "The artwork, or your own image, behind the window. Off, with Increase contrast or Reduce Transparency, the window is flat.",
+                cx,
+            ))
+            .child(appearance_switch("settings-increase-contrast", "Increase contrast", settings.increase_contrast, |s, on| {
+                s.increase_contrast = on
+            }))
+            .child(hint(
+                "Opaque panels, stronger separators and secondary text in the primary color. Also on while macOS Increase Contrast is.",
+                cx,
+            ))
+            .into_any_element(),
+        background,
         section("Interface text size", "a-large-small", cx)
             .child(group(LABEL_UI_SIZE, ui_size))
             .child(hint("Changes names, menus and labels in every part of WayFold.", cx))
             .into_any_element(),
         terminal_font_section(settings.terminal_font_size(), cx).into_any_element(),
+        h_flex()
+            .justify_end()
+            .child(
+                Button::new("settings-reset-appearance")
+                    .label(LABEL_RESET_APPEARANCE)
+                    .icon(icon("undo-2"))
+                    .disabled(background_busy)
+                    .on_click(|_, _, cx| {
+                        crate::ui::settings::background::remove_custom_background(cx);
+                        Settings::update(cx, Settings::reset_appearance);
+                        theme::apply(cx);
+                    }),
+            )
+            .into_any_element(),
     ]
+}
+
+fn appearance_switch(id: &'static str, label: &'static str, on: bool, set: fn(&mut Settings, bool)) -> Switch {
+    Switch::new(id).label(label).checked(on).on_click(move |checked, _, cx| {
+        Settings::update(cx, |s| set(s, *checked));
+        theme::apply(cx);
+    })
+}
+
+/// The 2-pt accent ring a focused swatch wears.
+fn focus_ring(style: StyleRefinement, color: Hsla) -> StyleRefinement {
+    style.shadow(vec![BoxShadow { color, offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(2.), inset: false }])
+}
+
+/// TH-03: one swatch per theme with its name and a mini window in its own colors and the chosen highlight color.
+fn theme_swatches(settings: &Settings, cx: &App) -> impl IntoElement {
+    let p = palette(cx);
+    let (active, contrast) = (settings.theme, theme::increase_contrast(cx));
+    let accent = theme::resolve_accent(settings.accent, cx);
+    base::RadioGroup::new("settings-theme").axis(Axis::Horizontal).aria_label(LABEL_THEME).grid().grid_cols(3).gap_2().children(
+        THEMES.iter().enumerate().map(move |(ix, &(id, name, theme))| {
+            let on = theme == active;
+            let look = Palette::new(theme, accent, contrast);
+            // shortcut: a mock-up in the theme's colors, not the artwork (six decoded 1600-px PNGs); TH-Q20.
+            let preview = v_flex()
+                .h(rems(34. / theme::BASE_FONT_SIZE))
+                .p(px(6.))
+                .gap(px(4.))
+                .rounded(px(5.))
+                .bg(look.paper)
+                .child(
+                    h_flex()
+                        .gap(px(4.))
+                        .items_center()
+                        .child(div().size(px(7.)).rounded_full().bg(look.accent))
+                        .child(div().h(px(4.)).w(relative(0.6)).rounded_full().bg(look.text.opacity(0.7))),
+                )
+                .child(div().h(px(4.)).w(relative(0.8)).rounded_full().bg(look.muted.opacity(0.5)));
+            base::Radio::new(id)
+                .checked(on)
+                .set_position(ix + 1, THEMES.len())
+                .accessibility_label(label_theme(name, on))
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .p(px(7.))
+                .rounded_lg()
+                .bg(look.canvas)
+                .text_color(look.text)
+                .text_xs()
+                .border_2()
+                .border_color(if on { p.text } else { transparent_black() })
+                .cursor_pointer()
+                .focus_visible(move |s| focus_ring(s, p.accent))
+                .on_change(move |_, _, _, cx| {
+                    Settings::update(cx, |s| s.choose_theme(theme));
+                    theme::apply(cx);
+                })
+                .child(preview)
+                .child(name)
+        }),
+    )
 }
 
 /// The name of a highlight color as its swatch's tooltip shows it.
@@ -589,56 +714,64 @@ fn accent_name(accent: Accent) -> &'static str {
     ACCENTS.iter().find(|&&(_, _, a)| a == accent).map_or("", |&(_, name, _)| name)
 }
 
+/// T-375: the light and dark shade a highlight swatch shows. System shows the macOS accent's; Theme default the
+/// own accents of the current theme and the one `ToggleTheme` switches to.
+fn swatch_shades(accent: Accent, cx: &App) -> (u32, u32) {
+    match accent {
+        Accent::ThemeDefault => {
+            let settings = cx.global::<Settings>();
+            let (current, other) = (settings.theme, settings.toggle_target());
+            let (light, dark) = if current.is_light() { (current, other) } else { (other, current) };
+            (theme::theme_accent_rgb(light), theme::theme_accent_rgb(dark))
+        }
+        accent => {
+            let shades = theme::resolve_accent(accent, cx);
+            (theme::accent_rgb(shades, false), theme::accent_rgb(shades, true))
+        }
+    }
+}
+
 /// RD-03: one round swatch per highlight color; the chosen one wears a 2-pt ring in the text color.
 /// RD-20: the chosen color's name stands beside the row; System names the macOS color it follows.
 fn accent_swatches(active: Accent, cx: &App) -> impl IntoElement {
     let p = palette(cx);
     let size = rems(22. / theme::BASE_FONT_SIZE);
-    let system = theme::resolve_accent(Accent::System, cx);
     let chosen = SharedString::from(match active {
-        Accent::System => format!("System ({})", accent_name(system)),
+        Accent::System => format!("System ({})", accent_name(theme::resolve_accent(Accent::System, cx))),
         preset => accent_name(preset).to_owned(),
     });
-    let swatches = base::RadioGroup::new("settings-accent").axis(Axis::Horizontal).aria_label(LABEL_ACCENT).flex().gap_2().children(
-        ACCENTS.iter().enumerate().map(move |(ix, &(id, name, accent))| {
-            let on = accent == active;
-            // T-375: every swatch shows its light and dark shade side by side; System shows the macOS accent's.
-            let shades = if accent == Accent::System { system } else { accent };
-            let half = |dark: bool| {
-                let rgb_hex = theme::accent_rgb(shades, dark);
-                div()
-                    .debug_selector(move || format!("{id}-{}-{rgb_hex:06x}", if dark { "dark" } else { "light" }))
-                    .size_full()
-                    .bg(rgb(rgb_hex))
-            };
-            let fill = h_flex().size_full().child(half(false).rounded_l_full()).child(half(true).rounded_r_full());
-            base::Radio::new(id)
-                .checked(on)
-                .set_position(ix + 1, ACCENTS.len())
-                .accessibility_label(label_accent(name, on))
-                .tooltip(move |window, cx| Tooltip::new(name).build(window, cx))
-                .size(size)
-                .p(px(2.))
-                .rounded_full()
-                .border_2()
-                .border_color(if on { p.text } else { transparent_black() })
-                .cursor_pointer()
-                .focus_visible(|s| {
-                    s.shadow(vec![BoxShadow {
-                        color: p.accent,
-                        offset: point(px(0.), px(0.)),
-                        blur_radius: px(0.),
-                        spread_radius: px(2.),
-                        inset: false,
-                    }])
-                })
-                .on_change(move |_, _, _, cx| {
-                    Settings::update(cx, |s| s.accent = accent);
-                    theme::apply(cx);
-                })
-                .child(fill)
-        }),
-    );
+    let swatches =
+        base::RadioGroup::new("settings-accent").axis(Axis::Horizontal).aria_label(LABEL_ACCENT).flex().flex_wrap().gap_2().children(
+            ACCENTS.iter().enumerate().map(|(ix, &(id, name, accent))| {
+                let on = accent == active;
+                let (light_rgb, dark_rgb) = swatch_shades(accent, cx);
+                let half = |dark: bool| {
+                    let rgb_hex = if dark { dark_rgb } else { light_rgb };
+                    div()
+                        .debug_selector(move || format!("{id}-{}-{rgb_hex:06x}", if dark { "dark" } else { "light" }))
+                        .size_full()
+                        .bg(rgb(rgb_hex))
+                };
+                let fill = h_flex().size_full().child(half(false).rounded_l_full()).child(half(true).rounded_r_full());
+                base::Radio::new(id)
+                    .checked(on)
+                    .set_position(ix + 1, ACCENTS.len())
+                    .accessibility_label(label_accent(name, on))
+                    .tooltip(move |window, cx| Tooltip::new(name).build(window, cx))
+                    .size(size)
+                    .p(px(2.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(if on { p.text } else { transparent_black() })
+                    .cursor_pointer()
+                    .focus_visible(move |s| focus_ring(s, p.accent))
+                    .on_change(move |_, _, _, cx| {
+                        Settings::update(cx, |s| s.accent = accent);
+                        theme::apply(cx);
+                    })
+                    .child(fill)
+            }),
+        );
     h_flex().gap_3().items_center().child(swatches).child(
         div()
             .id("settings-accent-name")

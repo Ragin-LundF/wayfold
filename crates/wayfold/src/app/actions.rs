@@ -58,12 +58,22 @@ actions!(
         SortByKind,
         SortByModified,
         ToggleGroupByKind,
+        ToggleFolderGroups,
+        ToggleFoldersGroup,
+        ToggleFilesGroup,
         ToggleExtensions,
         ToggleFoldersFirst,
         ToggleSizeColumn,
         ToggleKindColumn,
         ToggleModifiedColumn,
         ToggleAllSizes,
+        // TH-19 modes (R15), app-wide
+        ModeGlide,
+        ModeFrame,
+        ModeStack,
+        // TH-20/21: Frame's reference and its wipe slider (R16), no default keys
+        PinReference,
+        ToggleWipe,
         // NW-41/42 (T-364), no default keys
         ToggleAgentFilter,
         ShowAgentChanges,
@@ -212,6 +222,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-1", ViewIcons, w),
         KeyBinding::new("cmd-2", ViewList, w),
         KeyBinding::new("cmd-3", ViewColumns, w),
+        // TH-Q11: the modes on ⌃⌘1–3 in every preset.
+        KeyBinding::new("ctrl-cmd-1", ModeGlide, w),
+        KeyBinding::new("ctrl-cmd-2", ModeFrame, w),
+        KeyBinding::new("ctrl-cmd-3", ModeStack, w),
         KeyBinding::new("cmd-shift-.", ToggleHidden, w),
         KeyBinding::new("cmd-f", Search, w),
         KeyBinding::new("cmd-ctrl-s", ToggleSidebar, w),
@@ -319,7 +333,22 @@ pub fn choose_key_preset(preset: KeyPreset, cx: &mut App) {
     rebind_keys(cx);
 }
 
+/// The View menu items the frontmost window has on, by action name; `set_menus` shows them checked.
+/// The native menu takes the state only when it is built, so the window rebuilds it when this changes.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct ViewChecks(pub Vec<&'static str>);
+
+impl Global for ViewChecks {}
+
+impl ViewChecks {
+    fn item<A: gpui_kit::Action>(&self, label: &'static str, action: A) -> MenuItem {
+        let on = self.0.contains(&action.name());
+        MenuItem::action(label, action).checked(on)
+    }
+}
+
 pub fn set_menus(cx: &mut App) {
+    let checks = cx.try_global::<ViewChecks>().cloned().unwrap_or_default();
     cx.set_menus(vec![
         Menu {
             name: "WayFold".into(),
@@ -394,37 +423,44 @@ pub fn set_menus(cx: &mut App) {
         Menu {
             name: "View".into(),
             items: vec![
-                MenuItem::action("as Icons", ViewIcons),
-                MenuItem::action("as List", ViewList),
-                MenuItem::action("as Columns", ViewColumns),
+                checks.item("as Icons", ViewIcons),
+                checks.item("as List", ViewList),
+                checks.item("as Columns", ViewColumns),
                 MenuItem::separator(),
-                MenuItem::action("Sort by Name", SortByName),
-                MenuItem::action("Sort by Size", SortBySize),
-                MenuItem::action("Sort by Kind", SortByKind),
-                MenuItem::action("Sort by Date Modified", SortByModified),
-                MenuItem::action("Group by Kind", ToggleGroupByKind),
-                MenuItem::action("Folders First", ToggleFoldersFirst),
+                checks.item("Glide", ModeGlide),
+                checks.item("Frame", ModeFrame),
+                checks.item("Stack", ModeStack),
+                checks.item("Pin Reference", PinReference),
+                checks.item("Compare with Slider", ToggleWipe),
                 MenuItem::separator(),
-                MenuItem::action("Show/Hide File Extensions", ToggleExtensions),
-                MenuItem::action("Show/Hide Size Column", ToggleSizeColumn),
-                MenuItem::action("Show/Hide Kind Column", ToggleKindColumn),
-                MenuItem::action("Show/Hide Modified Column", ToggleModifiedColumn),
-                MenuItem::action("Calculate All Sizes", ToggleAllSizes),
-                MenuItem::action("Changed While an Agent Ran", ToggleAgentFilter),
+                checks.item("Sort by Name", SortByName),
+                checks.item("Sort by Size", SortBySize),
+                checks.item("Sort by Kind", SortByKind),
+                checks.item("Sort by Date Modified", SortByModified),
+                checks.item("Group by Kind", ToggleGroupByKind),
+                checks.item("Folders First", ToggleFoldersFirst),
+                MenuItem::separator(),
+                checks.item("Show/Hide File Extensions", ToggleExtensions),
+                checks.item("Show/Hide Size Column", ToggleSizeColumn),
+                checks.item("Show/Hide Kind Column", ToggleKindColumn),
+                checks.item("Show/Hide Modified Column", ToggleModifiedColumn),
+                checks.item("Calculate All Sizes", ToggleAllSizes),
+                checks.item("Changed While an Agent Ran", ToggleAgentFilter),
                 MenuItem::action("Refresh", Refresh),
                 MenuItem::separator(),
-                MenuItem::action("Show/Hide Hidden Files", ToggleHidden),
-                MenuItem::action("Show/Hide System Files", ToggleSystem),
+                checks.item("Show/Hide Hidden Files", ToggleHidden),
+                checks.item("Show/Hide System Files", ToggleSystem),
                 MenuItem::separator(),
-                MenuItem::action("Show/Hide Sidebar", ToggleSidebar),
-                MenuItem::action("Show/Hide Actions Bar", ToggleActionsBar),
-                MenuItem::action("Split View", ToggleSplit),
+                checks.item("Show/Hide Sidebar", ToggleSidebar),
+                checks.item("Show/Hide Actions Bar", ToggleActionsBar),
+                checks.item("Split View", ToggleSplit),
+                MenuItem::action("Go to Other Pane", FocusOtherPane),
                 MenuItem::action("Swap Panes", SwapPanes),
                 MenuItem::action("Show This Folder in Other Pane", SameFolderInOtherPane),
-                MenuItem::action("Preview", TogglePreview),
-                MenuItem::action("Preview in Window / Side Pane", TogglePreviewMode),
-                MenuItem::action("Terminal", ToggleTerminal),
-                MenuItem::action("Transfers", ToggleQueue),
+                checks.item("Preview", TogglePreview),
+                checks.item("Preview in Window / Side Pane", TogglePreviewMode),
+                checks.item("Terminal", ToggleTerminal),
+                checks.item("Transfers", ToggleQueue),
                 MenuItem::action("Command Palette", OpenCommandPalette),
             ],
             disabled: false,
@@ -510,6 +546,7 @@ pub fn palette_commands() -> Vec<(&'static str, Box<dyn gpui_kit::Action>)> {
         ("Zoom Window", Box::new(ZoomWindow)),
         ("Toggle Full Screen", Box::new(ToggleFullScreen)),
         ("Toggle Split View", Box::new(ToggleSplit)),
+        ("Go to Other Pane", Box::new(FocusOtherPane)),
         ("Swap Panes", Box::new(SwapPanes)),
         ("Show This Folder in Other Pane", Box::new(SameFolderInOtherPane)),
         ("Save Workspace…", Box::new(SaveWorkspace)),
@@ -519,6 +556,11 @@ pub fn palette_commands() -> Vec<(&'static str, Box<dyn gpui_kit::Action>)> {
         ("View as Icons", Box::new(ViewIcons)),
         ("View as List", Box::new(ViewList)),
         ("View as Columns", Box::new(ViewColumns)),
+        ("Mode: Glide", Box::new(ModeGlide)),
+        ("Mode: Frame", Box::new(ModeFrame)),
+        ("Mode: Stack", Box::new(ModeStack)),
+        ("Pin or Unpin Reference", Box::new(PinReference)),
+        ("Compare Reference with Slider", Box::new(ToggleWipe)),
         ("Show/Hide Hidden Files", Box::new(ToggleHidden)),
         ("Show/Hide System Files", Box::new(ToggleSystem)),
         ("Sort by Name", Box::new(SortByName)),
@@ -527,6 +569,8 @@ pub fn palette_commands() -> Vec<(&'static str, Box<dyn gpui_kit::Action>)> {
         ("Sort by Date Modified", Box::new(SortByModified)),
         ("Group by Kind", Box::new(ToggleGroupByKind)),
         ("Toggle Folders First", Box::new(ToggleFoldersFirst)),
+        ("Collapse/Expand Folders Group", Box::new(ToggleFoldersGroup)),
+        ("Collapse/Expand Files Group", Box::new(ToggleFilesGroup)),
         ("Show/Hide File Extensions", Box::new(ToggleExtensions)),
         ("Show/Hide Size Column", Box::new(ToggleSizeColumn)),
         ("Show/Hide Kind Column", Box::new(ToggleKindColumn)),

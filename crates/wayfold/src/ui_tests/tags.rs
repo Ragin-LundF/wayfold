@@ -53,8 +53,10 @@ fn u06_localized_blue_tag_shows_blue_dot_and_matches_sidebar_blue_only(cx: &mut 
 
     let blau = row_tags(&ws, cx, "blau.txt");
     assert_eq!(blau, [tag("Blau", 4)]);
+    // Dark themes show the Finder tones unchanged.
+    let ink = crate::ui::theme::Palette::new(crate::app::settings_model::Theme::Ink, crate::app::settings_model::Accent::Blue, false);
     let blue_dot: Hsla = rgb(0x68a5ef).into();
-    assert_eq!(crate::ui::theme::tag_color(blau[0].color), Some(blue_dot));
+    assert_eq!(crate::ui::theme::tag_color(blau[0].color, &ink), Some(blue_dot));
 
     let label = shown_label(&ws, cx, "Blue");
     assert_eq!(label, "Blau", "sidebar shows Finder's localized name");
@@ -115,10 +117,10 @@ fn u06_without_finder_prefs_tags_fall_back_to_english(cx: &mut TestAppContext) {
 /// Tagged rows get a light tint of their first tag colour; selection always wins.
 #[test]
 fn a_tagged_row_is_tinted_with_its_tag_colour_unless_selected() {
-    let p = crate::ui::theme::Palette::new(true, crate::app::settings_model::Accent::Blue);
+    let p = crate::ui::theme::Palette::new(crate::app::settings_model::Theme::Ink, crate::app::settings_model::Accent::Blue, false);
     let blue = Tag { name: "Blue".into(), color: tags::color_index("Blue").expect("standard tag") };
     let tint = crate::ui::browser::row_bg(false, std::slice::from_ref(&blue), &p);
-    let dot = crate::ui::theme::tag_color(blue.color).expect("blue dot");
+    let dot = crate::ui::theme::tag_color(blue.color, &p).expect("blue dot");
     assert!(tint.a > 0.0 && tint.a < 0.5, "a light tint, not a solid fill: {tint:?}");
     assert_eq!((tint.h, tint.s, tint.l), (dot.h, dot.s, dot.l), "the tag's own colour");
     assert_eq!(crate::ui::browser::row_bg(true, &[blue], &p), p.selection, "selection wins");

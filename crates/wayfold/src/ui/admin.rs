@@ -3,10 +3,10 @@
 //! names every operation and path; then macOS asks for the password and the operation runs as root
 //! on a worker. A folder macOS protects (SIP) gets a note instead of the button.
 
-use crate::ui::fileops::footer;
+use crate::ui::dialog_chrome::{self, footer, primary_button};
 use crate::ui::theme::palette;
 use crate::ui::workspace::Workspace;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{WindowExt as _, v_flex};
 use gpui_kit::*;
 use std::collections::BTreeSet;
@@ -131,7 +131,7 @@ pub(crate) fn retry_button(w: &Workspace, cx: &mut Context<Workspace>) -> Button
 
 /// Return without a focused button closes the dialog: only an explicit Continue asks for the password.
 fn open_confirm(ops: Vec<AdminOp>, own: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
-    window.open_dialog(cx, move |dialog, _, cx| {
+    dialog_chrome::open(window, cx, move |dialog, _, cx| {
         let p = palette(cx);
         let (ops, own) = (ops.clone(), own.clone());
         let lines = ops.iter().enumerate().map(|(ix, op)| {
@@ -157,7 +157,7 @@ fn open_confirm(ops: Vec<AdminOp>, own: WeakEntity<Workspace>, window: &mut Wind
                     .child(div().text_color(p.muted).child("New items may be owned by root. This cannot be undone with Undo.")),
             )
             .footer(footer(cx).child(Button::new("admin-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx))).child(
-                Button::new("admin-confirm").primary().label("Continue").on_click(move |_, window, cx| {
+                primary_button("admin-confirm").label("Continue").on_click(move |_, window, cx| {
                     window.close_dialog(cx);
                     own.update(cx, |w, cx| w.run_as_admin(ops.clone(), cx)).ok();
                 }),

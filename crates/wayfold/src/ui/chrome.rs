@@ -1,17 +1,20 @@
-//! Window chrome: toolbar, sidebar, key bar, optional panels and the overall layout.
+//! Window chrome: sidebar, footer, optional panels and the overall layout; the title bar is in `title_bar`.
 
 use crate::app::actions::*;
 use crate::app::settings_model::{Settings, SidebarSection};
 use crate::app::state::*;
-use crate::ui::browser::{DragPreview, icon, render_pane, scrollbar};
+use crate::ui::browser::{DragPreview, glyph_item, icon, render_pane, scrollbar};
 use crate::ui::pane_resize::{HANDLE_HALF, PaneDrag, resize_handle};
-use crate::ui::shortcuts::{key_for, key_in, key_in_workspace, with_key_badge};
-use crate::ui::theme::{BASE_FONT_SIZE, NARROW_W, Palette, STATUS_BAR_H, STATUS_H, STRIP_W, TOOLBAR_H, palette};
+use crate::ui::shortcuts::key_for;
+use crate::ui::theme::{
+    BASE_FONT_SIZE, BOTTOM_PANE_RADIUS, CUSTOM_ART_VEIL, NARROW_W, Palette, SHORT_WINDOW_H, STRIP_W, SURFACE_GAP, SURFACE_INSET,
+    flat_window, palette,
+};
 use crate::ui::workspace::Workspace;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
-use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
+use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -25,12 +28,18 @@ pub fn render_workspace(w: &mut Workspace, window: &mut Window, cx: &mut Context
     let viewport = window.viewport_size();
     let (viewport_w, viewport_h) = (viewport.width.to_f64() as f32, viewport.height.to_f64() as f32);
     let narrow = viewport_w <= NARROW_W;
-    // Key labels need room in proportion to the text size (RD-23): at 125 % they go below 1125 pt.
-    let keys_narrow = viewport_w <= NARROW_W * window.rem_size().to_f64() as f32 / BASE_FONT_SIZE;
+    let footer_room =
+        crate::ui::footer::FooterRoom::of(viewport_w, window.rem_size().to_f64() as f32 / BASE_FONT_SIZE, w.clipboard.is_some());
     let sidebar_w = w.sidebar_width(viewport_w);
     let shown = !w.prefs.sidebar_hidden;
 
-    let mut main = v_flex().flex_1().min_w_0().h_full().child(render_browsers(w, viewport_w, window, cx));
+    // TH-25: disk usage takes the panes' and the preview's place; the hidden panes keep all their state.
+    let disk_usage = w.disk_usage.clone().filter(|_| w.disk_usage_shown);
+    let content = match disk_usage.clone() {
+        Some(view) => disk_usage_surface(view).into_any_element(),
+        None => render_browsers(w, viewport_w, window, cx).into_any_element(),
+    };
+    let mut main = v_flex().flex_1().min_w_0().h_full().child(content);
     if w.terminal_open
         && let Some(term) = &w.terminal
     {
@@ -56,18 +65,20 @@ pub fn render_workspace(w: &mut Workspace, window: &mut Window, cx: &mut Context
         }
     }));
 
-    let preview_w = w.side_preview_width(viewport_w);
+    let preview_w = if disk_usage.is_some() { 0. } else { w.side_preview_width(viewport_w) };
     let preview = (preview_w > 0.).then(|| crate::ui::preview::render_preview(w, window, cx).into_any_element());
 
     let root = v_flex()
         .id("workspace")
+        .relative()
         .size_full()
         .bg(p.canvas)
+        .children(background_art(cx))
         .text_color(p.text)
         .text_size(rems(1.))
         .key_context(WORKSPACE)
         .on_modifiers_changed(cx.listener(|w, e: &ModifiersChangedEvent, _, cx| w.key_badge_modifiers(e.modifiers, cx)))
-        .child(render_toolbar(w, window, cx))
+        .child(crate::ui::title_bar::render_title_bar(w, window, cx))
         .child(
             h_flex()
                 .flex_1()
@@ -102,17 +113,57 @@ pub fn render_workspace(w: &mut Workspace, window: &mut Window, cx: &mut Context
                     }
                 })),
         )
-        .child(render_key_bar(w, keys_narrow, window, cx));
-    let root = w.register_actions(root, cx);
-    let root = w.register_file_actions(root, cx);
-    let root = crate::ui::remote::guard_actions(root, cx);
+        .child(crate::ui::footer::render_footer(w, footer_room, window, cx));
+    let root = w.register_window_actions(root, cx);
+    // TH-25: hidden panes must not be changed unseen; unregistered, their actions' menu items are disabled too.
+    let root = if w.disk_usage_shown {
+        root
+    } else {
+        let root = w.register_actions(root, cx);
+        let root = w.register_file_actions(root, cx);
+        crate::ui::remote::guard_actions(root, cx)
+    };
     w.register_saved_workspace_actions(root, cx)
+}
+
+/// The window's background over the whole window, under title bar, sidebar and footer. `img` decodes once and keeps
+/// the image in GPUI's asset cache, so a frame never decodes and each theme has one image.
+fn background_art(cx: &App) -> Option<impl IntoElement + use<>> {
+    let settings = cx.global::<Settings>();
+    let shown =
+        settings.custom_background.as_ref().map_or_else(|| crate::assets::artwork(settings.theme).to_string(), |p| p.display().to_string());
+    (!flat_window(cx)).then(|| {
+        div()
+            .absolute()
+            .inset_0()
+            .debug_selector(move || format!("window-art {shown}"))
+            .child(background_image(settings).size_full())
+            // The built-in artwork has the theme's mist baked in (render-artwork.sh); a user's image gets a veil
+            // of the theme's base, so text over it stays as readable.
+            .when(settings.custom_background.is_some(), |d| {
+                d.child(div().absolute().inset_0().bg(palette(cx).canvas.opacity(CUSTOM_ART_VEIL)))
+            })
+    })
+}
+
+/// The background image: the user's own, cropped to fill, or the theme's 16:10 artwork, stretched like the prototype.
+pub(crate) fn background_image(settings: &Settings) -> Img {
+    match &settings.custom_background {
+        Some(path) => img(path.clone()).object_fit(ObjectFit::Cover),
+        None => img(crate::assets::artwork(settings.theme)).object_fit(ObjectFit::Fill),
+    }
+}
+
+/// Title bar, sidebar and footer: transparent over the artwork, else the flat panel color.
+pub(crate) fn chrome_bg(p: &Palette, cx: &App) -> Hsla {
+    if flat_window(cx) { p.panel } else { transparent_black() }
 }
 
 /// Browser panes side by side; in Split view the first takes `split_ratio` of the area beside the
 /// action strip (RD-16), with the split's resize handle centred on the strip's left edge.
 fn render_browsers(w: &Workspace, viewport_w: f32, window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
-    let browsers = h_flex().flex_1().min_h_0().relative();
+    // The panes paint their own opaque surfaces (TH-08); around them the window's artwork shows.
+    let browsers = h_flex().flex_1().min_h_0().relative().bg(chrome_bg(&palette(cx), cx));
     let counts: Vec<PaneCounts> = (0..w.panes.len()).map(|ix| PaneCounts::of(w, ix)).collect();
     if w.panes.len() < 2 {
         return browsers.child(render_pane(w, 0, &counts[0], window, cx));
@@ -132,162 +183,46 @@ fn render_browsers(w: &Workspace, viewport_w: f32, window: &mut Window, cx: &mut
         }))
 }
 
-/// A terminal or queue under the browser, with its resize handle on the top edge.
+/// The disk usage view where the panes were, inset like a single pane's surface.
+fn disk_usage_surface(view: Entity<crate::ui::tools_diskusage::DiskUsageView>) -> impl IntoElement {
+    div().flex_1().min_h_0().pl(px(SURFACE_GAP)).pr(px(SURFACE_INSET)).child(view)
+}
+
+/// A terminal or queue under the browser: a paper card inset like the panes (TH-16), with its resize handle on the
+/// top edge. The transparent 1 pt top border keeps the handle's offset that the resize math counts on.
 fn bottom_pane(height: f32, content: AnyElement, kind: PaneDrag, p: &Palette, cx: &mut Context<Workspace>) -> impl IntoElement {
-    div().relative().h(px(height)).flex_none().border_t_1().border_color(p.line).child(content).child(resize_handle(kind, cx).top_0())
+    let card = div()
+        .size_full()
+        .overflow_hidden()
+        .rounded(px(BOTTOM_PANE_RADIUS))
+        .border_1()
+        .border_color(p.line)
+        .bg(p.paper)
+        .shadow_sm()
+        .child(content);
+    div()
+        .relative()
+        .h(px(height))
+        .flex_none()
+        .bg(chrome_bg(p, cx))
+        .border_t_1()
+        .border_color(transparent_black())
+        .pt(px(SURFACE_GAP - 1.))
+        .pl(px(SURFACE_GAP))
+        .pr(px(SURFACE_INSET))
+        .child(card)
+        .child(resize_handle(kind, cx).top_0())
 }
 
 /// An icon button whose tooltip carries the action's current key, if any.
-pub(crate) fn tool_button(id: &'static str, ico: &'static str, label: &'static str, action: &dyn Action, cx: &App) -> Button {
-    let tip = key_for(action, cx).map_or_else(|| label.to_owned(), |key| format!("{label} {}", Kbd::format(&key)));
+pub(crate) fn tool_button(id: impl Into<ElementId>, ico: &'static str, label: &'static str, action: &dyn Action, cx: &App) -> Button {
+    keyed_button(id, ico, label, key_for(action, cx).as_ref())
+}
+
+/// An icon button whose tooltip carries `key`, the key shown beside it.
+pub(crate) fn keyed_button(id: impl Into<ElementId>, ico: &'static str, label: &'static str, key: Option<&Keystroke>) -> Button {
+    let tip = key.map_or_else(|| label.to_owned(), |key| format!("{label} {}", Kbd::format(key)));
     Button::new(id).ghost().small().icon(icon(ico)).accessibility_label(label).tooltip(tip)
-}
-
-/// The title bar (RD-11): sidebar and Split view (T-381) buttons, Back/Forward, Refresh (RD-Q12) and the workspace switcher on
-/// the left, the ⌘K field in the middle. Up and Search live in the menus, keys and the palette (RD-Q3).
-/// NW-05: it is the window's title bar; `TitleBar` (id `title-bar`) moves the window from its empty parts,
-/// zooms on a double click and keeps 80 pt free for the traffic lights, which full screen hides.
-fn render_toolbar(w: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> impl IntoElement {
-    let p = palette(cx);
-    let tab = w.tab();
-    let (can_back, can_fwd) = (tab.overview || !tab.back.is_empty(), !tab.forward.is_empty());
-    let sidebar_shown = !w.prefs.sidebar_hidden;
-    let split = w.panes.len() > 1;
-    let command = with_key_badge(command_field(&p, cx), "command-field", &OpenCommandPalette, w, cx);
-    let items = h_flex()
-        .id("toolbar")
-        .test_support()
-        .role(Role::Toolbar)
-        .aria_label("Title bar")
-        .size_full()
-        .min_w_0()
-        .pr_3()
-        .gap_1()
-        // gpui's Button lets a click bubble on: a double click on a button would also zoom the window through
-        // TitleBar's double-click handler. Empty parts of the bar still zoom and drag.
-        .child(
-            h_flex()
-                .id("toolbar-buttons")
-                .gap_1()
-                .on_click(|_, _, cx| cx.stop_propagation())
-                .child(with_key_badge(
-                    tool_button("sidebar-toggle", "panel-left", "Sidebar", &ToggleSidebar, cx)
-                        .selected(sidebar_shown)
-                        .toggled(sidebar_shown)
-                        .on_click(|_, w, cx| w.dispatch_action(Box::new(ToggleSidebar), cx)),
-                    "sidebar-toggle",
-                    &ToggleSidebar,
-                    w,
-                    cx,
-                ))
-                .child(with_key_badge(
-                    tool_button("split-toggle", "columns-2", "Split view", &ToggleSplit, cx)
-                        .selected(split)
-                        .toggled(split)
-                        .on_click(|_, w, cx| w.dispatch_action(Box::new(ToggleSplit), cx)),
-                    "split-toggle",
-                    &ToggleSplit,
-                    w,
-                    cx,
-                ))
-                .child(with_key_badge(
-                    tool_button("back", "chevron-left", "Back", &GoBack, cx)
-                        .disabled(!can_back)
-                        .on_click(|_, w, cx| w.dispatch_action(Box::new(GoBack), cx)),
-                    "back",
-                    &GoBack,
-                    w,
-                    cx,
-                ))
-                .child(with_key_badge(
-                    tool_button("fwd", "chevron-right", "Forward", &GoForward, cx)
-                        .disabled(!can_fwd)
-                        .on_click(|_, w, cx| w.dispatch_action(Box::new(GoForward), cx)),
-                    "fwd",
-                    &GoForward,
-                    w,
-                    cx,
-                ))
-                .child(with_key_badge(
-                    tool_button("refresh", "refresh-cw", "Refresh", &Refresh, cx)
-                        .on_click(|_, w, cx| w.dispatch_action(Box::new(Refresh), cx)),
-                    "refresh",
-                    &Refresh,
-                    w,
-                    cx,
-                ))
-                .child(with_key_badge(workspace_switcher(w, cx), "workspace-switcher", &SwitchWorkspace, w, cx)),
-        )
-        .child(div().flex_1())
-        // Shrinks from 360 to 160 px so the title bar fits the 760 px minimum window width.
-        .child(div().id("command-slot").flex_1().min_w(px(160.)).max_w(px(360.)).on_click(|_, _, cx| cx.stop_propagation()).child(command))
-        .child(div().flex_1());
-    component::TitleBar::new()
-        .h(px(TOOLBAR_H))
-        .bg(p.panel)
-        .border_color(p.line)
-        // Full screen: no lights; the bar adds its own px_3 start padding.
-        .when(window.is_fullscreen(), |bar| bar.pl_0())
-        .child(items)
-}
-
-/// The current workspace's name (RD-Q7) with a menu: the saved workspaces (a click switches), then
-/// Save, Rename and Delete. The list is read when the menu opens, so other windows' saves show.
-fn workspace_switcher(w: &Workspace, cx: &Context<Workspace>) -> impl IntoElement + use<> {
-    let name = w.current_workspace.clone();
-    let label = name.clone().unwrap_or_else(|| "Workspaces".into());
-    let ws = cx.entity().downgrade();
-    Button::new("workspace-switcher")
-        .ghost()
-        .small()
-        .max_w(px(180.))
-        .label(label)
-        .dropdown_caret(true)
-        .accessibility_label(name.map_or_else(|| "Workspaces".to_owned(), |n| format!("Workspace {n}")))
-        .tooltip("Switch or save a workspace")
-        .dropdown_menu(move |menu, window, cx| {
-            let saved = crate::app::saved_workspace::load_all();
-            let any = !saved.is_empty();
-            // Deferred: the menu is built while the window draws.
-            let (ws_now, names): (_, Vec<String>) = (ws.clone(), saved.iter().map(|s| s.name.clone()).collect());
-            window.defer(cx, move |_, cx| {
-                ws_now.update(cx, |w, cx| w.forget_missing_workspace(&names, cx)).ok();
-            });
-            let menu = saved.into_iter().fold(menu, |menu, s| {
-                let (ws, name) = (ws.clone(), s.name.clone());
-                menu.item(PopupMenuItem::new(s.name).on_click(move |_, window, cx| {
-                    let (ws, name) = (ws.clone(), name.clone());
-                    // Deferred: the menu hands the focus back first, then the switch focuses the list.
-                    window.defer(cx, move |window, cx| {
-                        ws.update(cx, |w, cx| w.switch_workspace(name, window, cx)).ok();
-                    });
-                }))
-            });
-            let menu = if any { menu.separator() } else { menu };
-            menu.menu("Save Workspace…", Box::new(SaveWorkspace))
-                .menu("Rename…", Box::new(RenameWorkspace))
-                .menu("Delete…", Box::new(DeleteWorkspace))
-        })
-}
-
-/// A field-styled button that opens the command palette.
-fn command_field(p: &Palette, cx: &App) -> Button {
-    const TEXT: &str = "Find a folder, file or command";
-    Button::new("command-field")
-        .outline()
-        .small()
-        .w_full()
-        .accessibility_label(TEXT)
-        .child(
-            h_flex()
-                .w_full()
-                .gap_2()
-                .text_color(p.muted)
-                .child(icon("search").small())
-                .child(div().flex_1().min_w_0().truncate().child(TEXT))
-                .children(key_for(&OpenCommandPalette, cx).map(Kbd::new)),
-        )
-        .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenCommandPalette), cx))
 }
 
 /// Accessible name of a sidebar tag button; `label` is the shown (localized) tag name.
@@ -311,21 +246,31 @@ pub(crate) fn confirm_remove_favorite_title(name: &str) -> String {
     format!("Remove “{name}” from Favorites?")
 }
 
-pub(crate) fn sidebar_item(id: SharedString, ico: Icon, label: SharedString, on: bool, p: &Palette) -> Stateful<Div> {
+/// Height of a sidebar row (guide: rows 30–44): 36 pt at the reference text size, growing with larger text. A short
+/// window takes 28 pt rows, never under 30 pt, so more of the list fits (TH-17 M5).
+fn sidebar_row_h(short: bool, window: &Window) -> Pixels {
+    let rem = window.rem_size();
+    if short { (rem * (28. / BASE_FONT_SIZE)).max(px(30.)) } else { rem * (36. / BASE_FONT_SIZE) }
+}
+
+/// A sidebar row's frame: the current row on glass with semibold text (TH-11), others with a hover tint.
+fn sidebar_row(id: SharedString, on: bool, row_h: Pixels, p: &Palette) -> Stateful<Div> {
     h_flex()
         .id(id)
         .role(Role::Button)
-        .aria_label(label.clone())
         .aria_selected(on)
-        .h(px(28.))
-        .px_2()
-        .gap_2()
-        .rounded_md()
+        .flex_none()
+        .h(row_h)
+        .px_3()
+        .gap_3()
+        .rounded(px(10.))
         .text_sm()
-        .when(on, |d| d.bg(p.selection))
+        .when(on, |d| d.bg(p.glass).border_1().border_color(p.line).shadow_xs().font_weight(FontWeight::SEMIBOLD))
         .when(!on, |d| d.hover(|s| s.bg(p.hover)))
-        .child(ico.small().text_color(p.muted))
-        .child(div().flex_1().truncate().child(label))
+}
+
+pub(crate) fn sidebar_item(id: SharedString, ico: Icon, label: SharedString, on: bool, row_h: Pixels, p: &Palette) -> Stateful<Div> {
+    sidebar_row(id, on, row_h, p).aria_label(label.clone()).child(ico.small()).child(div().flex_1().truncate().child(label))
 }
 
 use gpui_kit::component::Icon;
@@ -346,10 +291,12 @@ fn sidebar_heading(
     collapsed: bool,
     prev: Option<SidebarSection>,
     next: Option<SidebarSection>,
+    trailing: Option<AnyElement>,
+    gap: Pixels,
     p: &Palette,
 ) -> impl IntoElement {
     let id = format!("sidebar-section-{}", section.name());
-    let preview_label = SharedString::from(section.name().to_uppercase());
+    let preview_label = SharedString::from(section.name());
     let move_onto = move |onto: SidebarSection, cx: &mut App| Settings::update(cx, |s| s.move_sidebar_section(section, onto));
     div()
         .id(SharedString::from(id.clone()))
@@ -357,30 +304,33 @@ fn sidebar_heading(
         .key_context(SIDEBAR_HEADING)
         .when_some(prev, |d, prev| d.on_action(move |_: &MoveSectionUp, _, cx| move_onto(prev, cx)))
         .when_some(next, |d, next| d.on_action(move |_: &MoveSectionDown, _, cx| move_onto(next, cx)))
-        .mt_3()
+        .flex()
+        .items_center()
+        .mt(gap)
         .mb_1()
         .on_drag(SectionDrag(section), move |_, _, _, cx| cx.new(|_| DragPreview { label: preview_label.clone() }))
         .child(
             Button::new(SharedString::from(format!("sidebar-heading-{}", section.name())))
                 .ghost()
                 .xsmall()
-                .w_full()
+                .flex_1()
                 .justify_start()
-                .text_color(p.muted)
+                .text_color(p.sidebar_muted)
                 .icon(icon(if collapsed { "chevron-right" } else { "chevron-down" }))
-                .label(section.name().to_uppercase())
+                .label(section.name())
                 .accessibility_label(label_section_heading(section, collapsed))
                 .on_click(move |_, _, cx| Settings::update(cx, |s| s.toggle_collapsed(section))),
         )
+        .children(trailing)
         .context_menu(move |menu, _, _| {
-            let move_item = |label: &'static str, onto: SidebarSection| {
-                PopupMenuItem::new(label).on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| move_onto(onto, cx))
+            let move_item = |label: &'static str, glyph: &str, onto: SidebarSection| {
+                glyph_item(label, glyph).on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| move_onto(onto, cx))
             };
-            menu.when_some(prev, |m, prev| m.item(move_item("Move Up", prev)))
-                .when_some(next, |m, next| m.item(move_item("Move Down", next)))
+            menu.when_some(prev, |m, prev| m.item(move_item("Move Up", "arrow-up", prev)))
+                .when_some(next, |m, next| m.item(move_item("Move Down", "arrow-down", next)))
                 .separator()
                 .item(
-                    PopupMenuItem::new(if collapsed { "Expand" } else { "Collapse" })
+                    glyph_item(if collapsed { "Expand" } else { "Collapse" }, if collapsed { "chevron-down" } else { "chevron-right" })
                         .on_click(move |_, _, cx| Settings::update(cx, |s| s.toggle_collapsed(section))),
                 )
         })
@@ -389,15 +339,17 @@ fn sidebar_heading(
 fn navigate_on_click(path: PathBuf) -> impl Fn(&mut Workspace, &ClickEvent, &mut Window, &mut Context<Workspace>) {
     move |w, _, window, cx| {
         w.navigate(path.clone(), cx);
-        w.focus_browser(window, cx);
+        w.show_browser(window, cx);
     }
 }
 
 fn render_sidebar(w: &Workspace, width: f32, window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
     let p = palette(cx);
     // The Overview's folder is not shown, so no sidebar item marks it.
-    let loc = if w.tab().overview { PathBuf::new() } else { w.tab().location.clone() };
-    let recents: Vec<PathBuf> = w.prefs.recents.iter().filter(|r| !w.prefs.favorites.contains(r)).take(5).cloned().collect();
+    // Nor while disk usage shows: then its card is the current one (TH-25).
+    let loc = if w.tab().overview || w.disk_usage_shown { PathBuf::new() } else { w.tab().location.clone() };
+    let recents: Vec<PathBuf> =
+        w.prefs.recents.iter().filter(|r| **r != w.home && !w.prefs.favorites.contains(r)).take(5).cloned().collect();
     let settings = cx.global::<Settings>();
     // Recents are still recorded while hidden (T18); an empty RECENT section is not shown at all.
     let show_recent = settings.show_recent_folders && !recents.is_empty();
@@ -409,20 +361,44 @@ fn render_sidebar(w: &Workspace, width: f32, window: &mut Window, cx: &mut Conte
         .map(|s| (s, settings.is_collapsed(s)))
         .collect();
 
+    let short = window.viewport_size().height.to_f64() as f32 <= SHORT_WINDOW_H;
+    let row_h = sidebar_row_h(short, window);
+    let section_gap = if short { px(10.) } else { window.rem_size() };
     let scroll = window.use_keyed_state("sidebar-scroll", cx, |_, _| ScrollHandle::new()).read(cx).clone();
-    let mut sidebar = v_flex().id("sidebar").size_full().px_2().pt_1().pb_3().overflow_y_scroll().track_scroll(&scroll).child(
-        sidebar_item("sidebar-overview".into(), icon("layout-grid"), "Overview".into(), w.tab().overview, &p)
+    let mut sidebar = v_flex()
+        .id("sidebar")
+        .debug_selector(|| "sidebar-scroll".into())
+        .size_full()
+        .px_2()
+        .pt_1()
+        .pb_3()
+        .overflow_y_scroll()
+        .track_scroll(&scroll)
+        .child(
+            sidebar_item(
+                "sidebar-overview".into(),
+                icon("layout-grid"),
+                "Overview".into(),
+                w.tab().overview && !w.disk_usage_shown,
+                row_h,
+                &p,
+            )
             .test_support()
             .mt_1()
             .on_click(cx.listener(|w, _, window, cx| {
                 w.show_overview(cx);
-                w.focus_browser(window, cx);
+                w.show_browser(window, cx);
             })),
+        );
+    sidebar = sidebar.child(
+        sidebar_item("sidebar-home".into(), icon("house"), "Home".into(), loc == w.home, row_h, &p)
+            .test_support()
+            .on_click(cx.listener(navigate_on_click(w.home.clone()))),
     );
     for (ix, &(section, collapsed)) in sections.iter().enumerate() {
         let prev = ix.checked_sub(1).map(|i| sections[i].0);
         let next = sections.get(ix + 1).map(|s| s.0);
-        let items = if collapsed { Vec::new() } else { section_items(w, section, &loc, &recents, &p, cx) };
+        let items = if collapsed { Vec::new() } else { section_items(w, section, &loc, &recents, row_h, &p, cx) };
         sidebar = sidebar.child(
             v_flex()
                 .id(SharedString::from(format!("sidebar-block-{}", section.name())))
@@ -433,11 +409,11 @@ fn render_sidebar(w: &Workspace, width: f32, window: &mut Window, cx: &mut Conte
                         Settings::update(cx, |s| s.move_sidebar_section(d.0, section));
                     }
                 })
-                .child(sidebar_heading(section, collapsed, prev, next, &p))
+                .child(sidebar_heading(section, collapsed, prev, next, heading_button(section, collapsed, &p, cx), section_gap, &p))
                 .children(items),
         );
     }
-    sidebar = sidebar.child(crate::ui::shelf::render_shelf(window, &p, cx));
+    sidebar = sidebar.child(crate::ui::shelf::render_shelf(window, row_h, &p, cx));
     let bar = scrollbar(&scroll, "sidebar-bar".into(), cx);
     v_flex()
         .debug_selector(|| "sidebar-pane".into())
@@ -445,11 +421,39 @@ fn render_sidebar(w: &Workspace, width: f32, window: &mut Window, cx: &mut Conte
         .w(px(width))
         .flex_none()
         .h_full()
-        .bg(p.panel)
+        .bg(chrome_bg(&p, cx))
         .border_r_1()
         .border_color(p.line)
         .child(div().relative().flex_1().min_h_0().child(sidebar).children(bar))
+        .children(crate::ui::shelf::render_shelf_summary(window, &p, cx))
         .children(crate::ui::transfers::render_activity_card(w, cx))
+        .child(crate::ui::sidebar_bottom::render_disk_card(w, short, &p, cx))
+        .child(crate::ui::sidebar_bottom::render_sidebar_footer(&p, cx))
+}
+
+/// The `plus` beside the Favorites heading (TH-11): adds the selected or current folder. Hidden with the
+/// section's rows while it is collapsed.
+fn heading_button(section: SidebarSection, collapsed: bool, p: &Palette, cx: &mut Context<Workspace>) -> Option<AnyElement> {
+    (section == SidebarSection::Favorites && !collapsed).then(|| {
+        div()
+            .id("fav-add")
+            .debug_selector(|| "fav-add".into())
+            .role(Role::Button)
+            .aria_label("Add favorite")
+            .flex_none()
+            .size_6()
+            .mr_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .text_color(p.sidebar_muted)
+            .hover(|s| s.bg(p.hover).text_color(p.text))
+            .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Add the selected or current folder").build(window, cx))
+            .child(icon("plus").xsmall())
+            .on_click(cx.listener(|w, _, _, cx| w.add_favorite(cx)))
+            .into_any_element()
+    })
 }
 
 fn section_items(
@@ -457,15 +461,16 @@ fn section_items(
     section: SidebarSection,
     loc: &Path,
     recents: &[PathBuf],
+    row_h: Pixels,
     p: &Palette,
     cx: &mut Context<Workspace>,
 ) -> Vec<AnyElement> {
     match section {
-        SidebarSection::Favorites => favorite_items(w, loc, p, cx),
+        SidebarSection::Favorites => favorite_items(w, loc, row_h, p, cx),
         SidebarSection::Recent => recents
             .iter()
             .map(|r| {
-                sidebar_item(format!("recent-{}", r.display()).into(), icon("clock"), display_name(r).into(), loc == r, p)
+                sidebar_item(format!("recent-{}", r.display()).into(), icon("clock"), display_name(r).into(), loc == r, row_h, p)
                     .on_click(cx.listener(navigate_on_click(r.clone())))
                     .into_any_element()
             })
@@ -476,7 +481,7 @@ fn section_items(
             .map(|c| {
                 let id = format!("cloud-{}", c.path.display());
                 let full = SharedString::from(label_cloud_drive(&c.label, &c.path));
-                sidebar_item(id.clone().into(), icon("cloud"), c.label.clone().into(), loc == c.path, p)
+                sidebar_item(id.clone().into(), icon("cloud"), c.label.clone().into(), loc == c.path, row_h, p)
                     .debug_selector(move || id.clone())
                     .aria_label(full.clone())
                     .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(full.clone()).build(window, cx))
@@ -484,24 +489,24 @@ fn section_items(
                     .into_any_element()
             })
             .collect(),
-        SidebarSection::Tags => tag_items(w, p, cx),
+        SidebarSection::Tags => tag_items(w, row_h, p, cx),
         SidebarSection::Locations => w
             .volumes
             .iter()
             .filter(|m| m.local)
             .map(|m| {
-                sidebar_item(format!("vol-{}", m.path.display()).into(), icon("hard-drive"), m.name().into(), loc == m.path, p)
+                sidebar_item(format!("vol-{}", m.path.display()).into(), icon("hard-drive"), m.name().into(), loc == m.path, row_h, p)
                     .on_click(cx.listener(navigate_on_click(m.path.clone())))
                     .children(m.ejectable.then(|| crate::ui::network::eject_button(m, cx)))
                     .into_any_element()
             })
             .collect(),
         SidebarSection::Network => {
-            let mut items = crate::ui::network::network_items(w, loc, p, cx);
-            items.extend(crate::ui::remote::sidebar_items(loc, p, cx));
+            let mut items = crate::ui::network::network_items(w, loc, row_h, p, cx);
+            items.extend(crate::ui::remote::sidebar_items(loc, row_h, p, cx));
             items.push(
-                sidebar_item("connect".into(), icon("plus"), "Connect to server…".into(), false, p)
-                    .text_color(p.muted)
+                sidebar_item("connect".into(), icon("plus"), "Connect to server…".into(), false, row_h, p)
+                    .text_color(p.sidebar_muted)
                     .on_click(|_, w, cx| w.dispatch_action(Box::new(ConnectToServer), cx))
                     .into_any_element(),
             );
@@ -510,107 +515,102 @@ fn section_items(
     }
 }
 
-fn favorite_items(w: &Workspace, loc: &Path, p: &Palette, cx: &mut Context<Workspace>) -> Vec<AnyElement> {
-    let mut items: Vec<AnyElement> = w
-        .prefs
+fn favorite_items(w: &Workspace, loc: &Path, row_h: Pixels, p: &Palette, cx: &mut Context<Workspace>) -> Vec<AnyElement> {
+    w.prefs
         .favorites
         .iter()
+        // Home is the row on top (TH-Q7); it stays stored so an older version still lists it.
+        .filter(|f| **f != w.home)
         .map(|f| {
             // A server folder is never stat'ed here; its listing tells.
             let missing = !is_virtual(f) && !f.exists();
             let server = split_virtual(f).filter(|(_, folder)| folder == Path::new("/")).map(|(id, _)| id);
             let label: SharedString = match &server {
                 Some(id) => crate::ui::remote::connection_label(id, cx).into(),
-                None if *f == w.home => "Home".into(),
                 None => display_name(f).into(),
             };
             let remove_name = if server.is_some() { label.to_string() } else { display_name(f) };
             let (remove, shown, selector) = (f.clone(), label.clone(), format!("fav-{}", f.display()));
-            let row =
-                sidebar_item(selector.clone().into(), icon(if *f == w.home { "house" } else { "folder" }), label.clone(), loc == f, p)
-                    .test_support()
-                    .debug_selector(move || selector)
-                    .when(missing, |d| d.opacity(0.5))
-                    .on_click(cx.listener(navigate_on_click(f.clone())))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("fav-rm-{}", remove.display())))
-                            .debug_selector(|| format!("fav-rm-{}", remove.display()))
-                            .test_support()
-                            .role(Role::Button)
-                            .aria_label(SharedString::from(label_remove_favorite(&remove_name)))
-                            .flex_none()
-                            .size_6()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_sm()
-                            .text_color(p.muted)
-                            .hover(|s| s.bg(p.line).text_color(p.text))
-                            .tooltip(move |window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(format!("Remove {label} from Favorites (folder is kept)"))
-                                    .build(window, cx)
-                            })
-                            .child(icon("x").small())
-                            .on_click(cx.listener(move |w, _, window, cx| {
-                                cx.stop_propagation();
-                                w.confirm_remove_favorite(remove.clone(), remove_name.clone(), window, cx);
-                            })),
-                    );
-            match server {
-                Some(id) => rename_server_menu(row, &id, shown, cx).into_any_element(),
-                None => row.into_any_element(),
-            }
+            let menu_target = (f.clone(), remove_name.clone());
+            let group = SharedString::from(selector.clone());
+            let row = sidebar_item(selector.clone().into(), icon("folder"), label.clone(), loc == f, row_h, p)
+                .relative()
+                .group(group.clone())
+                .test_support()
+                .debug_selector(move || selector)
+                .when(missing, |d| d.opacity(0.5))
+                .on_click(cx.listener(navigate_on_click(f.clone())))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("fav-rm-{}", remove.display())))
+                        .debug_selector(|| format!("fav-rm-{}", remove.display()))
+                        .test_support()
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(label_remove_favorite(&remove_name)))
+                        // Shown on hover only and laid over the row's end, so the name keeps the row's width (TH-17 M5).
+                        .absolute()
+                        .top_1()
+                        .bottom_1()
+                        .right_1()
+                        .w_6()
+                        .opacity(0.)
+                        .group_hover(group, |s| s.opacity(1.))
+                        .bg(p.paper)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_sm()
+                        .text_color(p.sidebar_muted)
+                        .hover(|s| s.bg(p.hover).text_color(p.text))
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(format!("Remove {label} from Favorites (folder is kept)"))
+                                .build(window, cx)
+                        })
+                        .child(icon("x").small())
+                        .on_click(cx.listener(move |w, _, window, cx| {
+                            cx.stop_propagation();
+                            w.confirm_remove_favorite(remove.clone(), remove_name.clone(), window, cx);
+                        })),
+                );
+            favorite_menu(row, menu_target, server.map(|id| (id, shown)), cx).into_any_element()
         })
-        .collect();
-    items.push(
-        sidebar_item("fav-add".into(), icon("plus"), "Add favorite".into(), false, p)
-            .debug_selector(|| "fav-add".into())
-            .text_color(p.muted)
-            .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Add the selected or current folder").build(window, cx))
-            .on_click(cx.listener(|w, _, _, cx| w.add_favorite(cx)))
-            .into_any_element(),
-    );
-    items
+        .collect()
 }
 
-/// A server favorite's menu: Rename… names the server, as on its sidebar row.
-fn rename_server_menu<E: ContextMenuExt + 'static>(
+/// A favorite's menu: Remove from Favorites (the keyboard and VoiceOver way to the hover-only x, TH-17 F4) and, on a
+/// server favorite, Rename… to name the server, as on its sidebar row.
+fn favorite_menu<E: ContextMenuExt + 'static>(
     row: E,
-    id: &str,
-    shown: SharedString,
+    (path, name): (PathBuf, String),
+    server: Option<(String, SharedString)>,
     cx: &mut Context<Workspace>,
 ) -> gpui_kit::component::menu::ContextMenu<E> {
-    let address = crate::ui::remote::known(id, cx).address;
+    let rename = server.map(|(id, shown)| (crate::ui::remote::known(&id, cx).address, shown.to_string()));
     let ws = cx.entity().downgrade();
     row.context_menu(move |menu, _, _| {
-        let (ws, address, shown) = (ws.clone(), address.clone(), shown.to_string());
-        menu.item(PopupMenuItem::new("Rename…").on_click(move |_, window, cx| {
-            let _ = ws.update(cx, |w, cx| w.rename_server(address.clone(), shown.clone(), window, cx));
-        }))
+        let (remove_ws, path, name) = (ws.clone(), path.clone(), name.clone());
+        let menu = menu.item(glyph_item("Remove from Favorites", "x").on_click(move |_, window, cx| {
+            let _ = remove_ws.update(cx, |w, cx| w.confirm_remove_favorite(path.clone(), name.clone(), window, cx));
+        }));
+        let ws = ws.clone();
+        menu.when_some(rename.clone(), move |m, (address, shown)| {
+            m.item(glyph_item("Rename…", "pencil").on_click(move |_, window, cx| {
+                let _ = ws.update(cx, |w, cx| w.rename_server(address.clone(), shown.clone(), window, cx));
+            }))
+        })
     })
 }
 
-fn tag_items(w: &Workspace, p: &Palette, cx: &mut Context<Workspace>) -> Vec<AnyElement> {
+fn tag_items(w: &Workspace, row_h: Pixels, p: &Palette, cx: &mut Context<Workspace>) -> Vec<AnyElement> {
     w.standard_tags
         .iter()
-        .map(|(name, color, _)| {
+        .map(|(name, tag)| {
             // The English name stays the filter key; Finder's localized name is shown (D-3).
             let on = w.tag_filter.as_deref() == Some(*name);
             let (name, label) = (*name, w.tag_label(name));
-            h_flex()
-                .id(SharedString::from(format!("tag-{name}")))
-                .role(Role::Button)
+            sidebar_row(SharedString::from(format!("tag-{name}")), on, row_h, p)
                 .aria_label(SharedString::from(tag_aria_label(&label)))
-                .aria_selected(on)
-                .h(px(28.))
-                .px_2()
-                .gap_2()
-                .rounded_md()
-                .text_sm()
-                .when(on, |d| d.bg(p.selection))
-                .when(!on, |d| d.hover(|s| s.bg(p.hover)))
-                .child(div().size(px(10.)).rounded_full().bg(rgb(*color)))
+                .child(div().size(px(10.)).rounded_full().bg(crate::ui::theme::tag_color(tag.color, p).unwrap_or(p.muted)))
                 .child(SharedString::from(label))
                 .on_click(cx.listener(move |w, _, _, cx| w.toggle_tag_filter(name, cx)))
                 .into_any_element()
@@ -630,9 +630,11 @@ pub(crate) struct PaneCounts<'a> {
 impl<'a> PaneCounts<'a> {
     pub(crate) fn of(w: &'a Workspace, ix: usize) -> Self {
         let tab = w.panes[ix].tab();
-        let tree = w.tree_rows_for(tab);
-        let items = tree.iter().filter(|r| r.depth == 0).count();
-        let rows: Vec<&Entry> = tree.iter().map(|r| r.entry).collect();
+        let grouped = w.grouped_rows(tab);
+        // A collapsed group's items still belong to the folder (TH-10).
+        let items =
+            grouped.counts.map_or_else(|| grouped.shown.iter().filter(|r| r.depth == 0).count(), |[folders, files]| folders + files);
+        let rows: Vec<&Entry> = grouped.shown.iter().map(|r| r.entry).collect();
         let selected = tab.selected(&rows);
         let bytes = selected.iter().filter_map(|e| e.size).sum();
         Self { items, selected, bytes }
@@ -649,105 +651,4 @@ pub(crate) fn status_info(counts: &PaneCounts) -> String {
         }
     }
     info
-}
-
-/// The key bar (RD-09): view and window keys on the left, then the status text and the Full Disk Access
-/// button; the clipboard chip and, while the sidebar is hidden, the activity chip (RD-10) on the right.
-fn render_key_bar(w: &Workspace, narrow: bool, window: &Window, cx: &mut Context<Workspace>) -> impl IntoElement {
-    let p = palette(cx);
-    let split = w.panes.len() > 1;
-    // The keys that work in the active pane's list, where Space previews.
-    let pane = &w.pane_focus[w.active_pane];
-    // `key_in` reads the last frame, which a new list (window open, split, workspace switch) is not in
-    // yet: draw once more. The list is always drawn, so this ends after one frame.
-    if !pane.is_rendered(window) {
-        let ws = cx.entity().downgrade();
-        window.on_next_frame(move |_, cx| {
-            ws.update(cx, |_, cx| cx.notify()).ok();
-        });
-    }
-    let key = |id, label, action: &dyn Action, on| key_button(id, label, key_in(action, pane, window), on, narrow, &p);
-    let preview = crate::ui::remote::off_if_refused(key("key-preview", "Preview", &TogglePreview, Some(w.preview_open)), w, &TogglePreview)
-        .on_click(cx.listener(|w, _, window, cx| {
-            window.dispatch_action(Box::new(TogglePreview), cx);
-            w.focus_browser(window, cx);
-        }));
-    h_flex()
-        .id("key-bar")
-        .debug_selector(|| "key-bar".into())
-        .role(Role::Toolbar)
-        .aria_label("Keys")
-        .h(px(STATUS_BAR_H))
-        .flex_none()
-        .px_3()
-        .gap_1()
-        .text_xs()
-        .bg(p.panel)
-        .border_t_1()
-        .border_color(p.line)
-        .child(preview)
-        .child(key("key-split", "Split", &ToggleSplit, Some(split)).on_click(dispatch(&ToggleSplit)))
-        // Tab switches panes only from the list; the key bar shows a key that works from anywhere.
-        .when(split, |d| {
-            let other = key_in_workspace(&FocusOtherPane, window);
-            d.child(key_button("key-other-pane", "Other pane", other, None, narrow, &p).on_click(dispatch(&FocusOtherPane)))
-        })
-        .child(
-            key("key-terminal", "Terminal", &ToggleTerminal, Some(w.terminal_open))
-                .when_some(
-                    w.terminal_badge.as_ref().filter(|_| !w.terminal_open).and_then(|b| Some((b, b.text?))),
-                    |button, (badge, text)| {
-                        let color = badge.look.tone.color(&p);
-                        button.accessibility_label(format!("Terminal, {text}")).child(
-                            h_flex()
-                                .gap_1()
-                                .text_color(color)
-                                .child(crate::terminal_view::state_icon(&badge.look, Some(color)))
-                                .child(text),
-                        )
-                    },
-                )
-                .on_click(dispatch(&ToggleTerminal)),
-        )
-        .child(
-            crate::ui::remote::off_if_refused(key("key-new-folder", "New folder", &NewFolder, None), w, &NewFolder)
-                .on_click(dispatch(&NewFolder)),
-        )
-        .child(key("key-new-tab", "New tab", &NewTab, None).on_click(dispatch(&NewTab)))
-        .child(div().ml_3().min_w_0().truncate().text_color(p.text).children(w.status.clone()))
-        .when(crate::ui::fda::status_offers(w, cx), |d| d.child(crate::ui::fda::grant_button("status-fda").ghost().small().h(px(STATUS_H))))
-        .when(crate::ui::admin::status_offers(w), |d| d.child(crate::ui::admin::retry_button(w, cx).ghost().small().h(px(STATUS_H))))
-        .child(div().flex_1())
-        .when_some(w.clipboard.as_ref(), |d, c| {
-            d.child(
-                Button::new("clip")
-                    .ghost()
-                    .small()
-                    .h(px(STATUS_H))
-                    .label(c.chip_label())
-                    .tooltip("Clear clipboard marks")
-                    .on_click(cx.listener(|w, _, _, cx| w.clear_clipboard(cx))),
-            )
-        })
-        .children(crate::ui::transfers::render_activity_chip(w, cx))
-}
-
-/// `[key] Label`; the caller adds the click. An unbound key shows the label alone, a narrow window the
-/// key alone. `on` is the pressed state of a toggle key.
-fn key_button(id: &'static str, label: &'static str, key: Option<Keystroke>, on: Option<bool>, narrow: bool, p: &Palette) -> Button {
-    let show_label = !narrow || key.is_none();
-    Button::new(id)
-        .ghost()
-        .small()
-        .h(px(STATUS_H))
-        .accessibility_label(label)
-        .children(key.map(Kbd::new))
-        .when(show_label, |b| b.child(label))
-        .when(!show_label, |b| b.tooltip(label))
-        .when_some(on, |b, on| b.selected(on).toggled(on).when(on, |b| b.text_color(p.accent)))
-}
-
-fn dispatch(action: &dyn Action) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
-    let action = action.boxed_clone();
-    move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx)
 }

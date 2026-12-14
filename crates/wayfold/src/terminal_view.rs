@@ -12,11 +12,12 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use crate::app::settings_model::Settings;
-use crate::ui::theme::{PANE_HEADER_H, palette};
+use crate::ui::browser::icon;
+use crate::ui::theme::{BOTTOM_PANE_RADIUS, PANE_HEADER_H, palette};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
-use gpui_kit::component::{Disableable as _, IndexPath, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, IndexPath, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use wayfold_core::changes::AgentSession;
@@ -70,7 +71,7 @@ pub enum TerminalPanelEvent {
     SyncTip {
         integration_on: bool,
     },
-    /// The key-bar badge for the hidden panel changed.
+    /// The footer badge for the hidden panel changed.
     AgentBadge(Option<StatusBadge>),
     /// NW-39: a session's agent started, became active or inactive, moved, or went (`None`).
     AgentSession {
@@ -497,14 +498,20 @@ impl TerminalPanel {
         h_flex()
             .flex_none()
             .h(px(PANE_HEADER_H))
-            .px_2()
+            .px_3()
             .gap_2()
-            .bg(p.panel)
             .border_b_1()
             .border_color(p.line)
             .text_sm()
             .text_color(p.text)
-            .child(div().font_weight(FontWeight::BOLD).child("Terminal"))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_2()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(icon("terminal").small().text_color(p.muted))
+                    .child("Terminal"),
+            )
             .child(self.render_session_tabs(cx))
             .child(div().min_w_0().truncate().text_color(p.muted).child(cwd))
             .child(div().flex_1())
@@ -581,11 +588,7 @@ impl TerminalPanel {
                     .on_click(cx.listener(move |this, _, _, cx| this.sync_now(sync_path.clone(), cx))),
             )
             .child(
-                Button::new("terminal-close")
-                    .ghost()
-                    .label("×")
-                    .compact()
-                    .tooltip("Hide terminal")
+                glyph_button("terminal-close".into(), "x", "Hide terminal")
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(TerminalPanelEvent::Hide))),
             )
     }
@@ -611,32 +614,25 @@ impl TerminalPanel {
                         Button::new(("terminal-tab", tab.id))
                             .label(format!("{shown}{}", if exited { " (exited)" } else { "" }))
                             .accessibility_label(label)
-                            .when(active, |button| button.primary())
+                            .ghost()
+                            .small()
+                            .selected(active)
+                            .when(active, |button| button.font_weight(FontWeight::SEMIBOLD))
                             .when_some(state, |button, state| {
                                 let look = agent::agent_look(state, now);
-                                // The active tab's accent fill: the badge takes the button's own text colour.
-                                let color = (!active).then(|| look.tone.color(&p));
                                 button
                                     .tooltip(agent::session_label(index + 1, Some(state), now, true))
-                                    .child(agent::state_icon(&look, color))
+                                    .child(agent::state_icon(&look, Some(look.tone.color(&p))))
                             })
                             .on_click(cx.listener(move |this, _, window, cx| this.activate(index, window, cx))),
                     )
                     .child(
-                        Button::new(("terminal-tab-close", tab.id))
-                            .ghost()
-                            .label("×")
-                            .compact()
-                            .tooltip("Close session")
+                        glyph_button(("terminal-tab-close", tab.id).into(), "x", "Close session")
                             .on_click(cx.listener(move |this, _, window, cx| this.close_session(index, window, cx))),
                     )
             }))
             .child(
-                Button::new("terminal-new-session")
-                    .ghost()
-                    .label("+")
-                    .compact()
-                    .tooltip("New session")
+                glyph_button("terminal-new-session".into(), "plus", "New session")
                     .on_click(cx.listener(|this, _, window, cx| this.add_session(true, window, cx))),
             )
     }
@@ -682,25 +678,30 @@ impl TerminalPanel {
 impl Render for TerminalPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let agent_row = self.render_agent_row(window, cx);
-        v_flex()
-            .size_full()
-            .bg(rgb(colors::TERMINAL_BG))
-            .text_color(rgb(colors::TEXT))
-            .child(self.render_header(cx))
-            .children(agent_row)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .track_focus(&self.focus_handle)
-                    .key_context("Terminal")
-                    .on_key_down(cx.listener(Self::on_key_down))
-                    .on_scroll(cx.listener(Self::on_scroll))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus_handle.focus(window, cx)))
-                    .child(self.render_grid(terminal_font_size(cx))),
-            )
+        // TH-16: the header sits on the card's paper; the cells keep their own dark surface, rounded with the card's
+        // bottom corners (inside its 1 pt border), since a parent's rounding does not clip its children.
+        v_flex().size_full().child(self.render_header(cx)).child(
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .rounded_b(px(BOTTOM_PANE_RADIUS - 1.))
+                .bg(rgb(colors::TERMINAL_BG))
+                .text_color(rgb(colors::TEXT))
+                .children(agent_row)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .track_focus(&self.focus_handle)
+                        .key_context("Terminal")
+                        .on_key_down(cx.listener(Self::on_key_down))
+                        .on_scroll(cx.listener(Self::on_scroll))
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus_handle.focus(window, cx)))
+                        .child(self.render_grid(terminal_font_size(cx))),
+                ),
+        )
     }
 }
 
@@ -1001,6 +1002,11 @@ pub(crate) mod test_pty {
         PROGRAMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(argv);
         vec!["/bin/cat".into()]
     }
+}
+
+/// An icon-only ghost button whose tooltip is also its accessible name.
+fn glyph_button(id: ElementId, ico: &'static str, tip: &'static str) -> Button {
+    Button::new(id).ghost().icon(icon(ico)).accessibility_label(tip).tooltip(tip)
 }
 
 #[cfg(test)]

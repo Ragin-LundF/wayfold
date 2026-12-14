@@ -2,6 +2,8 @@
 //! T-225: PageDown/PageUp move it by one visible page; with shift they extend the selection.
 
 use super::harness::{Env, keys, open};
+use crate::app::settings_model::Settings;
+use crate::ui::theme::file_row_h;
 use crate::ui::workspace::Workspace;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
@@ -52,7 +54,7 @@ fn t225_page_down_up_move_by_a_visible_page_and_shift_extends(cx: &mut TestAppCo
 
     keys(&ws, cx, "home pagedown");
     let page = cursor_index(&ws, cx);
-    let measured = (viewport_height(&ws, cx) / crate::ui::theme::ROW_H) as usize;
+    let measured = (viewport_height(&ws, cx) / cx.update(|_, cx| file_row_h(cx.global::<Settings>()))) as usize;
     assert_eq!(page, measured, "one page is the rows the measured viewport shows");
     assert_ne!(page, 10, "not the pre-layout fallback");
     keys(&ws, cx, "pagedown");
@@ -83,7 +85,7 @@ fn t225_icons_view_scrolls_the_cursor_tile_into_view_and_pages_whole_tile_rows(c
     assert!(scroll_offset(&ws, cx) < gpui_kit::px(0.), "end scrolls the icon list to the last tile");
 
     keys(&ws, cx, "home right pagedown");
-    let per_row = ws.read_with(cx, |w, _| w.icons_per_row.get());
+    let per_row = ws.read_with(cx, |w, _| w.icons_per_line(w.tab()));
     let tile_rows = (viewport_height(&ws, cx) / crate::ui::browser::ICON_ROW_H) as usize;
     assert!(per_row > 1, "the test window fits several tiles per row");
     assert_eq!(cursor_index(&ws, cx), 1 + tile_rows * per_row, "a page is whole tile rows, same column");

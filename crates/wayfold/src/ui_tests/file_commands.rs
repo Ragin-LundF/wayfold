@@ -4,7 +4,7 @@
 use super::fda::status;
 use super::harness::{Env, dialog_open, keys, name_problem, names, open, settle, settle_until};
 use super::transfers::wait_state;
-use crate::app::actions::{AnalyzeDiskUsage, ClearClipboard, CompareFolders, CreateArchive};
+use crate::app::actions::{ClearClipboard, CompareFolders, CreateArchive};
 use crate::ui::batch_rename::BatchRenameView;
 use crate::ui::clipboard::ClipMode;
 use crate::ui::workspace::Workspace;
@@ -282,13 +282,11 @@ fn u26_tool_dialogs_open_on_their_action_and_close_without_touching_disk(cx: &mu
     click(&ws, cx, "cmp-close");
     assert!(!dialog_open(cx), "Compare did not close");
 
-    // The scan starts with the dialog; closing it drops the view and its cancel guard.
-    cx.dispatch_action(AnalyzeDiskUsage);
-    assert!(dialog_open(cx), "Disk usage did not open");
-    let scan_view = dialog_view(&ws, cx).expect("the dialog shows a view").downgrade();
-    click(&ws, cx, "du-close");
-    assert!(!dialog_open(cx), "Disk usage did not close");
-    assert!(scan_view.upgrade().is_none(), "closing Disk usage kept its view, so the scan keeps running");
+    // Disk usage shows in the main area (TH-25); Browse files returns to the browser.
+    super::disk_usage_inline::analyze_this_folder(&ws, cx);
+    assert!(ws.read_with(cx, |w, _| w.disk_usage_shown), "Disk usage did not open");
+    click(&ws, cx, "footer-browse");
+    assert!(!ws.read_with(cx, |w, _| w.disk_usage_shown), "Disk usage did not return to the browser");
 
     cx.dispatch_action(CreateArchive);
     assert!(dialog_open(cx), "Create Archive did not open for the selection");

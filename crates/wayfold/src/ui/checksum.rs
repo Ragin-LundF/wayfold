@@ -3,10 +3,11 @@
 //! hash. Closing the dialog drops the view and with it the job's cancel guard.
 
 use crate::ui::browser::icon;
-use crate::ui::fileops::{Segment, field, footer, segmented};
+use crate::ui::dialog_chrome::{self, field, footer, primary_button};
+use crate::ui::fileops::{Segment, segmented};
 use crate::ui::theme::palette;
 use crate::ui::workspace::{CancelGuard, Workspace};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::text::TextView;
@@ -229,16 +230,13 @@ impl Workspace {
         {
             self.dialog_view = Some(AnyView::from(view.clone()).downgrade());
         }
-        window.open_dialog(cx, move |dialog, _, cx| {
+        dialog_chrome::open(window, cx, move |dialog, _, cx| {
             let running = view.read(cx).running();
             let (on_enter, action) = (view.clone(), view.clone());
             let action_button = if running {
                 Button::new("checksum-cancel").label("Cancel").on_click(move |_, _, cx| action.update(cx, |v, cx| v.cancel(cx)))
             } else {
-                Button::new("checksum-compute")
-                    .primary()
-                    .label("Compute")
-                    .on_click(move |_, _, cx| action.update(cx, |v, cx| v.compute(cx)))
+                primary_button("checksum-compute").label("Compute").on_click(move |_, _, cx| action.update(cx, |v, cx| v.compute(cx)))
             };
             dialog
                 .title("Checksum")

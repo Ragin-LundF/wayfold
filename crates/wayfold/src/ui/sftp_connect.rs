@@ -10,7 +10,8 @@
 
 use crate::ui::browser::icon;
 use crate::ui::connect::{record_connect, update_servers};
-use crate::ui::fileops::{Segment, field, footer, segmented};
+use crate::ui::dialog_chrome::{self, as_primary, field, footer};
+use crate::ui::fileops::{Segment, segmented};
 use crate::ui::remote::Known;
 use crate::ui::theme::palette;
 use crate::ui::tools_archive::OwnDialog;
@@ -766,7 +767,7 @@ impl SftpConnectView {
     /// The panel starts in ~/.ssh, where keys usually are.
     fn choose_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ssh_dir = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), |home| PathBuf::from(home).join(".ssh"));
-        let picked = open_panel::choose_file(&ssh_dir, "Choose key");
+        let picked = open_panel::choose_file(&ssh_dir, "Choose key", &[]);
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Some(path)) = picked.recv().await else { return };
             let _ = this.update_in(cx, |v, window, cx| {
@@ -848,7 +849,7 @@ impl Workspace {
             self.dialog_view = Some(AnyView::from(view.clone()).downgrade());
         }
         let child = view.clone();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        dialog_chrome::open(window, cx, move |dialog, _, cx| {
             let on_enter = child.clone();
             dialog
                 .title(child.read(cx).title())
@@ -929,27 +930,42 @@ fn stage_buttons(view: &Entity<SftpConnectView>, cx: &App) -> Div {
     };
     let close = |id: &'static str, label: &'static str| Button::new(id).label(label).on_click(|_, window, cx| window.close_dialog(cx));
     let sheet = view.read(cx);
-    let primary = |button: Button, spoken: &'static str| button.primary().track_focus(&sheet.primary_focus).accessibility_label(spoken);
+    // `id` repeats the button's own id: Button has no getter for it.
+    let primary = |id: &'static str, button: Button, spoken: &'static str| {
+        as_primary(button, id).track_focus(&sheet.primary_focus).accessibility_label(spoken)
+    };
     let buttons = footer(cx);
     match &sheet.stage {
-        Stage::Working(_) => buttons.child(primary(close("sftp-cancel", "Cancel"), "Cancel connecting")),
-        Stage::User { .. } => buttons
-            .child(close("sftp-cancel", "Cancel"))
-            .child(primary(act("sftp-continue", "Continue", SftpConnectView::submit_user), "Continue")),
+        Stage::Working(_) => buttons.child(primary("sftp-cancel", close("sftp-cancel", "Cancel"), "Cancel connecting")),
+        Stage::User { .. } => buttons.child(close("sftp-cancel", "Cancel")).child(primary(
+            "sftp-continue",
+            act("sftp-continue", "Continue", SftpConnectView::submit_user),
+            "Continue",
+        )),
         Stage::HostKey { answer: Some(_), .. } => buttons
             .child(
                 act("sftp-trust", "Trust and connect", |v, window, cx| v.answer_host_key(true, window, cx))
                     .accessibility_label("Trust this server and connect"),
             )
-            .child(primary(act("sftp-cancel", "Cancel", |v, window, cx| v.answer_host_key(false, window, cx)), "Cancel, do not connect")),
-        Stage::HostKey { answer: None, .. } => buttons.child(primary(close("sftp-close", "Close"), "Close, nothing was changed")),
-        Stage::Credentials { .. } => buttons
-            .child(close("sftp-cancel", "Cancel"))
-            .child(primary(act("sftp-connect", "Sign in", SftpConnectView::submit_credentials), "Sign in")),
-        Stage::Failed(failure) if !failure.retry => buttons.child(primary(close("sftp-close", "Close"), "Close")),
-        Stage::Failed(_) => buttons
-            .child(close("sftp-close", "Close"))
-            .child(primary(act("sftp-retry", "Try again", SftpConnectView::retry), "Try connecting again")),
+            .child(primary(
+                "sftp-cancel",
+                act("sftp-cancel", "Cancel", |v, window, cx| v.answer_host_key(false, window, cx)),
+                "Cancel, do not connect",
+            )),
+        Stage::HostKey { answer: None, .. } => {
+            buttons.child(primary("sftp-close", close("sftp-close", "Close"), "Close, nothing was changed"))
+        }
+        Stage::Credentials { .. } => buttons.child(close("sftp-cancel", "Cancel")).child(primary(
+            "sftp-connect",
+            act("sftp-connect", "Sign in", SftpConnectView::submit_credentials),
+            "Sign in",
+        )),
+        Stage::Failed(failure) if !failure.retry => buttons.child(primary("sftp-close", close("sftp-close", "Close"), "Close")),
+        Stage::Failed(_) => buttons.child(close("sftp-close", "Close")).child(primary(
+            "sftp-retry",
+            act("sftp-retry", "Try again", SftpConnectView::retry),
+            "Try connecting again",
+        )),
     }
 }
 

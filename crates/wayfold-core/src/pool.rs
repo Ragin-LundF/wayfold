@@ -86,6 +86,13 @@ pub fn preview() -> &'static Pool {
     P.get_or_init(|| Pool::new("wp-preview", 2))
 }
 
+/// Thumbnails of the image and document rows in view (TH-09, TH-27): their own queue, so a folder of photos never makes the
+/// preview pane's decode wait behind it.
+pub fn thumbnails() -> &'static Pool {
+    static P: OnceLock<Pool> = OnceLock::new();
+    P.get_or_init(|| Pool::new("wp-thumbs", 2))
+}
+
 /// `git status` runs (NW-07): one may hold a thread up to its 10 s timeout, never a listing's.
 pub fn git() -> &'static Pool {
     static P: OnceLock<Pool> = OnceLock::new();

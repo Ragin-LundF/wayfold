@@ -26,8 +26,10 @@ fn fw10_question_mark_opens_the_sheet_from_the_real_bindings_and_esc_closes_it(c
     keys(&ws, cx, "?");
     assert!(dialog_open(cx), "? did not open the shortcut sheet");
     assert_eq!(listed_keys(&ws, cx, "Copy Path"), strokes(&["cmd-alt-c"]));
-    // Actions without a palette entry get a label from their name; all their keys are listed.
-    assert_eq!(listed_keys(&ws, cx, "Focus Other Pane"), strokes(&["cmd-alt-right", "cmd-alt-left", "tab"]));
+    // Actions without a palette entry get a label from their name.
+    assert_eq!(listed_keys(&ws, cx, "Select Next"), strokes(&["down"]));
+    // All of an action's keys are listed.
+    assert_eq!(listed_keys(&ws, cx, "Go to Other Pane"), strokes(&["cmd-alt-right", "cmd-alt-left", "tab"]));
 
     keys(&ws, cx, "escape");
     assert!(!dialog_open(cx), "Esc did not close the shortcut sheet");

@@ -5,14 +5,18 @@ use crate::app::actions::*;
 use crate::app::settings_model::Settings;
 use crate::app::state::*;
 use crate::ui::agent_marks::{AGENT_FILTER, AGENT_WORDS, AgentMarks, filter_chip};
-use crate::ui::chrome::{PaneCounts, status_info};
+use crate::ui::chrome::{PaneCounts, status_info, tool_button};
 use crate::ui::entry_menu::{MenuItem, background_menu, entry_menu, show_in_enclosing_folder};
+use crate::ui::file_groups::{IconLine, group_heading, icon_lines};
+use crate::ui::file_visual::entry_visual;
 use crate::ui::fileops::SizeState;
 use crate::ui::keyboard_menu::{anchor_path, forget_row, is_anchor, record_body, record_row};
+use crate::ui::pockets::{pocket_line, pockets_per_line};
 use crate::ui::recent_changes::{RECENT_WORDS, RecentMarks};
 use crate::ui::selection_bar;
+use crate::ui::settings_tabs::LABEL_FOLDER_GROUPS;
 use crate::ui::shortcuts::key_for;
-use crate::ui::theme::{self, HEADER_H, Palette, ROW_H, TABSTRIP_H, palette};
+use crate::ui::theme::{self, HEADER_H, PANE_STATUS_H, PATH_ROW_H, Palette, TABSTRIP_H, palette};
 use crate::ui::workspace::{LIST_COLUMN_MAX_W, LIST_COLUMN_MIN_W, Workspace};
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::base::TestTextExt as _;
@@ -22,8 +26,8 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
+use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _, WindowExt as _};
 use gpui_kit::component::{Icon, Side, h_flex, v_flex};
-use gpui_kit::component::{Selectable as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
@@ -110,14 +114,14 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-pub fn tag_dots(e: &Entry) -> impl IntoElement {
+pub fn tag_dots(e: &Entry, p: &Palette) -> impl IntoElement {
     h_flex()
         .gap(px(3.))
-        .children(e.tags.iter().filter_map(|t| theme::tag_color(t.color).map(|c| div().size(px(9.)).rounded_full().bg(c).flex_none())))
+        .children(e.tags.iter().filter_map(|t| theme::tag_color(t.color, p).map(|c| div().size(px(9.)).rounded_full().bg(c).flex_none())))
 }
 
 /// Clipboard mark: icon + text, never color alone (F01).
-fn clip_mark(w: &Workspace, e: &Entry, p: &Palette) -> Option<AnyElement> {
+pub(crate) fn clip_mark(w: &Workspace, e: &Entry, p: &Palette) -> Option<AnyElement> {
     let mode = w.clip_mode_for(&e.path)?;
     let (ico, label) = if mode == ClipMode::Cut { ("scissors", "CUT") } else { ("copy", "COPY") };
     Some(h_flex().gap_1().text_xs().text_color(p.warning).child(icon(ico).xsmall().text_color(p.warning)).child(label).into_any_element())
@@ -171,7 +175,7 @@ pub(crate) fn scrollbar<H: ScrollbarHandle + Clone>(handle: &H, name: SharedStri
 }
 
 /// Right padding that keeps row content out from under the scroll bar, which takes clicks on its strip.
-fn bar_gutter(cx: &App) -> Pixels {
+pub(crate) fn bar_gutter(cx: &App) -> Pixels {
     if cx.global::<Settings>().show_scrollbars { Scrollbar::width() } else { px(0.) }
 }
 
@@ -200,24 +204,18 @@ pub fn render_pane(w: &Workspace, ix: usize, counts: &PaneCounts, window: &mut W
     };
     let loading = !tab.overview && listing.is_some_and(|l| l.loading);
 
-    v_flex()
-        .flex_1()
-        .min_w_0()
-        .h_full()
+    let (margin_left, margin_right) = surface_margins(w, ix);
+    let surface = v_flex()
+        .size_full()
         .overflow_hidden()
-        .border_r_1()
-        .border_color(p.line)
-        // NW-105: a tab from the other pane dropped anywhere but on a tab joins this pane at the end.
-        .on_drop(cx.listener(move |w, d: &TabDrag, window, cx| {
-            if d.pane != ix {
-                w.move_tab_to_pane(d.pane, d.id, ix, None, window, cx);
-            }
-        }))
-        // Both split panes keep the accent line's room, so their rows line up; only the active one shows it.
-        .when(w.panes.len() > 1, |d| d.child(div().flex_none().h(px(2.)).when(active, |d| d.bg(p.accent))))
-        // RD-Q10: a single pane with one tab needs no strip; ⌘T brings it back.
-        .when(w.panes.len() > 1 || pane.tabs.len() > 1, |d| d.child(render_tabs(w, ix, cx)))
-        .child(render_pane_header(w, ix, loading, cx))
+        .rounded(px(theme::SURFACE_RADIUS))
+        .border_1()
+        // In Split view the active pane wears the accent, so it stands out without a selection (R8).
+        .border_color(if active && w.panes.len() > 1 { p.accent } else { p.line })
+        .bg(p.paper)
+        .shadow_sm()
+        .child(render_topline(w, ix, cx))
+        .child(render_pane_header(w, ix, loading, window, cx))
         .child(
             div()
                 .relative()
@@ -270,10 +268,41 @@ pub fn render_pane(w: &Workspace, ix: usize, counts: &PaneCounts, window: &mut W
                 // After the body, so it paints on top and Tab from the list reaches it next.
                 .children(bar),
         )
-        .when(!tab.overview, |d| d.child(render_footer(w, ix, counts, &p, cx)))
+        .when(!tab.overview, |d| d.child(render_footer(w, ix, counts, &p, cx)));
+    div()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .pl(px(margin_left))
+        .pr(px(margin_right))
+        // NW-105: a tab from the other pane dropped anywhere but on a tab joins this pane at the end.
+        .on_drop(cx.listener(move |w, d: &TabDrag, window, cx| {
+            if d.pane != ix {
+                w.move_tab_to_pane(d.pane, d.id, ix, None, window, cx);
+            }
+        }))
+        .child(surface)
 }
 
-/// The pane's item count and selection on the left, the free space of its volume on the right (RD-08).
+/// Room left and right of pane `ix`'s file surface: the gap to the sidebar before the first pane, the window
+/// inset after the last. Between split panes the action strip keeps them apart.
+fn surface_margins(w: &Workspace, ix: usize) -> (f32, f32) {
+    let left = if ix == 0 { theme::SURFACE_GAP } else { 0. };
+    let right = if ix + 1 == w.panes.len() { theme::SURFACE_INSET } else { 0. };
+    (left, right)
+}
+
+/// The surface's left and right 1-pt borders.
+const SURFACE_BORDERS: f32 = 2.;
+
+/// Width of pane `ix`'s file surface inside its borders.
+pub(crate) fn surface_width(w: &Workspace, ix: usize, window: &Window) -> f32 {
+    let (left, right) = surface_margins(w, ix);
+    w.pane_width(ix, window.viewport_size().width.to_f64() as f32) - left - right - SURFACE_BORDERS
+}
+
+/// The pane's status row: item count and selection on the left; branch, server and the free space of its
+/// volume on the right (RD-08, restyled in TH-08).
 fn render_footer(w: &Workspace, ix: usize, counts: &PaneCounts, p: &Palette, cx: &App) -> impl IntoElement {
     let label = |id: &'static str, text: String| {
         let text = SharedString::from(text);
@@ -287,22 +316,23 @@ fn render_footer(w: &Workspace, ix: usize, counts: &PaneCounts, p: &Palette, cx:
         .debug_selector(move || format!("pane-footer-{ix}"))
         .flex_none()
         .justify_between()
-        .gap_2()
-        .px_3()
-        .py_1()
+        .h(px(PANE_STATUS_H))
+        .gap(px(13.))
+        .px(px(22.))
         .border_t_1()
         .border_color(p.line)
-        .text_size(rems(11. / theme::BASE_FONT_SIZE))
+        .text_size(rems(12. / theme::BASE_FONT_SIZE))
         .text_color(p.muted)
+        .font_features(theme::tabular_figures())
         .whitespace_nowrap()
         .child(label("pane-items", status_info(counts)))
         .child(
             h_flex()
                 .min_w_0()
-                .gap_2()
+                .gap(px(13.))
                 .children(branch)
                 .children(crate::ui::remote::badge(("pane-sftp", ix), location, p, cx))
-                .when_some(free, |d, free| d.child(label("pane-free", format!("{} free", format_size(free))).flex_none())),
+                .when_some(free, |d, free| d.child(label("pane-free", format!("{} available", format_size(free))).flex_none())),
         )
 }
 
@@ -356,22 +386,37 @@ fn status_message(p: &Palette, msg: &str, error: bool) -> AnyElement {
         .into_any_element()
 }
 
-/// Tabs: one container per tab with separate activate and close hit targets (v0.3).
+/// The pane's topline (TH-08): its tabs, then the view switcher and the filter button pinned at the right.
+fn render_topline(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let p = palette(cx);
+    let folder_shown = !w.panes[ix].tab().overview;
+    h_flex()
+        .debug_selector(move || format!("topline-{ix}"))
+        .flex_none()
+        .h(px(TABSTRIP_H))
+        .pl_2()
+        .pr(px(13.))
+        .gap(px(3.))
+        .border_b_1()
+        .border_color(p.line)
+        .child(render_tabs(w, ix, cx))
+        .when(folder_shown, |d| d.child(view_switcher(w, ix, cx)).child(filter_button(w, ix, cx)))
+}
+
+/// Tabs: one container per tab with separate activate and close hit targets (v0.3); the active tab
+/// carries a 2 pt accent underline (R8).
 fn render_tabs(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
     let p = palette(cx);
     let pane = &w.panes[ix];
     let single = pane.tabs.len() == 1;
     let split = w.panes.len() > 1;
-    let active_pane = ix == w.active_pane;
     h_flex()
         .id(("tabs", ix))
         .debug_selector(move || format!("tabs-{ix}"))
-        .h(px(TABSTRIP_H + 8.))
-        .px_2()
-        .gap_2()
-        .bg(p.panel)
-        .border_b_1()
-        .border_color(p.line)
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .gap(px(3.))
         .overflow_x_scroll()
         .children(pane.tabs.iter().enumerate().map(|(j, t)| {
             let on = j == pane.active;
@@ -383,19 +428,21 @@ fn render_tabs(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
             };
             let preview = title.clone();
             // Muted is too faint on a coloured tab (2.66:1 on the active one in dark mode).
-            let icon_color = if t.color.is_some() { p.text } else { p.muted };
+            let icon_color = if t.color.is_some() || on { p.text } else { p.muted };
             let menu = TabMenu { pane: ix, id, color: t.color, first: j == 0, last: j + 1 == pane.tabs.len(), single, split };
+            let group = SharedString::from(format!("tab-group-{}", id.0));
             h_flex()
                 .id(("tab-chip", id.0))
                 .debug_selector(move || format!("tab-{}", id.0))
+                .group(group.clone())
+                .relative()
                 .flex_none()
-                .h(px(TABSTRIP_H - 6.))
-                .rounded(px(6.))
-                .border_1()
-                // Only the active pane's tab wears the accent, so the active pane stands out.
-                .border_color(if on && active_pane { p.accent } else { p.line })
-                .bg(theme::tab_bg(t.color, on, &p))
-                .overflow_hidden()
+                .min_w(px(120.))
+                .max_w(px(210.))
+                .h_full()
+                .px_1()
+                // A tab color tints the whole tab; plain tabs stay on the paper.
+                .when(t.color.is_some(), |d| d.bg(theme::tab_bg(t.color, on, &p)))
                 .on_drag(TabDrag { pane: ix, id }, move |_, _, _, cx| cx.new(|_| DragPreview { label: preview.clone() }))
                 .drag_over::<TabDrag>(move |s, d, _, _| if d.id != id { s.bg(p.hover) } else { s })
                 .on_drop(cx.listener(move |w, d: &TabDrag, window, cx| w.drop_tab(d, ix, id, window, cx)))
@@ -405,16 +452,19 @@ fn render_tabs(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
                         .role(Role::Tab)
                         .aria_label(SharedString::from(label))
                         .aria_selected(on)
-                        .px_3()
-                        .h_full()
+                        .flex_1()
+                        .min_w_0()
+                        .p(px(6.))
+                        .rounded_md()
                         .flex()
                         .items_center()
-                        .gap_1()
+                        .gap(px(8.))
                         .text_sm()
+                        .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
                         .hover(|s| s.bg(p.hover))
                         .when(t.color.is_some(), |d| d.debug_selector(move || format!("tab-color-{}", id.0)))
-                        .child(icon(if t.overview { "layout-grid" } else { "folder" }).xsmall().text_color(icon_color))
-                        .child(title.clone())
+                        .child(icon(if t.overview { "layout-grid" } else { "folder" }).small().flex_none().text_color(icon_color))
+                        .child(div().min_w_0().truncate().child(title.clone()))
                         .on_click(cx.listener(move |w, _, window, cx| {
                             w.active_pane = ix;
                             if let Some(k) = w.panes[ix].tabs.iter().position(|t| t.id == id) {
@@ -430,11 +480,14 @@ fn render_tabs(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
                         .debug_selector(move || format!("tab-close-{}", id.0))
                         .role(Role::Button)
                         .aria_label(SharedString::from(format!("Close {title} tab")))
-                        .px_2()
-                        .h_full()
+                        .flex_none()
+                        .p_1()
+                        .rounded_md()
                         .flex()
                         .items_center()
                         .text_color(p.muted)
+                        // Shown on the active tab and on hover, like the prototype; a lone tab cannot close.
+                        .when(!on, |d| d.opacity(0.).group_hover(group, |s| s.opacity(1.)))
                         .when(single, |d| d.opacity(0.25))
                         .when(!single, |d| {
                             d.hover(|s| s.bg(p.hover).text_color(p.text)).on_click(cx.listener(move |w, _, _, cx| {
@@ -447,26 +500,27 @@ fn render_tabs(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
                         })
                         .child(icon("x").small()),
                 )
+                .when(on, |d| d.child(div().absolute().bottom_0().left(px(8.)).right(px(8.)).h(px(2.)).rounded(px(2.)).bg(p.accent)))
                 .context_menu(tab_menu(menu, cx.entity().downgrade()))
         }))
-        .child(
-            div()
-                .id(("new-tab", ix))
-                .role(Role::Button)
-                .aria_label("New tab")
-                .flex_none()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .hover(|s| s.bg(p.hover))
-                .child(icon("plus").small())
-                .on_click(cx.listener(move |w, _, window, cx| {
-                    w.active_pane = ix;
-                    w.panes[ix].new_tab();
-                    w.after_location_change(cx);
-                    w.focus_browser(window, cx);
-                })),
-        )
+        .child(tool_button(("new-tab", ix), "plus", "New tab", &NewTab, cx).on_click(cx.listener(move |w, _, window, cx| {
+            w.active_pane = ix;
+            w.panes[ix].new_tab();
+            w.after_location_change(cx);
+            w.focus_browser(window, cx);
+        })))
+}
+
+/// `list-filter`: opens Search on this pane with the Filter scope, the same dialog as ⌘F; the remembered scope
+/// changes only when the search runs. Pressed while the pane's folder is filtered.
+fn filter_button(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> Button {
+    let filtered = !w.panes[ix].tab().filter.is_empty();
+    tool_button(("filter", ix), "list-filter", "Filter files", &Search, cx).selected(filtered).toggled(filtered).on_click(cx.listener(
+        move |w, _, window, cx| {
+            w.activate_pane(ix, window, cx);
+            crate::ui::search::open_search_dialog(w, crate::ui::search::Scope::Filter, window, cx);
+        },
+    ))
 }
 
 /// Drag payload of a tab (TB-01): it drops onto tabs of its own pane, and anywhere on the other pane (NW-105).
@@ -504,11 +558,12 @@ const DOT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 
 /// A tab's right-click menu (TB-01): move it, color it, close it.
 fn tab_menu(t: TabMenu, ws: WeakEntity<Workspace>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu {
-    move |menu, _, _| {
+    move |menu, _, cx| {
         let TabMenu { pane, id, color, first, last, single, split } = t;
-        let item = |label: &'static str, change: fn(&mut Workspace, &mut Context<Workspace>, usize, TabId)| {
+        let p = palette(cx);
+        let item = |label: &'static str, glyph: &str, change: fn(&mut Workspace, &mut Context<Workspace>, usize, TabId)| {
             let ws = ws.clone();
-            PopupMenuItem::new(label).on_click(move |_, _, cx| {
+            glyph_item(label, glyph).on_click(move |_, _, cx| {
                 let _ = ws.update(cx, |w, cx| change(w, cx, pane, id));
             })
         };
@@ -517,19 +572,18 @@ fn tab_menu(t: TabMenu, ws: WeakEntity<Workspace>) -> impl Fn(PopupMenu, &mut Wi
             let item = PopupMenuItem::new(label).checked(color == value).on_click(move |_, _, cx| {
                 let _ = ws.update(cx, |w, cx| w.set_tab_color(pane, id, value, cx));
             });
-            match value.and_then(theme::tag_color) {
-                Some(c) => item.icon(Icon::default().data(DOT_SVG).text_color(c)),
-                None => item,
-            }
+            // "No Color" gets an invisible dot, so its label lines up with the others.
+            let dot = value.and_then(|c| theme::tag_color(c, &p)).unwrap_or_else(transparent_black);
+            item.icon(menu_icon(Icon::default().data(DOT_SVG).text_color(dot)))
         };
         // The color dots take the left side, so the current color's check mark goes right.
         let mut menu = menu
             .check_side(Side::Right)
-            .item(item("Move Tab Left", |w, cx, pane, id| w.shift_tab(pane, id, false, cx)).disabled(first))
-            .item(item("Move Tab Right", |w, cx, pane, id| w.shift_tab(pane, id, true, cx)).disabled(last));
+            .item(item("Move Tab Left", "arrow-left", |w, cx, pane, id| w.shift_tab(pane, id, false, cx)).disabled(first))
+            .item(item("Move Tab Right", "arrow-right", |w, cx, pane, id| w.shift_tab(pane, id, true, cx)).disabled(last));
         if split {
             let ws = ws.clone();
-            menu = menu.item(PopupMenuItem::new("Move Tab to Other Pane").on_click(move |_, window, cx| {
+            menu = menu.item(glyph_item("Move Tab to Other Pane", "arrow-right-left").on_click(move |_, window, cx| {
                 let _ = ws.update(cx, |w, cx| w.move_tab_to_pane(pane, id, 1 - pane, None, window, cx));
             }));
         }
@@ -537,26 +591,60 @@ fn tab_menu(t: TabMenu, ws: WeakEntity<Workspace>) -> impl Fn(PopupMenu, &mut Wi
         for (name, _) in theme::TAGS {
             menu = menu.item(color_item(name, wfs::tags::color_index(name)));
         }
-        menu.separator().item(item("Close Tab", |w, cx, pane, id| w.close_tab(pane, id, cx)).disabled(single))
+        menu.separator().item(item("Close Tab", "x", |w, cx, pane, id| w.close_tab(pane, id, cx)).disabled(single))
     }
 }
 
-/// The pane header row: the path (crumbs, or the path field while editing), the view switcher and
-/// the view options.
-fn render_pane_header(w: &Workspace, ix: usize, loading: bool, cx: &mut Context<Workspace>) -> AnyElement {
-    let p = palette(cx);
-    let path = if w.path_editing && ix == w.active_pane { path_field(w, ix, cx) } else { crumbs(w, ix, loading, cx) };
+/// The pane's path row (TH-08): Back/Forward (TH-Q5), the path (crumbs, or the path field while editing),
+/// edit path and the view options.
+fn render_pane_header(w: &Workspace, ix: usize, loading: bool, window: &Window, cx: &mut Context<Workspace>) -> AnyElement {
+    let editing = w.path_editing && ix == w.active_pane;
+    let path = if editing { path_field(w, ix, cx) } else { crumbs(w, ix, loading, cx) };
     let folder_shown = !w.panes[ix].tab().overview;
     h_flex()
         .debug_selector(move || format!("pane-header-{ix}"))
-        .h(px(30.))
-        .pr_1()
+        .flex_none()
+        .h(px(PATH_ROW_H))
+        .px(px(13.))
         .gap_1()
-        .border_b_1()
-        .border_color(p.line)
+        .child(history_button(w, ix, false, cx))
+        .child(history_button(w, ix, true, cx))
         .child(path)
-        .when(folder_shown, |d| d.child(view_switcher(w, ix, cx)).child(view_options(w, ix, cx)))
+        .when(!editing && folder_shown, |d| d.child(edit_path_button(ix, cx)))
+        .when(folder_shown, |d| d.child(view_options(w, ix, window, cx)))
         .into_any_element()
+}
+
+/// Back (`forward` false) or Forward for pane `ix`: a click activates the pane, then moves in its history.
+/// The active pane's buttons show their key badge (FW-11) under the ids the title bar used.
+fn history_button(w: &Workspace, ix: usize, forward: bool, cx: &mut Context<Workspace>) -> AnyElement {
+    let tab = w.panes[ix].tab();
+    let (id, ico, label, action, enabled): (&'static str, _, _, &dyn Action, _) = if forward {
+        ("fwd", "chevron-right", "Forward", &GoForward, !tab.forward.is_empty())
+    } else {
+        ("back", "chevron-left", "Back", &GoBack, tab.overview || !tab.back.is_empty())
+    };
+    let button = tool_button((id, ix), ico, label, action, cx).disabled(!enabled).on_click(cx.listener(move |w, _, window, cx| {
+        if w.active_pane != ix {
+            w.activate_pane(ix, window, cx);
+        }
+        w.go_in_history(forward, cx);
+    }));
+    if ix == w.active_pane {
+        crate::ui::shortcuts::with_key_badge(button, id, action, w, cx).into_any_element()
+    } else {
+        button.into_any_element()
+    }
+}
+
+/// `pencil`: turns pane `ix`'s crumbs into the path field, like ⌘L.
+fn edit_path_button(ix: usize, cx: &mut Context<Workspace>) -> Button {
+    tool_button(("edit-path", ix), "pencil", "Edit path", &FocusPath, cx).on_click(cx.listener(move |w, _, window, cx| {
+        if w.active_pane != ix {
+            w.activate_pane(ix, window, cx);
+        }
+        w.start_path_edit(window, cx);
+    }))
 }
 
 fn path_field(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> AnyElement {
@@ -604,7 +692,7 @@ fn crumbs(w: &Workspace, ix: usize, loading: bool, cx: &mut Context<Workspace>) 
         .flex_1()
         .min_w_0()
         .h_full()
-        .px_3()
+        .px(px(9.))
         .gap_1()
         .text_sm()
         .text_color(p.muted)
@@ -622,7 +710,7 @@ fn crumbs(w: &Workspace, ix: usize, loading: bool, cx: &mut Context<Workspace>) 
                 .flex_none()
                 .px_1()
                 .rounded_sm()
-                .when(last, |d| d.text_color(p.text))
+                .when(last, |d| d.text_color(p.text).font_weight(FontWeight::SEMIBOLD))
                 .hover(|s| s.bg(p.hover))
                 .child(label)
                 .cursor_pointer()
@@ -672,31 +760,30 @@ fn view_switcher(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> Butto
         ("view-columns", "Columns", "columns-3", ViewMode::Columns, &ViewColumns),
     ];
     ButtonGroup::new(("view-switcher", ix)).children(options.into_iter().map(|(id, label, ico, mode, action)| {
-        let tip = key_for(action, cx).map_or_else(|| label.to_owned(), |key| format!("{label} {}", Kbd::format(&key)));
-        Button::new((id, ix)).ghost().small().icon(icon(ico)).accessibility_label(label).tooltip(tip).selected(mode == view).on_click(
-            cx.listener(move |w, _, window, cx| {
-                w.activate_pane(ix, window, cx);
-                w.set_view(mode, cx);
-            }),
-        )
+        tool_button((id, ix), ico, label, action, cx).selected(mode == view).on_click(cx.listener(move |w, _, window, cx| {
+            w.activate_pane(ix, window, cx);
+            w.set_view(mode, cx);
+        }))
     }))
 }
 
 /// "⋯ View options": the former toolbar View menu without its "as …" rows. Opening it activates
-/// the pane, so the options apply to the pane they were opened from.
-fn view_options(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
+/// the pane, so the options apply to the pane they were opened from. The column checks tell what the
+/// pane shows after its width rules.
+fn view_options(w: &Workspace, ix: usize, window: &Window, cx: &mut Context<Workspace>) -> impl IntoElement {
     let tab = w.panes[ix].tab();
     let f = w.filters;
     let group = tab.sort.group_kind;
     let folders_first = w.prefs.folders_first;
+    let folder_groups = w.group_folders;
     let ext = w.prefs.show_extensions;
-    let (cs, ck, cm) = (w.column_visible("Size"), w.column_visible("Kind"), w.column_visible("Modified"));
+    let [cs, ck, cm] = list_columns(w, ix, window, cx).shown;
     let all_sizes = w.all_sizes_on(&tab.location);
     let agent_filter = w.agent_watch.filter;
     Button::new(("view-options", ix))
         .ghost()
         .small()
-        .icon(icon("ellipsis"))
+        .icon(icon("sliders-horizontal"))
         .accessibility_label("View options")
         .tooltip("View options")
         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
@@ -706,6 +793,7 @@ fn view_options(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl I
                 .menu("Sort by Date Modified", Box::new(SortByModified))
                 .menu_with_check("Group by kind", group, Box::new(ToggleGroupByKind))
                 .menu_with_check("Folders first", folders_first, Box::new(ToggleFoldersFirst))
+                .menu_with_check(LABEL_FOLDER_GROUPS, folder_groups, Box::new(ToggleFolderGroups))
                 .separator()
                 .menu_with_check("Hidden files", f.show_hidden, Box::new(ToggleHidden))
                 .menu_with_check("System files", f.show_system, Box::new(ToggleSystem))
@@ -726,7 +814,7 @@ fn view_options(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl I
 }
 
 /// Row click semantics shared by all views (N05).
-fn click_entry(w: &mut Workspace, ix: usize, path: &Path, ev: &ClickEvent, window: &mut Window, cx: &mut Context<Workspace>) {
+pub(crate) fn click_entry(w: &mut Workspace, ix: usize, path: &Path, ev: &ClickEvent, window: &mut Window, cx: &mut Context<Workspace>) {
     if w.active_pane != ix {
         w.activate_pane(ix, window, cx);
     }
@@ -838,8 +926,13 @@ pub(crate) fn shorten_middle(name: &str, max_chars: usize) -> String {
 /// The popup menu forces its icons to `xsmall` (0.75 rem, about 10 px), so they are drawn 1.4×
 /// larger. The 0.15 rem margins cover the overflow of the bigger drawing; the right one adds what
 /// the menu's 0.25 rem gap lacks for 5 px of clear space before the label.
-fn menu_icon(icon: Icon) -> Icon {
+pub(crate) fn menu_icon(icon: Icon) -> Icon {
     icon.transform(Transformation::scale(size(1.4, 1.4))).ml(rems(0.15)).mr(rems(0.15 + 5. / theme::BASE_FONT_SIZE - 0.25))
+}
+
+/// A context-menu row with its glyph in the menu's icon column, so every menu lines up (TH-15c).
+pub(crate) fn glyph_item(label: impl Into<SharedString>, glyph: &str) -> PopupMenuItem {
+    PopupMenuItem::new(label).icon(menu_icon(icon(glyph)))
 }
 
 /// The menu's quiet first row names its target: the entry, "N items", or the current folder.
@@ -883,7 +976,7 @@ pub(crate) fn select_for_context(w: &mut Workspace, ix: usize, path: &Path, wind
     }
 }
 
-fn drag_source<E: StatefulInteractiveElement>(el: E, w: &Workspace, e: &Entry) -> E {
+pub(crate) fn drag_source<E: StatefulInteractiveElement>(el: E, w: &Workspace, e: &Entry) -> E {
     let (paths, dirs): (Vec<PathBuf>, Vec<bool>) = if w.tab().selection.contains(&e.path) {
         let rows = w.rows();
         w.tab().selected(&rows).into_iter().map(|e| (e.path.clone(), e.is_dir())).unzip()
@@ -906,34 +999,82 @@ pub(crate) fn row_bg(sel: bool, tags: &[Tag], p: &Palette) -> Hsla {
     if sel {
         return p.selection;
     }
-    tags.iter().find_map(|t| theme::tag_color(t.color)).map_or(gpui_kit::transparent_black(), |c| c.opacity(TAG_TINT))
+    tags.iter().find_map(|t| theme::tag_color(t.color, p)).map_or(gpui_kit::transparent_black(), |c| c.opacity(TAG_TINT))
+}
+
+/// A file row's or tile's background (R8): the selection at 13 % accent with a 1 pt inset stroke, a 6 % text hover
+/// otherwise. The stroke is an overlay, so selecting never moves the content; `rounded` matches a `rounded_md` tile.
+pub(crate) fn row_look(row: Stateful<Div>, sel: bool, rounded: bool, tags: &[Tag], p: &Palette) -> Stateful<Div> {
+    row.relative()
+        .bg(row_bg(sel, tags, p))
+        .when(!sel, |d| d.hover(|s| s.bg(p.hover)))
+        .when(sel, |d| d.child(div().absolute().inset_0().when(rounded, |d| d.rounded_md()).border_1().border_color(p.selection_stroke)))
 }
 
 /// Strength of the tag tint behind a row: visible in both themes, text contrast unchanged.
 const TAG_TINT: f32 = 0.18;
 
-/// Size, Kind and Modified as pane `ix` shows them: a column the user hid never, and Kind, then Modified,
-/// give way while the columns would not fit the pane, so no label is cut (RD-20).
-fn shown_columns(w: &Workspace, ix: usize, window: &Window, cx: &App) -> [bool; 3] {
-    let cols = w.prefs.list_columns;
-    // The pane's right border and the scroll bar gutter take room from the row.
-    let room = w.pane_width(ix, window.viewport_size().width.to_f64() as f32) - 1. - bar_gutter(cx).to_f64() as f32;
-    let mut shown = ["Size", "Kind", "Modified"].map(|c| w.column_visible(c));
-    let needed = |shown: &[bool; 3]| cols[0] + 5. + (0..3).filter(|&i| shown[i]).map(|i| cols[i + 1] + 5.).sum::<f32>();
-    for column in [1, 2] {
-        if needed(&shown) <= room {
-            break;
+const COLUMNS: [&str; 3] = ["Size", "Kind", "Modified"];
+
+/// Whether pane `ix` shows column `name` ("Size", "Kind" or "Modified") after its width rules.
+pub(crate) fn shows_column(w: &Workspace, ix: usize, name: &str, window: &Window, cx: &App) -> bool {
+    COLUMNS.iter().position(|c| *c == name).is_some_and(|i| list_columns(w, ix, window, cx).shown[i])
+}
+
+/// The list columns as a pane shows them.
+#[derive(Debug, PartialEq)]
+struct ShownColumns {
+    /// Size, Kind and Modified.
+    shown: [bool; 3],
+    /// The Name column's width: the user's width, or less where the pane is too narrow for it.
+    name_w: f32,
+}
+
+/// Name never gets narrower than this; below it Size gives way.
+const NAME_MIN_W: f32 = 160.;
+
+/// The columns of pane `ix` after its width rules (see [`fit_columns`]).
+fn list_columns(w: &Workspace, ix: usize, window: &Window, cx: &App) -> ShownColumns {
+    let width = surface_width(w, ix, window);
+    // The scroll bar gutter takes room from the row.
+    let room = width - bar_gutter(cx).to_f64() as f32;
+    let visible = COLUMNS.map(|c| w.column_visible(c));
+    let chosen = COLUMNS.map(|c| w.column_chosen(c));
+    fit_columns(w.prefs.list_columns, width, room, visible, chosen)
+}
+
+/// Size, Kind and Modified as a pane `width` wide (`room` without the scroll bar) shows them: a column the user hid
+/// never. Kind gives way below 670 pt of pane width, Modified below 510 pt (R14), unless the user turned it on; and
+/// both, Kind first, while the columns would not fit, so no label is cut (RD-20). Then Name gives up width down to
+/// `NAME_MIN_W`, and below that Size goes too (TH-17 M4).
+fn fit_columns(cols: [f32; 4], width: f32, room: f32, visible: [bool; 3], chosen: [bool; 3]) -> ShownColumns {
+    let mut shown = visible;
+    let others = |shown: &[bool; 3]| (0..3).filter(|&i| shown[i]).map(|i| cols[i + 1] + 5.).sum::<f32>();
+    for (column, min_pane_w) in [(1, 670.), (2, 510.)] {
+        let too_narrow = width < min_pane_w && !chosen[column];
+        if too_narrow || cols[0] + 5. + others(&shown) > room {
+            shown[column] = false;
         }
-        shown[column] = false;
     }
-    shown
+    if NAME_MIN_W.min(cols[0]) + 5. + others(&shown) > room {
+        shown[0] = false;
+    }
+    let name_w = (room - 5. - others(&shown)).clamp(NAME_MIN_W.min(cols[0]), cols[0]);
+    ShownColumns { shown, name_w }
 }
 
 fn render_list(w: &Workspace, ix: usize, room: Pixels, window: &Window, cx: &mut Context<Workspace>) -> impl IntoElement {
     let p = palette(cx);
     let tab = w.panes[ix].tab();
-    let [size_col, kind_col, modified_col] = shown_columns(w, ix, window, cx);
-    let count = display_items(&w.tree_rows_for(tab), tab.sort.group_kind).len();
+    let ShownColumns { shown: [size_col, kind_col, modified_col], name_w } = list_columns(w, ix, window, cx);
+    let row_h = theme::file_row_h(cx.global::<Settings>());
+    if w.shows_pockets(tab) {
+        w.set_icons_per_line(tab, pockets_per_line(w, ix, row_h, window, cx));
+    }
+    let count = {
+        let (rows, items) = w.display_for(tab);
+        w.tile_lines(tab, &rows, &items).map_or(items.len(), |lines| lines.len())
+    };
     let scroll = w.scroll.get(&tab.id).cloned().unwrap_or_default();
     let ws = cx.entity().downgrade();
     let cols = w.prefs.list_columns;
@@ -947,6 +1088,7 @@ fn render_list(w: &Workspace, ix: usize, room: Pixels, window: &Window, cx: &mut
             .child(
                 div()
                     .id(SharedString::from(format!("th-{ix}-{label}")))
+                    .debug_selector(move || format!("th-{ix}-{label}"))
                     .flex_1()
                     .px_2()
                     .h_full()
@@ -976,8 +1118,8 @@ fn render_list(w: &Workspace, ix: usize, room: Pixels, window: &Window, cx: &mut
                         if *ev.drag(cx) != ColumnDrag(ix, col) {
                             return;
                         }
-                        // `ev.bounds` is this handle, which ends at the column's right edge.
-                        let left = ev.bounds.right().to_f64() as f32 - w.prefs.list_columns[col];
+                        // `ev.bounds` is this handle, which ends at the column's right edge; `width` is the column as shown.
+                        let left = ev.bounds.right().to_f64() as f32 - width;
                         let width = (ev.event.position.x.to_f64() as f32 - left).clamp(LIST_COLUMN_MIN_W, LIST_COLUMN_MAX_W);
                         w.update_prefs_soon(cx, |p| p.list_columns[col] = width);
                         cx.notify();
@@ -993,7 +1135,7 @@ fn render_list(w: &Workspace, ix: usize, room: Pixels, window: &Window, cx: &mut
         .text_color(p.muted)
         .border_b_1()
         .border_color(p.line)
-        .child(header_cell("Name", SortKey::Name, cols[0], 0, cx))
+        .child(header_cell("Name", SortKey::Name, name_w, 0, cx))
         .when(size_col, |d| d.child(header_cell("Size", SortKey::Size, cols[1], 1, cx)))
         .when(kind_col, |d| d.child(header_cell("Kind", SortKey::Kind, cols[2], 2, cx)))
         .when(modified_col, |d| d.child(header_cell("Modified", SortKey::Modified, cols[3], 3, cx)));
@@ -1001,115 +1143,137 @@ fn render_list(w: &Workspace, ix: usize, room: Pixels, window: &Window, cx: &mut
     let list = uniform_list(
         ("list", tab.id.0),
         count,
-        cx.processor(move |w: &mut Workspace, range: std::ops::Range<usize>, _window, cx| {
+        cx.processor(move |w: &mut Workspace, range: std::ops::Range<usize>, window, cx| {
+            let w: &Workspace = w;
             let p = palette(cx);
             let tab = w.panes[ix].tab().clone();
-            let rows = w.tree_rows_for(&tab);
+            let (rows, items) = w.display_for(&tab);
             let cols = w.prefs.list_columns;
             let gutter = bar_gutter(cx);
-            let items = display_items(&rows, tab.sort.group_kind);
             let anchor = anchor_path(w, ix);
             let recent = RecentMarks::current(cx);
             let agent = AgentMarks::of(w, &tab.location);
-            items[range.start.min(items.len())..range.end.min(items.len())]
-                .iter()
-                .map(|item| {
-                    let tree_row = match item {
-                        DisplayItem::Header(kind) => {
-                            return h_flex()
-                                .id(SharedString::from(format!("group-{kind}")))
-                                .w_full()
-                                .h(px(ROW_H))
-                                .px_2()
-                                .items_end()
-                                .pb_1()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.muted)
-                                .border_b_1()
-                                .border_color(p.line)
-                                .child(*kind)
-                                .into_any_element();
-                        }
-                        DisplayItem::Row(i) => &rows[*i],
-                    };
-                    let (e, depth) = (tree_row.entry, tree_row.depth);
-                    let expanded = expandable(e).then(|| tab.expanded.contains(&e.path));
-                    let sel = tab.selection.contains(&e.path);
-                    let cut = w.clip_mode_for(&e.path) == Some(ClipMode::Cut);
-                    let path = e.path.clone();
-                    let path2 = e.path.clone();
-                    let badge = w.git_status.badge(&e.path);
-                    let mark = recent.filter(|r| r.marks(e));
-                    let agent_mark = agent.as_ref().and_then(|a| a.marker(e, &p));
-                    let row = h_flex()
-                        .id(SharedString::from(e.path.to_string_lossy().into_owned()))
-                        .debug_selector(|| format!("list-row-{}", e.name.to_string_lossy()))
-                        .role(Role::Row)
-                        .aria_label(a11y_label(w, e, badge, mark.is_some(), agent_mark.is_some()))
-                        .aria_selected(sel)
-                        .when_some(expanded, |d, open| d.aria_expanded(open))
-                        .w_full()
-                        .h(px(ROW_H))
-                        .pr(gutter)
-                        .text_sm()
-                        .bg(row_bg(sel, &e.tags, &p))
-                        .when(!sel, |d| d.hover(|s| s.bg(p.hover)))
-                        .when(cut, |d| d.opacity(0.5))
-                        .border_b_1()
-                        .border_color(p.line.opacity(0.4))
-                        .child(
-                            h_flex()
-                                .w(px(cols[0] + 5.))
-                                .h_full()
+            let row_h = theme::file_row_h(cx.global::<Settings>());
+            let item_element = |item: &DisplayItem, cx: &mut Context<Workspace>| -> AnyElement {
+                let tree_row = match item {
+                    DisplayItem::Header(kind) => {
+                        return h_flex()
+                            .id(SharedString::from(format!("group-{kind}")))
+                            .w_full()
+                            .h(px(row_h))
+                            .px_2()
+                            .items_end()
+                            .pb_1()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.muted)
+                            .border_b_1()
+                            .border_color(p.line)
+                            .child(*kind)
+                            .into_any_element();
+                    }
+                    DisplayItem::Group(group, n) => return group_heading(ix, *group, *n, &tab, px(row_h), &p, cx),
+                    DisplayItem::Row(i) => &rows[*i],
+                };
+                let (e, depth) = (tree_row.entry, tree_row.depth);
+                let expanded = expandable(e).then(|| tab.expanded.contains(&e.path));
+                let sel = tab.selection.contains(&e.path);
+                let cut = w.clip_mode_for(&e.path) == Some(ClipMode::Cut);
+                let path = e.path.clone();
+                let path2 = e.path.clone();
+                let badge = w.git_status.badge(&e.path);
+                let mark = recent.filter(|r| r.marks(e));
+                let agent_mark = agent.as_ref().and_then(|a| a.marker(e, &p));
+                let row = h_flex()
+                    .id(SharedString::from(e.path.to_string_lossy().into_owned()))
+                    .debug_selector(|| format!("list-row-{}", e.name.to_string_lossy()))
+                    .role(Role::Row)
+                    .aria_label(a11y_label(w, e, badge, mark.is_some(), agent_mark.is_some()))
+                    .aria_selected(sel)
+                    .when_some(expanded, |d, open| d.aria_expanded(open))
+                    .w_full()
+                    .h(px(row_h))
+                    .pr(gutter)
+                    .text_sm()
+                    .when(cut, |d| d.opacity(0.5))
+                    .border_b_1()
+                    .border_color(p.line.opacity(0.4));
+                let row = row_look(row, sel, false, &e.tags, &p)
+                    .child(
+                        h_flex()
+                            .w(px(name_w + 5.))
+                            .h_full()
+                            .flex_none()
+                            .px_2()
+                            .gap_2()
+                            .overflow_hidden()
+                            .child(disclosure(ix, e, depth, expanded, &p, cx))
+                            .child(entry_visual(e, theme::file_visual_size(row_h), w.thumbnail(e, cx), &p))
+                            // The name gives way first, so the marks after it always keep their room.
+                            .child(
+                                div()
+                                    .debug_selector(|| format!("list-name-{}", e.name.to_string_lossy()))
+                                    .ml(rems(theme::NAME_EXTRA_GAP_REMS))
+                                    .min_w_0()
+                                    .truncate()
+                                    .when(sel, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                    .child(shown_name(w, e)),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .gap_2()
+                                    .children(mark.filter(|_| agent_mark.is_none()).map(|r| r.mark(&e.path, &p)))
+                                    .children(agent_mark)
+                                    .child(tag_dots(e, &p))
+                                    .children(git_badge(badge, &e.path, &p))
+                                    .children(clip_mark(w, e, &p)),
+                            )
+                            .when_some(e.error.clone(), |d, err| d.child(div().text_xs().text_color(p.danger).child(format!("⚠ {err}")))),
+                    )
+                    .when(size_col, |d| {
+                        let cell = div().w(px(cols[1] + 5.)).flex_none().px_2().text_color(p.muted);
+                        d.child(cell.font_features(theme::tabular_figures()).child(size_cell(w, e, &p)))
+                    })
+                    .when(kind_col, |d| {
+                        d.child(div().w(px(cols[2] + 5.)).flex_none().px_2().text_color(p.muted).truncate().child(e.kind_label()))
+                    })
+                    .when(modified_col, |d| {
+                        // T364-D1: accent text fails contrast on the selected row's background, so it takes the normal text colour.
+                        let color = match (mark, sel) {
+                            (None, _) => p.muted,
+                            (Some(_), true) => p.text,
+                            (Some(_), false) => p.accent,
+                        };
+                        d.child(
+                            div()
+                                .debug_selector(|| format!("list-modified-{}-{color:?}", e.name.to_string_lossy()))
+                                .w(px(cols[3] + 5.))
                                 .flex_none()
                                 .px_2()
-                                .gap_2()
-                                .overflow_hidden()
-                                .child(disclosure(ix, e, depth, expanded, &p, cx))
-                                .child(entry_icon(e).small().text_color(if e.is_dir() { p.accent } else { p.muted }))
-                                .child(div().truncate().child(shown_name(w, e)))
-                                .children(mark.filter(|_| agent_mark.is_none()).map(|r| r.mark(&e.path, &p)))
-                                .children(agent_mark)
-                                .child(tag_dots(e))
-                                .children(git_badge(badge, &e.path, &p))
-                                .children(clip_mark(w, e, &p))
-                                .when_some(e.error.clone(), |d, err| {
-                                    d.child(div().text_xs().text_color(p.danger).child(format!("⚠ {err}")))
-                                }),
+                                .text_color(color)
+                                .child(format_time(e.modified)),
                         )
-                        .when(size_col, |d| {
-                            d.child(div().w(px(cols[1] + 5.)).flex_none().px_2().text_color(p.muted).child(size_cell(w, e, &p)))
-                        })
-                        .when(kind_col, |d| {
-                            d.child(div().w(px(cols[2] + 5.)).flex_none().px_2().text_color(p.muted).truncate().child(e.kind_label()))
-                        })
-                        .when(modified_col, |d| {
-                            // T364-D1: accent text fails contrast on the selected row's background, so it takes the normal text colour.
-                            let color = match (mark, sel) {
-                                (None, _) => p.muted,
-                                (Some(_), true) => p.text,
-                                (Some(_), false) => p.accent,
-                            };
-                            d.child(
-                                div()
-                                    .debug_selector(|| format!("list-modified-{}-{color:?}", e.name.to_string_lossy()))
-                                    .w(px(cols[3] + 5.))
-                                    .flex_none()
-                                    .px_2()
-                                    .text_color(color)
-                                    .child(format_time(e.modified)),
-                            )
-                        })
-                        .when(is_anchor(&anchor, &e.path), |d| d.on_prepaint(record_row(w, ix, &e.path)))
-                        .on_click(cx.listener(move |w, ev, window, cx| click_entry(w, ix, &path, ev, window, cx)))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |w, _, window, cx| select_for_context(w, ix, &path2, window, cx)),
-                        );
-                    let row = drag_source(row, w, e);
-                    let row = drop_target(row, e, ix, cx);
-                    entry_context_menu(row, ws.clone()).into_any_element()
+                    })
+                    .when(is_anchor(&anchor, &e.path), |d| d.on_prepaint(record_row(w, ix, &e.path)))
+                    .on_click(cx.listener(move |w, ev, window, cx| click_entry(w, ix, &path, ev, window, cx)))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |w, _, window, cx| select_for_context(w, ix, &path2, window, cx)));
+                let row = drag_source(row, w, e);
+                let row = drop_target(row, e, ix, cx);
+                entry_context_menu(row, ws.clone()).into_any_element()
+            };
+            let Some(lines) = w.tile_lines(&tab, &rows, &items) else {
+                return items[range.start.min(items.len())..range.end.min(items.len())]
+                    .iter()
+                    .map(|item| item_element(item, cx))
+                    .collect::<Vec<_>>();
+            };
+            lines[range.start.min(lines.len())..range.end.min(lines.len())]
+                .iter()
+                .map(|line| match line {
+                    IconLine::Group(group, n) => group_heading(ix, *group, *n, &tab, px(row_h), &p, cx),
+                    IconLine::Row(i) => item_element(&DisplayItem::Row(*i), cx),
+                    IconLine::Tiles(pockets) => pocket_line(w, ix, &tab, &rows[pockets.clone()], row_h, window, cx),
                 })
                 .collect::<Vec<_>>()
         }),
@@ -1231,29 +1395,56 @@ struct ColumnDrag(usize, usize);
 
 pub enum DisplayItem {
     Header(&'static str),
+    /// TH-10: a Folders / Files heading and its top-level item count.
+    Group(FileGroup, usize),
     Row(usize),
 }
 
-/// Rows plus kind section headers when grouping (N02 group). Only top-level rows open a
-/// section; an expanded folder's children stay right below it (FW-13).
-pub fn display_items(rows: &[TreeRow], group: bool) -> Vec<DisplayItem> {
+#[derive(Clone, Copy)]
+pub enum Headings {
+    None,
+    /// Group by Kind (N02).
+    Kind,
+    /// TH-10: Folders / Files, with each group's top-level count (collapsed ones included).
+    Groups([usize; 2]),
+}
+
+/// Rows plus section headings. Only top-level rows open a section; an expanded folder's children
+/// stay right below it (FW-13). A collapsed group keeps its heading without rows.
+pub fn display_items(rows: &[TreeRow], headings: Headings) -> Vec<DisplayItem> {
     let mut out = Vec::with_capacity(rows.len() + 8);
     let mut last: Option<&'static str> = None;
+    let mut files_open = false;
+    let group = |out: &mut Vec<DisplayItem>, g: FileGroup, counts: [usize; 2]| {
+        if counts[g as usize] > 0 {
+            out.push(DisplayItem::Group(g, counts[g as usize]));
+        }
+    };
+    if let Headings::Groups(counts) = headings {
+        group(&mut out, FileGroup::Folders, counts);
+    }
     for (i, row) in rows.iter().enumerate() {
         let e = row.entry;
-        let k = if e.is_dir() { "Folders" } else { e.kind_label() };
-        if group && row.depth == 0 && last != Some(k) {
-            out.push(DisplayItem::Header(k));
-            last = Some(k);
+        match headings {
+            Headings::Kind if row.depth == 0 => {
+                let k = if e.is_dir() { "Folders" } else { e.kind_label() };
+                if last != Some(k) {
+                    out.push(DisplayItem::Header(k));
+                    last = Some(k);
+                }
+            }
+            Headings::Groups(counts) if row.depth == 0 && !files_open && FileGroup::of(e) == FileGroup::Files => {
+                group(&mut out, FileGroup::Files, counts);
+                files_open = true;
+            }
+            _ => {}
         }
         out.push(DisplayItem::Row(i));
     }
+    if let (Headings::Groups(counts), false) = (headings, files_open) {
+        group(&mut out, FileGroup::Files, counts);
+    }
     out
-}
-
-/// Row index → index in the displayed list (headers shift it when grouping).
-pub fn display_index(rows: &[TreeRow], group: bool, row: usize) -> usize {
-    display_items(rows, group).iter().position(|d| matches!(d, DisplayItem::Row(i) if *i == row)).unwrap_or(row)
 }
 
 pub fn shown_name(w: &Workspace, e: &Entry) -> String {
@@ -1268,7 +1459,7 @@ fn empty_folder(p: &Palette) -> impl IntoElement {
 }
 
 /// Folders accept drops of entries (move/copy into that folder).
-fn drop_target<E: InteractiveElement>(el: E, e: &Entry, _ix: usize, cx: &mut Context<Workspace>) -> E {
+pub(crate) fn drop_target<E: InteractiveElement>(el: E, e: &Entry, _ix: usize, cx: &mut Context<Workspace>) -> E {
     if !e.is_dir() {
         return el;
     }
@@ -1373,14 +1564,12 @@ pub const ICON_ROW_H: f32 = TILE_H + 8.;
 fn render_icons(w: &Workspace, ix: usize, room: Pixels, window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
     let p = palette(cx);
     let tab = w.panes[ix].tab();
-    let count = w.rows_for(tab).len();
-    let vw = window.viewport_size().width.to_f64() as f32;
     let gutter = bar_gutter(cx).to_f64() as f32;
-    let pane_w = (w.pane_width(ix, vw) - 24. - gutter).max(TILE_W);
+    let pane_w = (surface_width(w, ix, window) - 24. - gutter).max(TILE_W);
     let per_row = ((pane_w / (TILE_W + 8.)) as usize).max(1);
-    w.icons_per_row.set(per_row);
-    let row_count = count.div_ceil(per_row);
-    let body = if count == 0 {
+    w.set_icons_per_line(tab, per_row);
+    let row_count = icon_lines(&w.display_for(tab).1, per_row).len();
+    let body = if row_count == 0 {
         empty_folder(&p).into_any_element()
     } else {
         let scroll = w.scroll.get(&tab.id).cloned().unwrap_or_default();
@@ -1405,63 +1594,80 @@ fn icon_rows(
         cx.processor(move |w: &mut Workspace, range: std::ops::Range<usize>, _window, cx| {
             let p = palette(cx);
             let tab = w.panes[ix].tab().clone();
-            let rows = w.rows_for(&tab);
+            let (rows, items) = w.display_for(&tab);
+            let lines = icon_lines(&items, per_row);
             let gutter = bar_gutter(cx);
             let anchor = anchor_path(w, ix);
             let recent = RecentMarks::current(cx);
             let agent = AgentMarks::of(w, &tab.location);
-            range
-                .map(|r| {
-                    let items = &rows[(r * per_row).min(rows.len())..((r + 1) * per_row).min(rows.len())];
-                    h_flex().id(("icon-row", r)).h(px(ICON_ROW_H)).px_3().pr(px(12.) + gutter).gap_2().children(items.iter().map(|e| {
-                        let sel = tab.selection.contains(&e.path);
-                        let cut = w.clip_mode_for(&e.path) == Some(ClipMode::Cut);
-                        let path = e.path.clone();
-                        let path2 = e.path.clone();
-                        let mark = recent.filter(|r| r.marks(e));
-                        let agent_mark = agent.as_ref().and_then(|a| a.marker(e, &p));
-                        let tile = v_flex()
-                            .id(SharedString::from(e.path.to_string_lossy().into_owned()))
-                            .debug_selector(|| format!("icon-tile-{}", e.name.to_string_lossy()))
-                            .role(Role::ListItem)
-                            .aria_label(a11y_label(w, e, w.git_status.badge(&e.path), mark.is_some(), agent_mark.is_some()))
-                            .aria_selected(sel)
-                            .w(px(TILE_W))
-                            .h(px(TILE_H))
-                            .p_2()
-                            .gap_1()
-                            .items_center()
-                            .rounded_md()
-                            .bg(row_bg(sel, &e.tags, &p))
-                            .when(!sel, |d| d.hover(|s| s.bg(p.hover)))
-                            .when(cut, |d| d.opacity(0.5))
-                            .child(entry_icon(e).size(px(36.)).text_color(if e.is_dir() { p.accent } else { p.muted }))
-                            .child(
-                                div()
-                                    .debug_selector(|| format!("icon-name-{}", e.name.to_string_lossy()))
-                                    .text_xs()
-                                    .text_center()
-                                    .line_clamp(2)
-                                    .child(shown_name(w, e)),
-                            )
-                            .child(
-                                h_flex()
-                                    .debug_selector(|| format!("icon-marks-{}", e.name.to_string_lossy()))
-                                    .gap_1()
-                                    .children(mark.filter(|_| agent_mark.is_none()).map(|r| r.mark(&e.path, &p)))
-                                    .children(agent_mark)
-                                    .child(tag_dots(e))
-                                    .children(clip_mark(w, e, &p)),
-                            )
-                            .when(is_anchor(&anchor, &e.path), |d| d.on_prepaint(record_row(w, ix, &e.path)))
-                            .on_click(cx.listener(move |w, ev, window, cx| click_entry(w, ix, &path, ev, window, cx)))
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |w, _, window, cx| select_for_context(w, ix, &path2, window, cx)),
-                            );
-                        let tile = drag_source(tile, w, e);
-                        entry_context_menu(drop_target(tile, e, ix, cx), cx.entity().downgrade())
-                    }))
+            // shortcut: a heading line is as tall as a tile line (uniform_list); a compact heading needs a variable-height list.
+            lines[range.start.min(lines.len())..range.end.min(lines.len())]
+                .iter()
+                .enumerate()
+                .map(|(n, line)| {
+                    let r = range.start + n;
+                    let tiles = match line {
+                        IconLine::Group(group, count) => return group_heading(ix, *group, *count, &tab, px(ICON_ROW_H), &p, cx),
+                        IconLine::Tiles(tiles) => &rows[tiles.clone()],
+                        IconLine::Row(i) => &rows[*i..=*i],
+                    };
+                    h_flex()
+                        .id(("icon-row", r))
+                        .h(px(ICON_ROW_H))
+                        .px_3()
+                        .pr(px(12.) + gutter)
+                        .gap_2()
+                        .children(tiles.iter().map(|row| {
+                            let e = row.entry;
+                            let sel = tab.selection.contains(&e.path);
+                            let cut = w.clip_mode_for(&e.path) == Some(ClipMode::Cut);
+                            let path = e.path.clone();
+                            let path2 = e.path.clone();
+                            let mark = recent.filter(|r| r.marks(e));
+                            let agent_mark = agent.as_ref().and_then(|a| a.marker(e, &p));
+                            let tile = v_flex()
+                                .id(SharedString::from(e.path.to_string_lossy().into_owned()))
+                                .debug_selector(|| format!("icon-tile-{}", e.name.to_string_lossy()))
+                                .role(Role::ListItem)
+                                .aria_label(a11y_label(w, e, w.git_status.badge(&e.path), mark.is_some(), agent_mark.is_some()))
+                                .aria_selected(sel)
+                                .w(px(TILE_W))
+                                .h(px(TILE_H))
+                                .p_2()
+                                .gap_1()
+                                .items_center()
+                                .rounded_md()
+                                .when(cut, |d| d.opacity(0.5));
+                            let tile = row_look(tile, sel, true, &e.tags, &p)
+                                .child(entry_visual(e, 36., w.thumbnail(e, cx), &p))
+                                .child(
+                                    div()
+                                        .debug_selector(|| format!("icon-name-{}", e.name.to_string_lossy()))
+                                        .when(sel, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                        .text_xs()
+                                        .text_center()
+                                        .line_clamp(2)
+                                        .child(shown_name(w, e)),
+                                )
+                                .child(
+                                    h_flex()
+                                        .debug_selector(|| format!("icon-marks-{}", e.name.to_string_lossy()))
+                                        .gap_1()
+                                        .children(mark.filter(|_| agent_mark.is_none()).map(|r| r.mark(&e.path, &p)))
+                                        .children(agent_mark)
+                                        .child(tag_dots(e, &p))
+                                        .children(clip_mark(w, e, &p)),
+                                )
+                                .when(is_anchor(&anchor, &e.path), |d| d.on_prepaint(record_row(w, ix, &e.path)))
+                                .on_click(cx.listener(move |w, ev, window, cx| click_entry(w, ix, &path, ev, window, cx)))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |w, _, window, cx| select_for_context(w, ix, &path2, window, cx)),
+                                );
+                            let tile = drag_source(tile, w, e);
+                            entry_context_menu(drop_target(tile, e, ix, cx), cx.entity().downgrade())
+                        }))
+                        .into_any_element()
                 })
                 .collect::<Vec<_>>()
         }),
@@ -1530,6 +1736,7 @@ fn render_columns(w: &Workspace, ix: usize, room: Pixels, window: &mut Window, c
                         let anchor = if is_current { anchor_path(w, ix) } else { None };
                         let recent = RecentMarks::current(cx);
                         let agent = AgentMarks::of(w, &dir_for_list);
+                        let row_h = theme::file_row_h(cx.global::<Settings>());
                         entries[range.start.min(count)..range.end.min(count)]
                             .iter()
                             .map(|e| {
@@ -1541,7 +1748,7 @@ fn render_columns(w: &Workspace, ix: usize, room: Pixels, window: &mut Window, c
                                 let recent_words = if mark.is_some() { RECENT_WORDS } else { "" };
                                 let agent_mark = agent.as_ref().and_then(|a| a.marker(e, &p));
                                 let agent_words = if agent_mark.is_some() { AGENT_WORDS } else { "" };
-                                h_flex()
+                                let row = h_flex()
                                     .id(SharedString::from(e.path.to_string_lossy().into_owned()))
                                     .debug_selector(|| format!("col-row-{}", e.name.to_string_lossy()))
                                     .role(Role::ListItem)
@@ -1552,18 +1759,24 @@ fn render_columns(w: &Workspace, ix: usize, room: Pixels, window: &mut Window, c
                                         git_words(badge)
                                     )))
                                     .aria_selected(sel)
-                                    .h(px(ROW_H - 4.))
+                                    .h(px(row_h))
                                     .px_2()
                                     .pr(px(8.) + gutter)
                                     .gap_2()
-                                    .text_sm()
-                                    .bg(row_bg(sel, &e.tags, &p))
-                                    .when(!sel, |d| d.hover(|s| s.bg(p.hover)))
-                                    .child(entry_icon(e).small().text_color(if e.is_dir() { p.accent } else { p.muted }))
-                                    .child(div().flex_1().truncate().child(e.display_name()))
+                                    .text_sm();
+                                row_look(row, sel, false, &e.tags, &p)
+                                    .child(entry_visual(e, theme::file_visual_size(row_h), w.thumbnail(e, cx), &p))
+                                    .child(
+                                        div()
+                                            .ml(rems(theme::NAME_EXTRA_GAP_REMS))
+                                            .flex_1()
+                                            .truncate()
+                                            .when(sel, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                            .child(e.display_name()),
+                                    )
                                     .children(mark.filter(|_| agent_mark.is_none()).map(|r| r.mark(&e.path, &p)))
                                     .children(agent_mark)
-                                    .child(tag_dots(e))
+                                    .child(tag_dots(e, &p))
                                     .children(git_badge(badge, &e.path, &p))
                                     .when(e.is_dir(), |d| d.child(icon("chevron-right").xsmall().text_color(p.muted)))
                                     .when(is_anchor(&anchor, &e.path), |d| d.on_prepaint(record_row(w, ix, &e.path)))
@@ -1641,7 +1854,29 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::shorten_middle;
+    use super::{NAME_MIN_W, ShownColumns, fit_columns, shorten_middle};
+
+    const DEFAULT_COLUMNS: [f32; 4] = [360., 90., 120., 160.];
+    const ALL: [bool; 3] = [true; 3];
+
+    /// TH-17 M4: Frame's 425 pt list kept the 360 pt Name and cut Size ("81.8 KE"); now Name gives way and Size fits.
+    #[test]
+    fn name_gives_way_so_size_is_never_cut() {
+        let room = 425. - 10.;
+        let fit = fit_columns(DEFAULT_COLUMNS, 425., room, ALL, [false; 3]);
+        assert_eq!(fit.shown, [true, false, false], "Kind and Modified give way first");
+        assert_eq!(fit.name_w + 5. + DEFAULT_COLUMNS[1] + 5., room, "Name and Size fill the row exactly");
+    }
+
+    #[test]
+    fn size_goes_once_name_is_at_its_minimum_and_a_wide_pane_keeps_the_users_widths() {
+        let narrow = fit_columns(DEFAULT_COLUMNS, 240., 230., ALL, [false; 3]);
+        assert_eq!(narrow, ShownColumns { shown: [false; 3], name_w: 225. });
+        let tight = fit_columns(DEFAULT_COLUMNS, 270., 260., ALL, [false; 3]);
+        assert_eq!(tight, ShownColumns { shown: [true, false, false], name_w: NAME_MIN_W });
+        let wide = fit_columns(DEFAULT_COLUMNS, 1000., 990., ALL, [false; 3]);
+        assert_eq!(wide, ShownColumns { shown: ALL, name_w: 360. });
+    }
 
     #[test]
     fn a_short_name_stays_whole() {

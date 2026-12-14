@@ -1,7 +1,7 @@
 //! Batch rename modal (F04): editable rules, live before/after grid, Apply disabled while any
 //! row has a problem. Planning and applying run on the worker pool; undo is recorded.
 
-use crate::ui::fileops::{field, footer};
+use crate::ui::dialog_chrome::{field, footer, primary_button};
 use crate::ui::theme::palette;
 use crate::ui::workspace::Workspace;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -278,8 +278,7 @@ impl Render for BatchRenameView {
             })
             .child(
                 footer(cx).child(Button::new("cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx))).child(
-                    Button::new("apply")
-                        .primary()
+                    primary_button("apply")
                         .label("Apply rename")
                         .disabled(!self.can_apply())
                         .on_click(cx.listener(|v, _, window, cx| v.apply(window, cx))),

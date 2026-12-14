@@ -5,12 +5,12 @@
 use crate::app::settings_model::Settings;
 use crate::ui::agent_marks::AGENT_FOOTNOTE;
 use crate::ui::browser::{format_time, icon};
-use crate::ui::fileops::footer;
+use crate::ui::dialog_chrome::{self, footer, primary_button};
 use crate::ui::theme::{Palette, palette};
 use crate::ui::workspace::Workspace;
 use gpui_kit::base::TestTextExt as _;
 use gpui_kit::base::actions::Confirm;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -242,7 +242,7 @@ impl Workspace {
         {
             self.dialog_view = Some(AnyView::from(view.clone()).downgrade());
         }
-        window.open_dialog(cx, move |dialog, _, cx| {
+        dialog_chrome::open(window, cx, move |dialog, _, cx| {
             let empty = view.read(cx).sessions.is_empty();
             let (copy, clear) = (view.clone(), view.clone());
             dialog.title("Agent Changes").w(px(820.)).child(view.clone()).footer(
@@ -258,7 +258,7 @@ impl Workspace {
                             .on_click(move |_, _, cx| clear.update(cx, |v, cx| v.clear(cx))),
                     )
                     .child(div().flex_1())
-                    .child(Button::new("agent-changes-close").primary().label("Close").on_click(|_, window, cx| window.close_dialog(cx))),
+                    .child(primary_button("agent-changes-close").label("Close").on_click(|_, window, cx| window.close_dialog(cx))),
             )
         });
     }

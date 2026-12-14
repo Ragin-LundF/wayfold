@@ -204,16 +204,17 @@ fn section(id: &'static str, title: &'static str, ix: usize, cards: Vec<AnyEleme
     })
 }
 
-/// A card: a bordered button whose content stacks from the top left.
+/// A card: a raised button whose content stacks from the top left, shaped like the prototype's disk card (TH-16).
 fn card(id: SharedString, a11y: String, content: Vec<AnyElement>, p: &Palette) -> Button {
     Button::new(id)
         .ghost()
         .w(px(CARD_W))
         .h_auto()
         .p(px(12.))
-        .rounded(px(12.))
+        .rounded(px(13.))
         .border_1()
         .border_color(p.line)
+        .shadow_sm()
         .accessibility_label(a11y)
         .child(v_flex().w_full().min_w_0().items_start().gap(px(6.)).children(content))
 }
@@ -263,8 +264,8 @@ fn file_card(file: &RecentFile, ix: usize, p: &Palette, cx: &mut Context<Workspa
     let thumb = div()
         .w_full()
         .h(px(64.))
-        .rounded(px(8.))
-        .bg(p.panel)
+        .rounded(px(10.))
+        .bg(p.hover)
         .flex()
         .items_center()
         .justify_center()

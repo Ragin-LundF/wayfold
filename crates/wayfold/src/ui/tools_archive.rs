@@ -6,7 +6,7 @@
 use crate::app::actions::{CompletePath, PATH_INPUT};
 use crate::app::settings_model::{Destination, Settings};
 use crate::app::state::resolve_input;
-use crate::ui::fileops::{field, footer};
+use crate::ui::dialog_chrome::{field, footer, primary_button};
 use crate::ui::theme::palette;
 use crate::ui::transfers::CountingBar;
 use crate::ui::workspace::{CancelGuard, Workspace};
@@ -521,8 +521,7 @@ impl Render for CreateArchiveView {
                     })
                     .when(!running, |f| {
                         f.child(Button::new("arc-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx))).child(
-                            Button::new("arc-create")
-                                .primary()
+                            primary_button("arc-create")
                                 .label("Create")
                                 .disabled(self.ask.as_ref().is_some_and(|f| !f.read(cx).is_valid(cx)))
                                 .on_click(cx.listener(|v, _, window, cx| v.create(window, cx))),
@@ -832,8 +831,7 @@ impl Render for ExtractArchiveView {
                     })
                     .when(!running, |f| {
                         f.child(Button::new("arc-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx))).child(
-                            Button::new("arc-extract")
-                                .primary()
+                            primary_button("arc-extract")
                                 .label("Extract")
                                 .disabled(self.format.is_none() || self.ask.as_ref().is_some_and(|f| !f.read(cx).is_valid(cx)))
                                 .on_click(cx.listener(|v, _, window, cx| v.extract(window, cx))),

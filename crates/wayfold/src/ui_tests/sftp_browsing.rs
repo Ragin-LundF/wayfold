@@ -8,7 +8,9 @@
 
 use super::fda::{click, shown, status};
 use super::file_commands::finish_dialog_exit;
-use super::harness::{Env, dialog_open, keys, menu_item, name_problem, names, open, right_click_row, settle, settle_until, start};
+use super::harness::{
+    Env, dialog_open, keys, menu_item, name_problem, names, open, right_click_row, scroll_sidebar_to, settle, settle_until, start,
+};
 use super::palette_search::rows;
 use super::transfers::put_on_clipboard;
 use crate::app::actions::*;
@@ -299,7 +301,7 @@ fn disconnect_in_sidebar(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
 
 /// Right-clicks the sidebar row with debug selector `selector` and chooses `label` in its menu.
 fn sidebar_menu(ws: &Entity<Workspace>, cx: &mut VisualTestContext, selector: &str, label: &str) {
-    cx.update(|window, cx| window.render_frame(cx));
+    scroll_sidebar_to(cx, selector);
     let position = cx.debug_bounds(Box::leak(selector.to_owned().into_boxed_str())).expect("the row is in the sidebar").center();
     cx.simulate_event(MouseDownEvent {
         button: MouseButton::Right,
@@ -409,8 +411,9 @@ fn nw97_features_that_need_the_local_disk_are_refused_with_their_reason_on_a_ser
     cx.dispatch_action(TogglePreview);
     settle(&ws, cx);
     assert!(!ws.read_with(cx, |w, _| w.preview_open), "an open preview still closes");
-    let preview = find(cx, "key-preview").unwrap();
+    let preview = find(cx, "preview-toggle").unwrap();
     assert_eq!((preview.disabled(), preview.description()), (Some(true), Some("No preview on a server: download the file first")));
+    assert_eq!(find(cx, "footer-tags").unwrap().disabled(), Some(true), "the footer's Tags follow the remote guard");
     keys(&ws, cx, "cmd-down");
     assert_eq!(status(&ws, cx), "Not available on a server: download the file first", "a file does not open from a server");
     // A disabled menu item does nothing; an enabled one would answer with the reason.
@@ -430,7 +433,7 @@ fn nw97_features_that_need_the_local_disk_are_refused_with_their_reason_on_a_ser
     });
     let local = ws.read_with(cx, |w, _| refused().into_iter().filter(|(a, _)| refusal(w, a.as_ref()).is_some()).count());
     assert_eq!(local, 0, "nothing is refused in a local folder");
-    assert_ne!(find(cx, "key-preview").unwrap().disabled(), Some(true));
+    assert_ne!(find(cx, "preview-toggle").unwrap().disabled(), Some(true));
     assert_ne!(find(cx, "sel-trash").unwrap().disabled(), Some(true));
     right_click_row(&ws, cx, "local.txt");
     choose(&ws, cx, "Move to Trash");

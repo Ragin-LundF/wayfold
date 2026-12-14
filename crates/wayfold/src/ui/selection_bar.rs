@@ -1,25 +1,23 @@
 //! RD-14: the floating selection bar of the active pane. It is the on-screen home of the file actions;
-//! each button runs the same action as its menu item and shows the key that runs it in the list.
+//! each button runs the same action as its menu item; its tooltip names it and the key that runs it in the list.
 //! RD-24: minimized, it is a pill with the selection's summary and a button that brings the bar back.
 
 use crate::app::actions::{BatchRename, CopyTo, MoveOrCopyTo, OpenItems, RenameItem, Share, ToggleActionsBar, TrashItems};
-use crate::ui::browser::{icon, shown_name};
-use crate::ui::chrome::{PaneCounts, tool_button};
+use crate::ui::browser::shown_name;
+use crate::ui::chrome::{PaneCounts, keyed_button, tool_button};
 use crate::ui::shortcuts::key_in;
 use crate::ui::theme::{BASE_FONT_SIZE, Palette, palette};
 use crate::ui::workspace::Workspace;
 use gpui_kit::base::ElementExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use wayfold_core::fs::format_size;
 
 /// The bottom padding the views add while the bar shows, so their last row scrolls above it: the bar
-/// (icon, label and key under each other, 69 pt at the largest text size), its 8 pt gap to the footer,
-/// and about 9 pt to spare.
-const ROOM: f32 = 86.;
+/// (icon buttons beside the two-line summary, 58.5 pt at the largest text size), its 8 pt gap to the
+/// footer, and about 7.5 pt to spare.
+const ROOM: f32 = 74.;
 /// The same for the minimized bar: the pill (one line beside a small button, 32.5 pt at the largest text
 /// size), its 8 pt gap and about 7.5 pt to spare.
 const PILL_ROOM: f32 = 48.;
@@ -109,24 +107,13 @@ pub(crate) fn render(
             .child(toggle("sel-restore", "chevron-up", "Show actions bar"));
         return Some(wrap.child(pill).into_any_element());
     }
-    // An icon over its label over its key (blank when unbound). A click hands the focus back to the list
-    // first, so keys keep working and a dialog the action opens returns the focus there.
+    // TH-14: icon buttons like the title bar's; the label and key are the tooltip, `a11y` the accessible name.
+    // A click hands the focus back to the list first, so keys keep working and a dialog the action opens
+    // returns the focus there.
     let button = |id: &'static str, ico: &'static str, label: &'static str, a11y: String, action: Box<dyn Action>| {
         let key = key_in(action.as_ref(), list, window);
-        let tip = key.as_ref().map_or_else(|| label.to_owned(), |key| format!("{label} {}", Kbd::format(key)));
         let list = list.clone();
-        let button = Button::new(id).ghost().h_auto().min_w(px(54.)).px_2().py_1().accessibility_label(a11y).tooltip(tip).child(
-            v_flex()
-                .items_center()
-                .gap_px()
-                .text_size(rems(11. / BASE_FONT_SIZE))
-                .whitespace_nowrap()
-                .child(icon(ico).size(px(18.)))
-                .child(label)
-                .child(div().h(px(12.)).children(
-                    key.map(|key| Kbd::new(key).bg(transparent_black()).p_0().text_size(rems(10. / BASE_FONT_SIZE)).text_color(p.muted)),
-                )),
-        );
+        let button = keyed_button(id, ico, label, key.as_ref()).accessibility_label(a11y);
         crate::ui::remote::off_if_refused(button, w, action.as_ref()).on_click(move |_, window, cx| {
             window.focus(&list, cx);
             window.dispatch_action(action.boxed_clone(), cx);
@@ -151,19 +138,16 @@ pub(crate) fn render(
         .occlude()
         .max_w_full()
         .overflow_x_scroll()
-        .p(px(5.))
-        .gap_px()
+        .items_center()
+        .p_1()
+        .gap_1()
         .rounded(px(14.))
         .bg(p.canvas)
         .border_1()
         .border_color(p.line)
         .shadow_lg()
         .child(summary(&what, counts.bytes, &p))
-        .child(
-            button("sel-open", "external-link", "Open", format!("Open {what}"), Box::new(OpenItems))
-                .text_color(p.accent)
-                .font_weight(FontWeight::SEMIBOLD),
-        )
+        .child(button("sel-open", "external-link", "Open", format!("Open {what}"), Box::new(OpenItems)).text_color(p.accent))
         .when(single, |bar| {
             bar.child(button("sel-copy-to", "copy", "Copy to…", format!("Copy {what} to…"), Box::new(CopyTo))).child(button(
                 "sel-move-to",
@@ -176,7 +160,7 @@ pub(crate) fn render(
         .child(if n == 1 {
             button("sel-rename", "pencil", "Rename", format!("Rename {what}"), Box::new(RenameItem))
         } else {
-            button("sel-rename", "pencil", "Rename all…", format!("Rename all {what}…"), Box::new(BatchRename))
+            button("sel-rename", "pencil-line", "Rename all…", format!("Rename all {what}…"), Box::new(BatchRename))
         })
         .when(can_share(window), |bar| {
             let anchor = w.share_anchor.clone();

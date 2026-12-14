@@ -3,14 +3,14 @@
 
 use super::harness::{Env, dialog_open, keys, menu_item, open, right_click_row, scroll_settings_to, set_ui_size, settle, settle_until};
 use crate::app::actions::{OpenInNewTab, TogglePreview, ToggleShellIntegration, ToggleTheme, ViewIcons, palette_commands, set_menus};
-use crate::app::settings_model::{Accent, Destination, FolderClick, SAVE_FAILURES_REPORTED, Settings, UiSize};
+use crate::app::settings_model::{Accent, Destination, FolderClick, SAVE_FAILURES_REPORTED, Settings, Theme, UiSize};
 use crate::ui::chrome::{PaneCounts, status_info};
 use crate::ui::clipboard::{ClipMode, FileClipboard};
 use crate::ui::preview::preview_size;
 use crate::ui::settings::{SettingsTab, label_tab};
 use crate::ui::settings_tabs::{
     ACCENTS, AUTOMATIC_SHELL, LABEL_FOLDER_CLICK, LABEL_SIZE_BASE, LABEL_TERMINAL_FONT, LABEL_TERMINAL_RESET, LABEL_THEME, LABEL_UI_SIZE,
-    chosen_shell_label, label_accent, label_terminal_larger, label_terminal_smaller, size_example,
+    chosen_shell_label, label_accent, label_terminal_larger, label_terminal_smaller, label_theme, size_example,
 };
 use crate::ui::theme::{self, BASE_FONT_SIZE, Palette, ROW_H, STATUS_H, palette, ui_scale};
 use crate::ui::tools_archive::{CANNOT_WRITE, CreateArchiveView, DestField, ExtractArchiveView, NO_FOLDER};
@@ -71,24 +71,115 @@ impl Drop for ReadOnlyData<'_> {
 
 // ----- T4: Appearance ---------------------------------------------------------------------------
 
+/// TH-03: a theme swatch click saves the theme and repaints at once; leaving a family keeps the old theme as the
+/// toggle partner (D6).
 #[gpui_kit::test]
-fn t4_theme_segment_switches_the_palette_at_once_and_saves(cx: &mut TestAppContext) {
+fn th03_theme_swatch_click_switches_the_palette_at_once_and_saves(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt"]);
     let (ws, cx) = open(cx, &env);
     keys(&ws, cx, "cmd-, cmd-4");
-    assert_eq!(checked(cx, "settings-theme-dark"), Some(true), "Dark is the default");
+    assert_eq!(checked(cx, "settings-theme-glacier"), Some(true), "Glacier is the default");
 
-    click(&ws, cx, "settings-theme-light");
-    assert!(settings(cx).light_theme);
-    assert_eq!(cx.read(|cx| palette(cx).canvas), Palette::new(false, Accent::Blue).canvas);
+    click(&ws, cx, "settings-theme-linen");
+    assert_eq!(settings(cx).theme, Theme::Linen);
+    assert_palette(cx, Palette::new(Theme::Linen, Accent::ThemeDefault, false), "palette");
     assert!(!cx.update(|_, cx| cx.theme().is_dark()));
-    assert_eq!(checked(cx, "settings-theme-light"), Some(true));
-    saved_settings_match(&ws, cx, |s| s.light_theme);
+    assert_eq!(checked(cx, "settings-theme-linen"), Some(true));
+    assert_eq!(checked(cx, "settings-theme-glacier"), Some(false));
+    let label = cx.update(|window, _| window.find("settings-theme-linen").label().map(str::to_owned));
+    assert_eq!(label.as_deref(), Some(label_theme("Linen", true).as_str()));
+    saved_settings_match(&ws, cx, |s| s.theme == Theme::Linen && s.other_theme == Theme::Ink);
 
-    click(&ws, cx, "settings-theme-dark");
-    assert_eq!(cx.read(|cx| palette(cx).canvas), Palette::new(true, Accent::Blue).canvas);
-    saved_settings_match(&ws, cx, |s| !s.light_theme);
+    click(&ws, cx, "settings-theme-dusk");
+    assert_eq!(cx.read(|cx| palette(cx).canvas), Palette::new(Theme::Dusk, Accent::ThemeDefault, false).canvas);
+    assert!(cx.update(|_, cx| cx.theme().is_dark()));
+    saved_settings_match(&ws, cx, |s| s.theme == Theme::Dusk && s.other_theme == Theme::Linen);
     assert!(dialog_open(cx), "a change keeps Settings open");
+}
+
+#[gpui_kit::test]
+fn th03_theme_swatches_are_reachable_by_tab_and_picked_with_space(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    keys(&ws, cx, "cmd-, cmd-4");
+    tab_to(&ws, cx, "settings-theme-jade");
+    cx.update(|window, cx| window.press("space", cx));
+    settle(&ws, cx);
+    assert_eq!(settings(cx).theme, Theme::Jade);
+    assert_eq!(checked(cx, "settings-theme-jade"), Some(true));
+    assert!(dialog_open(cx), "Space picks the theme and keeps Settings open");
+}
+
+/// D7: Reset appearance restores theme, accent, compact rows, artwork, contrast, text size and terminal font only.
+#[gpui_kit::test]
+fn th03_reset_appearance_restores_only_the_appearance_fields(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    cx.update(|_, cx| {
+        Settings::update(cx, |s| {
+            s.theme = Theme::Dusk;
+            s.other_theme = Theme::Jade;
+            s.accent = Accent::Teal;
+            s.compact_rows = true;
+            s.background_art = false;
+            s.increase_contrast = true;
+            s.ui_size = UiSize::Large;
+            s.terminal_font_size = 16;
+            s.folder_click = FolderClick::NewWindow;
+            s.show_git_status = false;
+        });
+        theme::apply(cx);
+    });
+    keys(&ws, cx, "cmd-, cmd-4");
+    scroll_settings_to(cx, "settings-reset-appearance");
+    click(&ws, cx, "settings-reset-appearance");
+
+    let fresh = Settings::default();
+    let reset = settings(cx);
+    assert_eq!(
+        (reset.theme, reset.accent, reset.compact_rows, reset.background_art, reset.increase_contrast, reset.ui_size),
+        (fresh.theme, fresh.accent, fresh.compact_rows, fresh.background_art, fresh.increase_contrast, fresh.ui_size)
+    );
+    assert_eq!(reset.terminal_font_size, fresh.terminal_font_size);
+    assert_eq!((reset.folder_click, reset.show_git_status, reset.other_theme), (FolderClick::NewWindow, false, Theme::Jade));
+    assert_palette(cx, Palette::new(Theme::Glacier, Accent::ThemeDefault, false), "repainted at once");
+    saved_settings_match(&ws, cx, |s| s.theme == Theme::Glacier && s.folder_click == FolderClick::NewWindow);
+}
+
+#[gpui_kit::test]
+fn th03_appearance_switches_save_and_contrast_repaints(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (ws, cx) = open(cx, &env);
+    keys(&ws, cx, "cmd-, cmd-4");
+    // The row below, so the last switch is not cut off at the body's bottom edge.
+    scroll_settings_to(cx, "settings-background-choose");
+    click(&ws, cx, "settings-increase-contrast");
+    click(&ws, cx, "settings-compact-rows");
+    click(&ws, cx, "settings-background-art");
+    assert_eq!(checked(cx, "settings-increase-contrast"), Some(true));
+    assert_palette(cx, Palette::new(Theme::Glacier, Accent::ThemeDefault, true), "palette");
+    saved_settings_match(&ws, cx, |s| s.increase_contrast && s.compact_rows && !s.background_art);
+}
+
+/// The app palette is `expected` (compared on the colors that differ per theme, accent and contrast).
+fn assert_palette(cx: &mut VisualTestContext, expected: Palette, why: &str) {
+    let key = |p: Palette| (p.canvas, p.accent, p.line, p.muted);
+    assert_eq!(cx.read(|cx| key(palette(cx))), key(expected), "{why}");
+}
+
+/// Presses Tab until the control `id` has focus.
+fn tab_to(ws: &Entity<Workspace>, cx: &mut VisualTestContext, id: &'static str) {
+    for _ in 0..60 {
+        if cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.find(id).focused()
+        }) == Some(true)
+        {
+            return;
+        }
+        keys(ws, cx, "tab");
+    }
+    panic!("Tab never reached {id}");
 }
 
 /// RD-03: a swatch click sets the highlight color at once, recolors the palette, saves it and marks the swatch.
@@ -97,20 +188,20 @@ fn rd03_highlight_swatch_click_recolors_and_saves(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt"]);
     let (ws, cx) = open(cx, &env);
     keys(&ws, cx, "cmd-, cmd-4");
-    assert_eq!(checked(cx, "settings-accent-blue"), Some(true), "Blue is the default");
+    assert_eq!(checked(cx, "settings-accent-default"), Some(true), "Theme default is the default");
 
     click(&ws, cx, "settings-accent-purple");
     assert_eq!(settings(cx).accent, Accent::Purple);
-    assert_eq!(cx.read(|cx| palette(cx).accent), rgb(theme::accent_rgb(Accent::Purple, true)).into());
+    assert_eq!(cx.read(|cx| palette(cx).accent), rgb(theme::accent_rgb(Accent::Purple, false)).into());
     assert_eq!(checked(cx, "settings-accent-purple"), Some(true));
-    assert_eq!(checked(cx, "settings-accent-blue"), Some(false));
+    assert_eq!(checked(cx, "settings-accent-default"), Some(false));
     let label = cx.update(|window, _| window.find("settings-accent-purple").label().map(str::to_owned));
     assert_eq!(label.as_deref(), Some(label_accent("Purple", true).as_str()));
     saved_settings_match(&ws, cx, |s| s.accent == Accent::Purple);
 
-    // The light theme keeps the choice and takes Purple's light shade.
-    click(&ws, cx, "settings-theme-light");
-    assert_eq!(cx.read(|cx| palette(cx).accent), rgb(theme::accent_rgb(Accent::Purple, false)).into());
+    // The dark theme keeps the choice and takes Purple's dark shade.
+    click(&ws, cx, "settings-theme-ink");
+    assert_eq!(cx.read(|cx| palette(cx).accent), rgb(theme::accent_rgb(Accent::Purple, true)).into());
     assert!(dialog_open(cx), "a change keeps Settings open");
 }
 
@@ -122,10 +213,13 @@ fn t375_every_highlight_swatch_shows_a_light_and_a_dark_half(cx: &mut TestAppCon
     let (ws, cx) = open(cx, &env);
     keys(&ws, cx, "cmd-, cmd-4");
     cx.update(|window, cx| window.render_frame(cx));
-    let system = cx.read(|cx| theme::resolve_accent(Accent::System, cx));
     for (id, name, accent) in ACCENTS {
-        let shades = if accent == Accent::System { system } else { accent };
-        let (light_rgb, dark_rgb) = (theme::accent_rgb(shades, false), theme::accent_rgb(shades, true));
+        // Fresh settings: Glacier with Ink as the other theme; the test system accent is Multicolor (Blue).
+        let (light_rgb, dark_rgb) = match accent {
+            Accent::ThemeDefault => (theme::theme_accent_rgb(Theme::Glacier), theme::theme_accent_rgb(Theme::Ink)),
+            Accent::System => (theme::accent_rgb(Accent::Blue, false), theme::accent_rgb(Accent::Blue, true)),
+            preset => (theme::accent_rgb(preset, false), theme::accent_rgb(preset, true)),
+        };
         assert_ne!(light_rgb, dark_rgb, "{name}: the halves show two shades");
         let mut half = |shade: &str, rgb_hex: u32| {
             let selector: &'static str = Box::leak(format!("{id}-{shade}-{rgb_hex:06x}").into_boxed_str());
@@ -149,7 +243,7 @@ fn rd20_the_chosen_highlight_color_is_named_beside_the_swatches(cx: &mut TestApp
             window.find("settings-accent-name").label().map(str::to_owned)
         })
     };
-    assert_eq!(shown_name(cx).as_deref(), Some("Blue"));
+    assert_eq!(shown_name(cx).as_deref(), Some("Theme default"));
 
     click(&ws, cx, "settings-accent-purple");
     assert_eq!(shown_name(cx).as_deref(), Some("Purple"));
@@ -167,16 +261,7 @@ fn rd03_highlight_swatches_are_reachable_by_keyboard(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt"]);
     let (ws, cx) = open(cx, &env);
     keys(&ws, cx, "cmd-, cmd-4");
-    let mut presses = 0;
-    while cx.update(|window, cx| {
-        window.render_frame(cx);
-        window.find("settings-accent-green").focused()
-    }) != Some(true)
-    {
-        assert!(presses < 40, "Tab never reached the Green swatch");
-        keys(&ws, cx, "tab");
-        presses += 1;
-    }
+    tab_to(&ws, cx, "settings-accent-green");
     // Key down and up: a focused control is pressed on key up.
     cx.update(|window, cx| window.press("space", cx));
     settle(&ws, cx);
@@ -239,6 +324,7 @@ fn t4_each_text_size_scales_every_window_and_no_fixed_row_clips(cx: &mut TestApp
     for (id, size) in
         [("settings-ui-small", UiSize::Small), ("settings-ui-default", UiSize::Standard), ("settings-ui-large", UiSize::Large)]
     {
+        scroll_settings_to(cx, id);
         click(&ws, cx, id);
         assert_eq!(settings(cx).ui_size, size);
         cx.update(|window, cx| window.render_frame(cx));
@@ -246,7 +332,7 @@ fn t4_each_text_size_scales_every_window_and_no_fixed_row_clips(cx: &mut TestApp
         assert_eq!(rem, px(BASE_FONT_SIZE * ui_scale(size)), "{size:?}: Root takes the theme font size as rem");
         assert!(rem > last_rem, "{size:?} is larger than the step before");
         last_rem = rem;
-        // Rows keep fixed heights: list/sidebar text is text_sm (column rows are the lowest, ROW_H - 4),
+        // Fixed-height rows must not clip: text_sm fits ROW_H - 4 (file rows grow with the text, TH-09),
         // the status bar is text_xs; the toolbar (44) is higher than both.
         let sm = line_height(cx, 0.875);
         let xs = line_height(cx, 0.75);
@@ -274,11 +360,11 @@ fn t4_text_without_its_own_size_follows_the_text_size(cx: &mut TestAppContext) {
 
     for size in [UiSize::Small, UiSize::Standard, UiSize::Large] {
         set_ui_size(cx, size);
-        let rem = cx.update(|window, _| window.rem_size());
         let height = cx.debug_bounds("preview-empty").expect("the empty preview is drawn").size.height;
-        // p_4 padding (1 rem on each side) plus one line of the inherited text size (1 rem).
-        let expected = px_f32(rem) * 2. + px_f32(line_height(cx, 1.));
-        assert!((px_f32(height) - expected).abs() < 0.5, "{size:?}: placeholder is {height:?} high, expected {expected}");
+        // One line of the inherited text size (1 rem); the preview body around it has the padding (TH-13).
+        let expected = px_f32(line_height(cx, 1.));
+        // Up to half a point off: the line's edges snap to the pixel grid.
+        assert!((px_f32(height) - expected).abs() <= 0.5, "{size:?}: placeholder is {height:?} high, expected {expected}");
     }
 }
 
@@ -410,28 +496,28 @@ fn t4_a_failed_save_says_could_not_save_settings_and_keeps_the_value(cx: &mut Te
 
     let data = env.root.join("data");
     let read_only = ReadOnlyData::new(&data);
-    click(&ws, cx, "settings-theme-light");
+    click(&ws, cx, "settings-theme-ink");
     settle_until(&ws, cx, "save failure notice", |cx| notifications(cx) == 1);
-    assert!(settings(cx).light_theme, "the new value stays for this run");
+    assert!(!settings(cx).theme.is_light(), "the new value stays for this run");
     let reported = SAVE_FAILURES_REPORTED.load(Ordering::SeqCst);
-    click(&ws, cx, "settings-theme-dark");
+    click(&ws, cx, "settings-theme-glacier");
     settle_until(&ws, cx, "second failed save", |_| SAVE_FAILURES_REPORTED.load(Ordering::SeqCst) > reported);
     assert_eq!(notifications(cx), 1, "a second failure replaces the notice");
     drop(read_only);
-    assert!(!storage::load::<Settings>("settings").light_theme, "nothing was written");
+    assert!(storage::load::<Settings>("settings").theme.is_light(), "nothing was written");
 }
 
 #[gpui_kit::test]
 fn t4_a_failed_seed_write_is_shown_once_the_window_is_open(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt"]);
     let data = env.root.join("data");
-    std::fs::write(data.join("prefs.json"), r#"{"light_theme":true}"#).unwrap();
+    std::fs::write(data.join("prefs.json"), r#"{"light_theme":false}"#).unwrap();
     let read_only = ReadOnlyData::new(&data);
 
     let (ws, cx) = open(cx, &env);
     settle(&ws, cx);
     assert_eq!(notifications(cx), 1, "Could not save settings");
-    assert!(settings(cx).light_theme, "the seeded value is used for this run");
+    assert!(!settings(cx).theme.is_light(), "the seeded value is used for this run");
     drop(read_only);
     assert!(!data.join("settings.json").exists());
 }

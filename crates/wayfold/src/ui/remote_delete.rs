@@ -4,7 +4,8 @@
 //! count queues the delete: it starts by itself once the count has found items. Closing it (Escape,
 //! Cancel) stops the count or the delete; what was removed until then stays removed.
 
-use crate::ui::fileops::{footer, transfer_subject};
+use crate::ui::dialog_chrome::{self, footer};
+use crate::ui::fileops::transfer_subject;
 use crate::ui::tools_archive::OwnDialog;
 use crate::ui::workspace::{CancelGuard, Workspace};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -121,7 +122,7 @@ impl Workspace {
         // Owned by the builder, so it drops with the dialog: the count or the delete stops.
         let guard = CancelGuard(cancel.clone());
         let own_in_dialog = own.clone();
-        window.open_dialog(cx, move |dialog, window, cx| {
+        dialog_chrome::open(window, cx, move |dialog, window, cx| {
             let _owned = &guard;
             own_in_dialog.borrow_mut().close_if_pending(window, cx);
             let text = SharedString::from(step.borrow().text());

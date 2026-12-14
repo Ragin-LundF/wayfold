@@ -1,10 +1,11 @@
 //! Semantic theme tokens from 02-design.md. Components read roles, never literal colors.
 
-use crate::app::settings_model::{Accent, Settings, UiSize};
-use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Global, Hsla, rgb};
+use crate::app::settings_model::{Accent, Settings, Theme, UiSize};
+use gpui_kit::component::{Theme as ComponentTheme, ThemeMode};
+use gpui_kit::{App, Global, Hsla, rgb, rgba};
 use wayfold_core::color;
 use wayfold_core::git::Badge;
+use wayfold_core::platform::AccessibilityFlags;
 
 /// Interface text at 100 % (`UiSize::Small` since RD-23); gpui-component's Root makes it the window's rem size, so
 /// every `text_*` style follows a change.
@@ -13,15 +14,27 @@ const BASE_MONO_FONT_SIZE: f32 = 12.;
 
 #[derive(Clone, Copy)]
 pub struct Palette {
+    /// The window background behind every surface ("Base" in the design guide).
     pub canvas: Hsla,
+    /// The opaque file surface.
+    pub paper: Hsla,
+    /// Translucent inspector material: `paper` at 60 % over the artwork, opaque with Increase contrast.
+    pub glass: Hsla,
+    /// The keyboard focus ring.
+    pub focus: Hsla,
     pub panel: Hsla,
     pub line: Hsla,
     pub text: Hsla,
     pub muted: Hsla,
+    /// Secondary text in the sidebar, over the window's artwork: `muted`, shifted until it reaches 4.5:1 on the
+    /// artwork's least readable spot there too (TH-17 M3).
+    pub sidebar_muted: Hsla,
     pub accent: Hsla,
     /// Text and icons on an accent fill (primary buttons).
     pub accent_fg: Hsla,
     pub selection: Hsla,
+    /// The 1 pt inset stroke around a selected row: accent at 14 %.
+    pub selection_stroke: Hsla,
     pub warning: Hsla,
     pub danger: Hsla,
     /// Done states (an agent's finished turn, Q-155).
@@ -31,49 +44,138 @@ pub struct Palette {
     /// Strength of a colored tab's tag tint over `control`: (inactive, active) (TB-01). Dark mode stays lighter,
     /// so the title keeps 4.5:1.
     pub tab_tints: (f32, f32),
+    /// The `TAGS` colors in their order, readable (≥ 3:1) on `canvas` and `paper`, where dots are painted.
+    tags: [Hsla; 7],
 }
 
 impl Global for Palette {}
 
 impl Palette {
-    /// The palette of a mode, with `accent` and its tints (selection, hover) taken from the chosen highlight color.
-    pub fn new(dark: bool, accent: Accent) -> Self {
-        let (canvas, (selection_alpha, hover_alpha)) = if dark { (0x15181d, (0.30, 0.18)) } else { (0xffffff, (0.22, 0.10)) };
-        let accent = accent_rgb(accent, dark);
-        let tint = |alpha| rgb(color::blend(accent, canvas, alpha)).into();
+    /// The palette of a theme with the chosen highlight color. Accent, muted text and tag dots are darkened (light
+    /// themes) or lightened (dark themes) just enough to stay readable on the theme's surfaces (TH-Q16).
+    /// `contrast` (R5): opaque glass, separators of text at 45 % and secondary text in the primary color.
+    pub fn new(theme: Theme, accent: Accent, contrast: bool) -> Self {
+        let dark = !theme.is_light();
+        let colors = ThemeColors::of(theme);
+        let surfaces = [colors.base, colors.paper];
+        let accent = match accent {
+            Accent::ThemeDefault => colors.accent,
+            preset => accent_rgb(preset, dark),
+        };
+        let accent = readable(accent, &surfaces, 4.5, dark);
         let neutral = |light_rgb: u32, dark_rgb: u32| rgb(if dark { dark_rgb } else { light_rgb }).into();
+        let paper: Hsla = rgb(colors.paper).into();
+        let text: Hsla = rgb(colors.text).into();
+        let muted = readable(colors.muted, &surfaces, 4.5, dark);
         Self {
-            canvas: rgb(canvas).into(),
-            panel: neutral(0xf3f4f6, 0x1d2128),
-            line: neutral(0xd7dbe1, 0x303641),
-            // Light text and muted are checked against WCAG AA.
-            text: neutral(0x1b1f24, 0xe5e9f0),
-            muted: neutral(0x5b6472, 0x98a3b4),
+            canvas: rgb(colors.base).into(),
+            paper,
+            glass: if contrast { paper } else { paper.opacity(0.6) },
+            focus: rgb(accent).into(),
+            panel: rgb(colors.base).into(),
+            line: if contrast { text.opacity(0.45) } else { rgba(colors.line).into() },
+            text,
+            muted: if contrast { text } else { rgb(muted).into() },
+            sidebar_muted: if contrast { text } else { rgb(readable(muted, &colors.sidebar_surfaces(dark), 4.6, dark)).into() },
             accent: rgb(accent).into(),
             accent_fg: rgb(color::text_on(accent, 0xffffff, 0x15181d)).into(),
-            selection: tint(selection_alpha),
+            selection: rgb(color::blend(accent, colors.paper, 0.13)).into(),
+            selection_stroke: Hsla::from(rgb(accent)).opacity(0.14),
             warning: neutral(0x8a5a00, 0xe6b86b),
             danger: neutral(0xb42318, 0xef6464),
             success: neutral(0x17692e, 0x6fcf97),
-            hover: tint(hover_alpha),
-            control: neutral(0xffffff, 0x242933),
+            hover: rgb(color::blend(colors.text, colors.paper, 0.06)).into(),
+            control: paper,
             tab_tints: if dark { (0.15, 0.32) } else { (0.22, 0.45) },
+            tags: TAGS.map(|(_, tag)| rgb(readable(tag, &surfaces, 3.0, dark)).into()),
         }
     }
 }
 
-/// The highlight color of a preset in light or dark mode. Every value contrasts at least 4.5:1 with that mode's
-/// canvas and panel. Pass `System` through `resolve_accent` first; on its own it is Blue.
+/// `rgb` mixed toward black (light themes) or white (dark themes) in 1 % steps until it reaches `ratio` against
+/// every surface; hue stays, and an already readable color is returned unchanged.
+fn readable(rgb: u32, surfaces: &[u32], ratio: f64, dark: bool) -> u32 {
+    let target = if dark { 0xffffff } else { 0x000000 };
+    (0..=100)
+        .map(|step| color::blend(target, rgb, f64::from(step) / 100.))
+        .find(|&c| surfaces.iter().all(|&s| color::contrast_ratio(c, s) >= ratio))
+        .unwrap_or(target)
+}
+
+/// A theme's row of the design guide's color table, plus the prototype's separator (RGBA). The theme's mist
+/// veil is baked into the artwork JPEGs by scripts/render-artwork.sh.
+struct ThemeColors {
+    base: u32,
+    paper: u32,
+    text: u32,
+    muted: u32,
+    accent: u32,
+    line: u32,
+    /// The artwork's least readable spot behind the sidebar (darkest in light themes, lightest in dark ones), mist
+    /// included; a test keeps it in step with the JPEGs.
+    sidebar_art: u32,
+}
+
+impl ThemeColors {
+    fn of(theme: Theme) -> Self {
+        let (base, paper, text, muted, accent) = match theme {
+            Theme::Glacier => (0xeaf1ff, 0xfbfcff, 0x172038, 0x59657d, 0x2759d5),
+            Theme::Ink => (0x121924, 0x181f2b, 0xf3f5fc, 0xa9b5cb, 0x90c7ff),
+            Theme::Linen => (0xe9e3da, 0xfffdf7, 0x322f29, 0x72685e, 0xb43d18),
+            Theme::Jade => (0xd9ebe5, 0xfbfffa, 0x16312c, 0x4b6a61, 0x007362),
+            Theme::Dusk => (0x291b31, 0x2b2034, 0xfff6ee, 0xd0bcca, 0xffb18e),
+            Theme::Graphite => (0x161616, 0x242424, 0xfafafa, 0xbcbcbc, 0xeeeeee),
+        };
+        let line = match theme {
+            Theme::Linen => 0x38200222,
+            _ if theme.is_light() => 0x14295b19,
+            _ => 0xd1dfff21,
+        };
+        let sidebar_art = match theme {
+            Theme::Glacier => 0xb5aefe,
+            Theme::Ink => 0x4c4f5a,
+            Theme::Linen => 0xddcfb8,
+            Theme::Jade => 0x7dc1bb,
+            Theme::Dusk => 0x6f6674,
+            Theme::Graphite => 0x3b3b3b,
+        };
+        Self { base, paper, text, muted, accent, line, sidebar_art }
+    }
+}
+
+impl ThemeColors {
+    /// What sidebar text can sit on: the artwork's worst spot, and the worst custom background, a black (light
+    /// themes) or white (dark themes) image under the base veil. Text is fitted to 4.6:1 there, a margin over 4.5
+    /// for decoders that differ by a few hundredths.
+    fn sidebar_surfaces(&self, dark: bool) -> [u32; 2] {
+        let image = if dark { 0xffffff } else { 0x000000 };
+        [self.sidebar_art, color::blend(self.base, image, f64::from(CUSTOM_ART_VEIL))]
+    }
+}
+
+/// How much of the theme's base covers a custom background (the built-in mists are 74–93 % at the edges).
+pub const CUSTOM_ART_VEIL: f32 = 0.8;
+
+/// A theme's own highlight color (`Accent::ThemeDefault`) before `Palette::new` adjusts it for contrast.
+pub fn theme_accent_rgb(theme: Theme) -> u32 {
+    ThemeColors::of(theme).accent
+}
+
+/// The highlight color of a preset in light or dark mode: the prototype's tones for Blue, Purple, Pink, Orange and
+/// Teal, the earlier ones for the rest. `Palette::new` adjusts it per theme to ≥ 4.5:1 on paper and base, and
+/// resolves `ThemeDefault` to the theme's own accent. Pass `System` through `resolve_accent` first; on its own, and
+/// `ThemeDefault` here, are Blue.
 pub fn accent_rgb(accent: Accent, dark: bool) -> u32 {
     let (light, dark_rgb) = match accent {
-        Accent::System | Accent::Blue => (0x2563c9, 0x78a9ff),
-        Accent::Purple => (0x7c3fc4, 0xb79cff),
-        Accent::Pink => (0xc0307a, 0xff8ac4),
+        Accent::ThemeDefault | Accent::System | Accent::Blue => (0x2350d0, 0x8dbafd),
+        Accent::Purple => (0x7334bd, 0xcab1ff),
+        Accent::Pink => (0xba2955, 0xff9fbe),
         Accent::Red => (0xc22a2a, 0xff8080),
-        Accent::Orange => (0xb35300, 0xffa257),
+        Accent::Orange => (0xa54014, 0xffb478),
         Accent::Yellow => (0x8a6a00, 0xf2cf4a),
         Accent::Green => (0x1d7a3a, 0x6fd08f),
         Accent::Graphite => (0x5f6670, 0xaab1bb),
+        Accent::Teal => (0x007163, 0x71dfcc),
     };
     if dark { dark_rgb } else { light }
 }
@@ -97,37 +199,76 @@ pub fn accent_from_system(value: Option<i64>) -> Accent {
 thread_local! {
     /// The raw `AppleAccentColor` test builds see instead of the real one; unset is Multicolor.
     pub(crate) static TEST_SYSTEM_ACCENT: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+    /// The Accessibility > Display switches test builds see instead of the real ones (TH-06); all off.
+    pub(crate) static TEST_SYSTEM_FLAGS: std::cell::Cell<AccessibilityFlags> = const {
+        std::cell::Cell::new(AccessibilityFlags { reduce_transparency: false, increase_contrast: false, reduce_motion: false })
+    };
 }
 
-fn read_system_accent() -> Accent {
+fn read_system() -> SystemLook {
     #[cfg(test)]
-    let raw = TEST_SYSTEM_ACCENT.get();
+    let (raw, flags) = (TEST_SYSTEM_ACCENT.get(), TEST_SYSTEM_FLAGS.get());
     #[cfg(not(test))]
-    let raw = wayfold_core::platform::accent_color();
-    accent_from_system(raw)
+    let (raw, flags) = (wayfold_core::platform::accent_color(), wayfold_core::platform::accessibility_flags());
+    SystemLook { accent: accent_from_system(raw), flags }
 }
 
-/// The preset `Accent::System` stood for at the last `apply`.
-#[derive(Clone, Copy)]
-struct SystemAccent(Accent);
+/// The macOS settings the last `apply` read (D8): the preset `Accent::System` stood for and the accessibility
+/// switches. Never written into `Settings`.
+#[derive(Clone, Copy, PartialEq)]
+struct SystemLook {
+    accent: Accent,
+    flags: AccessibilityFlags,
+}
 
-impl Global for SystemAccent {}
+impl Global for SystemLook {}
+
+fn system_flags(cx: &App) -> AccessibilityFlags {
+    cx.try_global::<SystemLook>().map(|system| system.flags).unwrap_or_default()
+}
 
 /// `accent`, with `System` replaced by the macOS accent's preset as read by the last `apply`.
 pub fn resolve_accent(accent: Accent, cx: &App) -> Accent {
     match accent {
-        Accent::System => cx.try_global::<SystemAccent>().map_or(Accent::Blue, |system| system.0),
+        Accent::System => cx.try_global::<SystemLook>().map_or(Accent::Blue, |system| system.accent),
         preset => preset,
     }
 }
 
-/// Re-applies the theme when the macOS accent changed since the last `apply`, also under a preset, so the
-/// System swatch shows the new color. Called when a WayFold window becomes active; there is no live observer.
-pub fn follow_system_accent(cx: &mut App) {
-    let system = read_system_accent();
-    if system != resolve_accent(Accent::System, cx) {
+/// Increase contrast in effect: the setting or the macOS switch (TH-06).
+pub fn increase_contrast(cx: &App) -> bool {
+    cx.global::<Settings>().increase_contrast || system_flags(cx).increase_contrast
+}
+
+/// Whether the window shows the flat base instead of the background artwork (TH-05/06): artwork off, Increase
+/// contrast or the macOS Reduce Transparency switch.
+pub fn flat_window(cx: &App) -> bool {
+    !cx.global::<Settings>().background_art || increase_contrast(cx) || system_flags(cx).reduce_transparency
+}
+
+/// Re-applies the theme when the macOS accent or accessibility switches changed since the last `apply`, also under
+/// a preset, so the System swatch shows the new color. Called when a WayFold window becomes active and when macOS
+/// reports a changed accessibility switch ([`watch_system`]).
+pub fn follow_system(cx: &mut App) {
+    let system = read_system();
+    if cx.try_global::<SystemLook>() != Some(&system) {
         apply_with_system(system, cx);
     }
+}
+
+/// Follows the Accessibility > Display switches as macOS reports them. Needed besides the activation check: AppKit
+/// updates the switches only after the app is active again, so that check alone can read the old values.
+pub fn watch_system(main_thread: wayfold_core::platform::MainThreadMarker, cx: &mut App) {
+    let (changed, changes) = async_channel::unbounded::<()>();
+    wayfold_core::platform::observe_accessibility_flags(main_thread, move || {
+        let _ = changed.try_send(());
+    });
+    cx.spawn(async move |cx| {
+        while changes.recv().await.is_ok() {
+            cx.update(follow_system);
+        }
+    })
+    .detach();
 }
 
 pub fn palette(cx: &App) -> Palette {
@@ -143,20 +284,34 @@ pub fn ui_scale(size: UiSize) -> f32 {
     }
 }
 
+/// Height of a file row in list and columns (R10, TH-Q10, TH-C2): 46 pt, 34 pt with Compact rows, at the Standard
+/// text size, scaling with the text size from there. The one metric for row layout, scroll and paging.
+pub fn file_row_h(settings: &Settings) -> f32 {
+    let base = if settings.compact_rows { 34. } else { 46. };
+    (base * ui_scale(settings.ui_size) / ui_scale(UiSize::Standard)).round()
+}
+
+/// Side of a file row's visual (folder illustration, page icon): 74 % of the row, at most 40 pt (guide, "List").
+pub fn file_visual_size(row_h: f32) -> f32 {
+    (row_h * 0.74).min(40.).round()
+}
+
 /// Applies the theme and interface text size of the `Settings` global to the app and to
 /// gpui-component's theme, so inputs, dialogs and menus match in every window.
 pub fn apply(cx: &mut App) {
-    apply_with_system(read_system_accent(), cx);
+    apply_with_system(read_system(), cx);
 }
 
-fn apply_with_system(system: Accent, cx: &mut App) {
-    cx.set_global(SystemAccent(system));
+fn apply_with_system(system: SystemLook, cx: &mut App) {
+    cx.set_global(system);
+    // Base transitions, springs and reveals consult this flag.
+    cx.set_reduce_motion(system.flags.reduce_motion);
     let settings = cx.global::<Settings>();
-    let (dark, scale) = (!settings.light_theme, ui_scale(settings.ui_size));
-    let p = Palette::new(dark, resolve_accent(settings.accent, cx));
+    let (dark, scale) = (!settings.theme.is_light(), ui_scale(settings.ui_size));
+    let p = Palette::new(settings.theme, resolve_accent(settings.accent, cx), increase_contrast(cx));
     cx.set_global(p);
-    Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
-    Theme::update(cx, |t| {
+    ComponentTheme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
+    ComponentTheme::update(cx, |t| {
         t.font_size = gpui_kit::px(BASE_FONT_SIZE * scale);
         t.mono_font_size = gpui_kit::px(BASE_MONO_FONT_SIZE * scale);
         t.background = p.canvas;
@@ -174,13 +329,15 @@ fn apply_with_system(system: Accent, cx: &mut App) {
         t.button_primary_active = t.primary_active;
         t.primary_foreground = p.accent_fg;
         t.button_primary_foreground = p.accent_fg;
-        t.ring = p.accent;
+        t.ring = p.focus;
+        // The off track sits on paper (Settings) and must reach 3:1 there; muted text does in every theme.
+        t.switch = p.muted;
         // Stock gpui-component blues that would ignore the highlight color; the alphas are the stock ones.
         t.drag_border = p.accent;
         t.drop_target = p.accent.opacity(if dark { 0.10 } else { 0.25 });
         t.list_active_border = p.accent;
         t.list_highlight_foreground = p.accent;
-        t.popover = p.panel;
+        t.popover = p.paper;
         t.popover_foreground = p.text;
         t.accent = p.hover;
         t.accent_foreground = p.text;
@@ -211,9 +368,9 @@ pub const TAGS: [(&str, u32); 7] = [
     ("Gray", 0x9da5af),
 ];
 
-/// Dot color for a Finder color index (names are localized, the index is not).
-pub fn tag_color(color: u8) -> Option<Hsla> {
-    TAGS.iter().find(|(n, _)| wayfold_core::fs::tags::color_index(n) == Some(color)).map(|(_, c)| rgb(*c).into())
+/// Dot color for a Finder color index in this palette (names are localized, the index is not).
+pub fn tag_color(color: u8, p: &Palette) -> Option<Hsla> {
+    TAGS.iter().position(|(n, _)| wayfold_core::fs::tags::color_index(n) == Some(color)).map(|ix| p.tags[ix])
 }
 
 /// English name of a Finder color index ("Blue"), as the tab color menu shows it (TB-01).
@@ -224,7 +381,7 @@ pub fn tag_color_name(color: u8) -> Option<&'static str> {
 /// Background of a tab (TB-01): a tint of its tag color, stronger on the active tab; uncolored tabs keep
 /// `selection` (active) and `control`.
 pub fn tab_bg(color: Option<u8>, active: bool, p: &Palette) -> Hsla {
-    let Some(tag) = color.and_then(tag_color) else { return if active { p.selection } else { p.control } };
+    let Some(tag) = color.and_then(|c| tag_color(c, p)) else { return if active { p.selection } else { p.control } };
     p.control.blend(tag.opacity(if active { p.tab_tints.1 } else { p.tab_tints.0 }))
 }
 
@@ -240,32 +397,94 @@ pub fn git_badge_color(badge: Badge, p: &Palette) -> Hsla {
 }
 
 // Layout tokens (02-design.md "Layout").
-pub const SIDEBAR_W: f32 = 180.;
-pub const TOOLBAR_H: f32 = 44.;
-pub const TABSTRIP_H: f32 = 34.;
+/// Windows this high or lower take the short title bar and footer (TH-Q24, TH-C3).
+pub const SHORT_WINDOW_H: f32 = 740.;
+
+/// Height of the window's title bar (TH-Q24): 62 pt, 51 pt in a short window.
+pub fn title_bar_h(viewport_h: f32) -> f32 {
+    if viewport_h <= SHORT_WINDOW_H { 51. } else { 62. }
+}
+
+/// Height of the footer action bar (TH-C3): 50 pt, 42 pt in a short window.
+pub fn footer_h(viewport_h: f32) -> f32 {
+    if viewport_h <= SHORT_WINDOW_H { 42. } else { 50. }
+}
+
+/// Sidebar width until the user drags one (TH-C1): 16.9 % of the window, 197 to 276 pt.
+pub fn default_sidebar_w(viewport_w: f32) -> f32 {
+    (viewport_w * 0.169).round().clamp(197., 276.)
+}
+
+/// Tabular (same-width) figures, so sizes and counts line up in a column (guide: type).
+pub fn tabular_figures() -> gpui_kit::FontFeatures {
+    // One shared list: every visible row asks each frame.
+    static TNUM: std::sync::LazyLock<gpui_kit::FontFeatures> =
+        std::sync::LazyLock::new(|| gpui_kit::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])));
+    TNUM.clone()
+}
+
+/// Added to a file row's half-rem gap between thumbnail and name: the guide's 12 pt there at the Standard text size,
+/// scaling with it.
+pub const NAME_EXTRA_GAP_REMS: f32 = 0.3;
+
+/// A browser pane's topline: tabs (2 pt underline included), view switcher and filter (TH-08).
+pub const TABSTRIP_H: f32 = 53.;
+/// A browser pane's path row: Back/Forward, crumbs, edit path and view options.
+pub const PATH_ROW_H: f32 = 47.;
+/// A browser pane's status row.
+pub const PANE_STATUS_H: f32 = 37.;
+/// Corner radius of the browser's file surface (Glide).
+pub const SURFACE_RADIUS: f32 = 18.;
+/// Room between the sidebar and the first file surface.
+pub const SURFACE_GAP: f32 = 11.;
+/// Room between the last file surface and the window's right edge.
+pub const SURFACE_INSET: f32 = 13.;
 pub const HEADER_H: f32 = 28.;
 /// Title bar of a pane (preview, terminal, transfer queue, search results): room for default-size (26 pt) buttons.
 pub const PANE_HEADER_H: f32 = 36.;
 pub const ROW_H: f32 = 30.;
 pub const STATUS_H: f32 = 26.;
-/// Height the status bar is drawn with.
-pub const STATUS_BAR_H: f32 = STATUS_H + 4.;
 pub const PREVIEW_W: f32 = 320.;
 pub const TERMINAL_H: f32 = 200.;
 pub const QUEUE_H: f32 = 260.;
+/// Corner radius of the terminal and queue cards under the browser (the prototype's console, TH-16).
+pub const BOTTOM_PANE_RADIUS: f32 = 14.;
 pub const NARROW_W: f32 = 900.;
 /// The file list keeps at least this width beside (or under) the side pane, and each split pane too.
 pub const MIN_LIST_W: f32 = 240.;
-/// The action strip between the split panes (RD-16).
-pub const STRIP_W: f32 = 68.;
+/// The action strip between the split panes (RD-16): one column of small icon buttons (TH-14).
+pub const STRIP_W: f32 = 36.;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui_kit::Rgba;
 
-    const PRESETS: [Accent; 8] =
-        [Accent::Blue, Accent::Purple, Accent::Pink, Accent::Red, Accent::Orange, Accent::Yellow, Accent::Green, Accent::Graphite];
+    #[test]
+    fn file_rows_are_46_and_34_pt_at_the_standard_text_size_and_scale_from_there() {
+        let row_h = |ui_size, compact_rows| file_row_h(&Settings { ui_size, compact_rows, ..Settings::default() });
+        assert_eq!((row_h(UiSize::Standard, false), row_h(UiSize::Standard, true)), (46., 34.));
+        assert_eq!((row_h(UiSize::Small, false), row_h(UiSize::Small, true)), (40., 30.));
+        assert_eq!((row_h(UiSize::Large, false), row_h(UiSize::Large, true)), (50., 37.));
+    }
+
+    #[test]
+    fn title_bar_and_footer_are_short_up_to_740_pt() {
+        assert_eq!((title_bar_h(740.), footer_h(740.)), (51., 42.));
+        assert_eq!((title_bar_h(741.), footer_h(741.)), (62., 50.));
+    }
+
+    const PRESETS: [Accent; 9] = [
+        Accent::Blue,
+        Accent::Purple,
+        Accent::Pink,
+        Accent::Red,
+        Accent::Orange,
+        Accent::Yellow,
+        Accent::Green,
+        Accent::Graphite,
+        Accent::Teal,
+    ];
 
     fn to_rgb(color: Hsla) -> u32 {
         let c = Rgba::from(color);
@@ -276,17 +495,65 @@ mod tests {
         color::contrast_ratio(to_rgb(a), to_rgb(b))
     }
 
+    /// TH-17 M3: secondary sidebar text reaches 4.5:1 on every text-sized patch of the artwork the sidebar can cover,
+    /// between title bar and footer, in every theme. The widest share is a stored maximum width in the narrowest window
+    /// that keeps it (narrower ones take the slim sidebar).
     #[test]
-    fn every_preset_stays_readable_in_both_modes() {
-        for accent in PRESETS {
-            for dark in [false, true] {
-                let p = Palette::new(dark, accent);
-                let case = format!("{accent:?} dark={dark}");
-                assert!(contrast(p.accent, p.canvas) >= 4.5, "{case}: accent on canvas");
-                assert!(contrast(p.accent, p.panel) >= 4.5, "{case}: accent on panel");
+    fn sidebar_muted_text_is_readable_on_the_artwork_behind_the_sidebar() {
+        use crate::ui::pane_resize::SIDEBAR_MAX_W;
+        use gpui_kit::AssetSource as _;
+        use image::GenericImageView as _;
+        // About one 12 pt text line in the 2400 px artwork stretched over a 1360 pt window.
+        const BLOCK: u32 = 24;
+        for theme in Theme::ALL {
+            let p = Palette::new(theme, Accent::ThemeDefault, false);
+            let bytes = crate::assets::Assets.load(crate::assets::artwork(theme)).unwrap().expect("artwork");
+            let art = image::load_from_memory(&bytes).expect("decodes").to_rgb8();
+            let (w, h) = art.dimensions();
+            let share = SIDEBAR_MAX_W / NARROW_W;
+            let (top, bottom, right) = ((h as f32 * 0.07) as u32, (h as f32 * 0.94) as u32, (w as f32 * share) as u32);
+            for y in (top..bottom).step_by(BLOCK as usize) {
+                for x in (0..right).step_by(BLOCK as usize) {
+                    let mut sum = [0u32; 3];
+                    for (_, _, px) in art.view(x, y, BLOCK, BLOCK).pixels() {
+                        sum.iter_mut().zip(px.0).for_each(|(s, v)| *s += u32::from(v));
+                    }
+                    let patch = sum.into_iter().fold(0, |rgb, s| (rgb << 8) | (s / (BLOCK * BLOCK)));
+                    let ratio = color::contrast_ratio(to_rgb(p.sidebar_muted), patch);
+                    assert!(ratio >= 4.5, "{theme:?}: {ratio:.2} on {patch:06x} at ({x}, {y})");
+                }
+            }
+        }
+    }
+
+    /// TH-17 M3 on a custom background: the worst image under the base veil is black (light themes) or white (dark).
+    #[test]
+    fn sidebar_muted_text_is_readable_on_any_custom_background() {
+        for theme in Theme::ALL {
+            let p = Palette::new(theme, Accent::ThemeDefault, false);
+            let image = if theme.is_light() { 0x000000 } else { 0xffffff };
+            let veiled = color::blend(to_rgb(p.canvas), image, f64::from(CUSTOM_ART_VEIL));
+            let ratio = color::contrast_ratio(to_rgb(p.sidebar_muted), veiled);
+            assert!(ratio >= 4.5, "{theme:?}: {ratio:.2} on {veiled:06x}");
+        }
+    }
+
+    #[test]
+    fn every_theme_and_accent_stays_readable() {
+        for accent in [Accent::ThemeDefault].into_iter().chain(PRESETS) {
+            for theme in Theme::ALL {
+                let p = Palette::new(theme, accent, false);
+                let case = format!("{accent:?} {theme:?}");
+                assert!(contrast(p.accent, p.paper) >= 4.5, "{case}: accent on paper");
+                assert!(contrast(p.accent, p.canvas) >= 4.5, "{case}: accent on base");
                 assert!(contrast(p.accent_fg, p.accent) >= 4.5, "{case}: text on accent");
                 assert!(contrast(p.text, p.selection) >= 4.5, "{case}: text on selection");
                 assert!(contrast(p.muted, p.selection) >= 3.0, "{case}: muted on selection");
+                for (name, _) in TAGS {
+                    let tag = tag_color(wayfold_core::fs::tags::color_index(name).expect("standard tag"), &p).expect("tag dot");
+                    assert!(contrast(tag, p.paper) >= 3.0, "{case} {name}: tag dot on paper");
+                    assert!(contrast(tag, p.canvas) >= 3.0, "{case} {name}: tag dot on base");
+                }
             }
         }
     }
@@ -294,30 +561,33 @@ mod tests {
     #[test]
     fn colored_tabs_keep_their_title_readable_and_the_active_one_stands_out() {
         for accent in PRESETS {
-            for dark in [false, true] {
-                let p = Palette::new(dark, accent);
+            for theme in Theme::ALL {
+                let p = Palette::new(theme, accent, false);
                 for (name, _) in TAGS {
                     let color = wayfold_core::fs::tags::color_index(name);
                     let (inactive, active) = (tab_bg(color, false, &p), tab_bg(color, true, &p));
                     for (tab, bg) in [("inactive", inactive), ("active", active)] {
                         let ratio = contrast(p.text, bg);
-                        assert!(ratio >= 4.5, "{accent:?} dark={dark} {name}: title on {tab} tab {ratio:.2}");
+                        assert!(ratio >= 4.5, "{accent:?} {theme:?} {name}: title on {tab} tab {ratio:.2}");
                     }
-                    assert_ne!(to_rgb(inactive), to_rgb(active), "{accent:?} dark={dark} {name}: active tab differs");
+                    assert_ne!(to_rgb(inactive), to_rgb(active), "{accent:?} {theme:?} {name}: active tab differs");
                 }
             }
         }
     }
 
     #[test]
-    fn git_badge_letters_stay_readable_in_both_modes() {
+    fn git_badges_stand_out_on_paper_in_every_theme() {
         let badges = [Badge::Modified, Badge::Added, Badge::Deleted, Badge::Renamed, Badge::Untracked, Badge::Conflict];
         for accent in PRESETS {
-            for dark in [false, true] {
-                let p = Palette::new(dark, accent);
+            for theme in Theme::ALL {
+                let p = Palette::new(theme, accent, false);
                 for badge in badges {
-                    let ratio = contrast(p.canvas, git_badge_color(badge, &p));
-                    assert!(ratio >= 4.5, "{accent:?} dark={dark} {badge:?}: letter on fill {ratio:.2}");
+                    let fill = git_badge_color(badge, &p);
+                    let ratio = contrast(fill, p.paper);
+                    assert!(ratio >= 3.0, "{accent:?} {theme:?} {badge:?}: badge on paper {ratio:.2}");
+                    let letter = contrast(p.canvas, fill);
+                    assert!(letter >= 4.5, "{accent:?} {theme:?} {badge:?}: letter on its fill {letter:.2}");
                 }
                 assert_eq!(git_badge_color(Badge::Renamed, &p), p.muted, "T366-D1: Renamed is no accent-coloured mark");
             }
@@ -325,19 +595,46 @@ mod tests {
     }
 
     #[test]
-    fn blue_keeps_todays_look() {
-        // (dark, accent, selection, hover) before RD-02.
-        for (dark, accent, selection, hover) in [(false, 0x2563c9, 0xcfe0fb, 0xe8eef8), (true, 0x78a9ff, 0x283e60, 0x263243)] {
-            let p = Palette::new(dark, Accent::Blue);
-            assert_eq!(p.accent, rgb(accent).into(), "dark={dark}");
-            for (role, now, before) in [("selection", p.selection, selection), ("hover", p.hover, hover)] {
-                let now = to_rgb(now);
-                let drift = [16, 8, 0].map(|s| (now >> s & 0xff).abs_diff(before >> s & 0xff));
-                assert!(drift.iter().all(|d| *d <= 12), "dark={dark} {role}: {now:06x} vs {before:06x}");
+    fn text_stays_readable_on_every_themes_surfaces() {
+        for theme in Theme::ALL {
+            let p = Palette::new(theme, Accent::Blue, false);
+            for (surface, bg) in [("base", p.canvas), ("paper", p.paper)] {
+                assert!(contrast(p.text, bg) >= 4.5, "{theme:?}: text on {surface}");
+                assert!(contrast(p.muted, bg) >= 4.5, "{theme:?}: muted on {surface}");
             }
-            // The text on primary buttons stays what it was: the canvas color.
-            assert_eq!(p.accent_fg, p.canvas, "dark={dark}");
         }
+    }
+
+    #[test]
+    fn increase_contrast_makes_glass_opaque_lines_stronger_and_muted_text_primary() {
+        for theme in Theme::ALL {
+            let (normal, strong) = (Palette::new(theme, Accent::Blue, false), Palette::new(theme, Accent::Blue, true));
+            assert_eq!(strong.glass, strong.paper, "{theme:?}: opaque glass");
+            assert!(normal.glass.a < 1., "{theme:?}: translucent glass without contrast");
+            assert_eq!(strong.muted, strong.text, "{theme:?}: secondary text in the primary color");
+            let line = |p: &Palette| contrast(p.paper.blend(p.line), p.paper);
+            assert!(line(&strong) > line(&normal), "{theme:?}: stronger separators");
+            assert_eq!(strong.line, strong.text.opacity(0.45), "{theme:?}: separators of text at 45 %");
+            assert_eq!(strong.accent, normal.accent, "{theme:?}: the accent stays");
+        }
+    }
+
+    #[test]
+    fn theme_default_is_the_themes_own_accent() {
+        let ink = Palette::new(Theme::Ink, Accent::ThemeDefault, false).accent;
+        assert_eq!(ink, rgb(0x90c7ff).into());
+        assert_ne!(Palette::new(Theme::Linen, Accent::ThemeDefault, false).accent, ink);
+    }
+
+    #[test]
+    fn readable_keeps_a_passing_color_and_darkens_a_failing_one_just_enough() {
+        assert_eq!(readable(0x2350d0, &[0xffffff], 4.5, false), 0x2350d0, "already readable");
+        let darker = readable(0xeac54b, &[0xffffff], 3.0, false);
+        let steps = (1..=100).find(|&step| color::blend(0x000000, 0xeac54b, f64::from(step) / 100.) == darker).expect("a mix");
+        assert!(color::contrast_ratio(darker, 0xffffff) >= 3.0);
+        let one_step_less = color::blend(0x000000, 0xeac54b, f64::from(steps - 1) / 100.);
+        assert!(color::contrast_ratio(one_step_less, 0xffffff) < 3.0, "no darker than needed");
+        assert!(color::contrast_ratio(readable(0x30344a, &[0x121924], 4.5, true), 0x121924) >= 4.5, "dark themes lighten");
     }
 
     #[test]

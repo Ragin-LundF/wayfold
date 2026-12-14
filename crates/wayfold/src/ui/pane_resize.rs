@@ -3,11 +3,13 @@
 //! clamps to the current window, so a smaller window or a bad saved value never hides the browser.
 //! Handles are mouse-only (no keyboard resizing); a double-click resets the default size.
 
-use crate::ui::theme::{MIN_LIST_W, NARROW_W, PREVIEW_W, QUEUE_H, SIDEBAR_W, STATUS_BAR_H, STRIP_W, TERMINAL_H, TOOLBAR_H};
+use crate::ui::theme::{MIN_LIST_W, NARROW_W, PREVIEW_W, QUEUE_H, STRIP_W, TERMINAL_H, default_sidebar_w, footer_h, title_bar_h};
 use crate::ui::workspace::{Prefs, Workspace};
 use gpui_kit::*;
 
 pub const SIDEBAR_MIN_W: f32 = 140.;
+/// The sidebar of a narrow window: room for favourites' names before they are cut (TH-17 M5).
+pub const NARROW_SIDEBAR_W: f32 = 168.;
 pub const SIDEBAR_MAX_W: f32 = 360.;
 /// A bottom pane keeps its header and a few rows.
 pub const BOTTOM_PANE_MIN_H: f32 = 120.;
@@ -87,9 +89,9 @@ fn clamp_soft(value: f32, min: f32, max: f32) -> f32 {
     value.max(min).min(max).max(0.)
 }
 
-/// Height between toolbar and status bar: browser plus bottom panes.
+/// Height between title bar and footer: browser plus bottom panes.
 fn main_height(viewport_h: f32) -> f32 {
-    viewport_h - TOOLBAR_H - STATUS_BAR_H
+    viewport_h - title_bar_h(viewport_h) - footer_h(viewport_h)
 }
 
 /// Each browser pane keeps `MIN_LIST_W`; an area too small for that splits evenly.
@@ -102,15 +104,16 @@ fn clamp_split_ratio(ratio: f32, area_w: f32) -> f32 {
 }
 
 impl Workspace {
-    /// Narrow windows keep the slim sidebar; it is not resizable there. A hidden sidebar takes no room.
+    /// Narrow windows keep the slim sidebar; it is not resizable there. A hidden sidebar takes no room. Until the
+    /// user drags a width, the sidebar follows the window (TH-C1).
     pub fn sidebar_width(&self, viewport_w: f32) -> f32 {
         if self.prefs.sidebar_hidden {
             return 0.;
         }
         if viewport_w <= NARROW_W {
-            return SIDEBAR_MIN_W;
+            return NARROW_SIDEBAR_W;
         }
-        self.prefs.sidebar_width.clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W)
+        self.prefs.sidebar_width.map_or_else(|| default_sidebar_w(viewport_w), |w| w.clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W))
     }
 
     /// Width of all browser panes together (narrow windows overlay the preview).
@@ -163,7 +166,7 @@ impl Workspace {
         let (vw, vh) = (viewport.width.to_f64() as f32, viewport.height.to_f64() as f32);
         match kind {
             PaneDrag::Preview => return self.resize_side_preview(size, vw, cx),
-            PaneDrag::Sidebar => self.update_prefs_soon(cx, |p| p.sidebar_width = size.clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W)),
+            PaneDrag::Sidebar => self.update_prefs_soon(cx, |p| p.sidebar_width = Some(size.clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W))),
             PaneDrag::Split => return self.resize_split(size, self.split_area_width(vw), cx),
             PaneDrag::Terminal => {
                 self.prefs.terminal_height = size;
@@ -187,8 +190,9 @@ impl Workspace {
 
     pub fn reset_pane_size(&mut self, kind: PaneDrag, cx: &mut Context<Self>) {
         let reset: fn(&mut Prefs) = match kind {
+            PaneDrag::Preview if self.mode == crate::app::settings_model::Mode::Frame => |p| p.frame_width = None,
             PaneDrag::Preview => |p| p.preview_width = PREVIEW_W,
-            PaneDrag::Sidebar => |p| p.sidebar_width = SIDEBAR_W,
+            PaneDrag::Sidebar => |p| p.sidebar_width = None,
             PaneDrag::Split => |p| p.split_ratio = DEFAULT_SPLIT_RATIO,
             PaneDrag::Terminal => |p| p.terminal_height = TERMINAL_H,
             PaneDrag::Queue => |p| p.queue_height = QUEUE_H,
