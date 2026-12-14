@@ -4,10 +4,10 @@
 use super::harness::{Env, open, settle};
 use super::terminal::{close_terminal, open_terminal};
 use crate::ui::browser::a11y_label;
-use crate::ui::chrome::{confirm_remove_favorite_title, label_remove_favorite};
-use crate::ui::clipboard::{ClipMode, FileClipboard};
+use crate::ui::browser::clipboard::{ClipMode, FileClipboard};
 use crate::ui::fileops::label_tag_chip;
 use crate::ui::settings::{LABEL_COPY, label_help_toggle, label_make, label_restore};
+use crate::ui::shell::chrome::{confirm_remove_favorite_title, label_remove_favorite};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{TestAppContext, px};
 use wayfold_core::fs::tags::{self, Tag};

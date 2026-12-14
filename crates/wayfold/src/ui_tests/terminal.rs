@@ -5,14 +5,14 @@
 //! type `cd x`).
 
 use super::harness::{Env, keys, open, settle, settle_until};
-use super::settings_tabs::saved_settings_match;
 use super::terminal_agent::{FakeAgent, has_label, tick, tick_until};
 use crate::app::settings_model::Settings;
 use crate::terminal_view::{
     FOLDER_SYNC_ABOUT, FOLDER_SYNC_NEW_SESSION, TerminalPanel, app_terminal_font, cell_width, register_bundled_fonts, shape_row,
     terminal_font, test_pty,
 };
-use crate::ui::workspace::Workspace;
+use crate::ui::shell::workspace::Workspace;
+use crate::ui_tests::settings::tabs::saved_settings_match;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};

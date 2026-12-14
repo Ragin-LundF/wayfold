@@ -4,14 +4,14 @@
 //! (`test_foreground`). No real agent ever runs. Spec 08 T6: the one-time jump to a new agent's folder.
 
 use super::harness::{Env, keys, settle, settle_until};
-use super::settings_tabs::saved_settings_match;
 use super::terminal::{FAILING_SHELL, close_terminal, open_terminal, open_terminal_with_shell};
 use crate::app::actions::GoBack;
 use crate::app::settings_model::Settings;
 use crate::terminal_view::{
     AGENT_JUMP_GRACE, AgentRow, FOLLOW_MODE_WHILE_AGENT, NOT_WHILE_AGENT, TerminalPanel, TerminalPanelEvent, test_foreground, test_pty,
 };
-use crate::ui::workspace::Workspace;
+use crate::ui::shell::workspace::Workspace;
+use crate::ui_tests::settings::tabs::saved_settings_match;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{Entity, Focusable as _, VisualTestContext};
 use std::cell::Cell;
@@ -494,8 +494,8 @@ fn t6_no_jump_while_the_user_searches(cx: &mut gpui_kit::TestAppContext) {
     std::fs::create_dir(&shop).unwrap();
     let (ws, panel, cx) = open_terminal(cx, &env, "Independent");
     ws.update(cx, |w, cx| {
-        w.search.scope = crate::ui::search::Scope::Recursive;
-        crate::ui::search::run_search(w, "a".into(), cx);
+        w.search.scope = crate::ui::browser::search::Scope::Recursive;
+        crate::ui::browser::search::run_search(w, "a".into(), cx);
     });
     settle_until(&ws, cx, "search finished", |cx| ws.read_with(cx, |w, _| !w.search.running));
     assert!(ws.read_with(cx, |w, _| w.search.active_for(w.tab().id)), "a search is shown");

@@ -1,11 +1,17 @@
 //! Spec 09 T5 and R7: the Settings dialog's "Default file manager" row. `NSFileViewer` is always a
 //! fake (R4): test builds cannot reach `platform::set_file_viewer`.
 
+mod background;
+mod saved_workspaces;
+pub(super) mod tabs;
+
+use super::harness;
+
 use super::harness::{Env, dialog_open, keys, open, settle};
 use crate::ui::settings::{
     HandlerIo, HandlerRow, SettingsTab, SettingsView, bundle_of, handler_row, label_tab, use_test_handler_io, viewer_name,
 };
-use crate::ui::workspace::{Prefs, Workspace};
+use crate::ui::shell::workspace::{Prefs, Workspace};
 use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{Entity, Modifiers, Role, TestAppContext, VisualTestContext};
 use std::cell::RefCell;

@@ -5,7 +5,7 @@
 //! `WAYFOLD_DEMO_OPEN=wayfold::OpenSettings,…` runs actions on the first window after start;
 //! `demo::SettingsOnAppearance` in that list makes Settings open on its Appearance tab.
 
-use crate::ui::network::DiscoverySource;
+use crate::ui::remote::network::DiscoverySource;
 use gpui_kit::{AnyWindowHandle, App};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use wayfold_core::fs::Mount;
-use wayfold_core::net::{NetworkServer, Protocol, ServerEvent, ServerList};
+use wayfold_core::remote::net::{NetworkServer, Protocol, ServerEvent, ServerList};
 use wayfold_core::{ops, platform};
 
 /// How long the startup actions wait for the first listing to show.

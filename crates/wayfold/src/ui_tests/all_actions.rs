@@ -3,7 +3,7 @@
 
 use super::harness::{Env, dialog_open, open, settle, settle_until};
 use crate::app::actions::FocusPath;
-use crate::ui::workspace::Workspace;
+use crate::ui::shell::workspace::Workspace;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{Action, Entity, TestAppContext, VisualTestContext};
 use std::ffi::OsString;
@@ -38,7 +38,7 @@ fn u29_every_bound_action_is_reachable_and_runs_without_a_panic(cx: &mut TestApp
 
     let (ws, cx) = open(cx, &env);
     // App-level handlers (New Window) live in `windows::init`, as in `main`.
-    cx.update(|_, cx| crate::ui::windows::init(cx));
+    cx.update(|_, cx| crate::ui::shell::windows::init(cx));
     let _shells = ShellGuard::new(ws.clone(), cx);
     let mut actions: Vec<Box<dyn Action>> = cx.update(|_, cx| {
         cx.key_bindings()
@@ -84,7 +84,7 @@ fn u29_every_bound_action_is_reachable_and_runs_without_a_panic(cx: &mut TestApp
         }
         // Bound only on a focused sidebar heading; Tags has a section before and after it.
         if name == "wayfold::MoveSectionUp" || name == "wayfold::MoveSectionDown" {
-            super::sidebar::focus_heading(cx, crate::app::settings_model::SidebarSection::Tags);
+            crate::ui_tests::shell::sidebar::focus_heading(cx, crate::app::settings_model::SidebarSection::Tags);
         }
         // `is_action_available` sees only the window's dispatch path, not app-level handlers.
         let app_level = APP_LEVEL.contains(&name);

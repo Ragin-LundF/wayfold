@@ -1,15 +1,22 @@
 //! File command handlers (F01–F05, P03, v0.3 tags, R01). Mutations run on worker pools;
 //! the UI only plans, confirms and shows outcomes.
 
+pub mod admin;
+pub mod batch_rename;
+pub mod fda;
+pub mod move_to;
+pub mod open_with;
+pub mod permissions;
+pub mod transfers;
+
 use crate::app::actions::*;
 use crate::app::settings_model::Settings;
 use crate::app::state::FileGroup;
-use crate::ui::agent_watch::undo_roots;
-use crate::ui::browser::icon;
-use crate::ui::clipboard::ClipMode;
-use crate::ui::dialog_chrome::{self, field, footer, primary_button};
-use crate::ui::theme::palette;
-use crate::ui::workspace::Workspace;
+use crate::ui::agent::watch::undo_roots;
+use crate::ui::browser::clipboard::ClipMode;
+use crate::ui::shell::dialog_chrome::{self, field, footer, primary_button};
+use crate::ui::shell::theme::palette;
+use crate::ui::shell::workspace::Workspace;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
@@ -157,23 +164,20 @@ pub fn segmented<T: Copy + PartialEq + 'static, L: Clone + Into<SharedString>>(
         let (seg_id, label, value) = (*seg_id, label.clone(), *value);
         let on_select = on_select.clone();
         let on = value == active;
-        // Every segment reserves the check slot (invisible when off), so labels don't shift on toggle.
-        let check = if on { icon("check") } else { icon("check").text_color(transparent_black()) };
+        // The accent fill alone marks the choice: no check glyph and no bolder text, so labels never shift (TH-17 N19).
         Button::new(seg_id)
             .small()
             .label(label)
             .selected(on)
             .disabled(disabled(value))
-            .icon(check)
-            // Button draws a border only for the default variant or `outline()`; the outline keeps the group's frame.
-            .when(on, |b| b.primary().font_weight(FontWeight::BOLD))
+            .when(on, |b| b.primary())
             .on_click(move |_, window, cx| on_select(&value, window, cx))
     }))
 }
 
 /// The other-pane confirm title, e.g. `Copy 3 items to “Backup”?`.
 pub(crate) fn other_pane_question(mode: TransferMode, sources: &[PathBuf], dest: &Path) -> String {
-    let verb = crate::ui::transfers::verb(mode);
+    let verb = crate::ui::fileops::transfers::verb(mode);
     format!("{verb} {} to “{}”?", transfer_subject(sources), folder_label(dest))
 }
 
@@ -187,7 +191,9 @@ pub(crate) fn transfer_subject(sources: &[PathBuf]) -> String {
 
 /// Whether an item failed or was skipped for lack of permission.
 fn any_denied(results: &[ops::ItemResult]) -> bool {
-    results.iter().any(|r| matches!(&r.outcome, ItemOutcome::Failed(e) | ItemOutcome::Skipped(e) if crate::ui::fda::denied(e, &r.path)))
+    results
+        .iter()
+        .any(|r| matches!(&r.outcome, ItemOutcome::Failed(e) | ItemOutcome::Skipped(e) if crate::ui::fileops::fda::denied(e, &r.path)))
 }
 
 /// "2 failed: a: why; b: why" for the items that failed or were skipped; `None` when all were done.
@@ -309,7 +315,7 @@ impl Workspace {
                 .confirm()
                 .title(title.clone())
                 .description(crate::demo::shown_path(&dest))
-                .ok_text(crate::ui::transfers::verb(mode))
+                .ok_text(crate::ui::fileops::transfers::verb(mode))
                 .on_ok(move |_, window, cx| {
                     workspace.update(cx, |w, cx| w.start_transfer(mode, sources.clone(), dest.clone(), window, cx)).ok();
                     true
@@ -360,7 +366,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.transfers.push(crate::ui::transfers::TransferView {
+        self.transfers.push(crate::ui::fileops::transfers::TransferView {
             id: handle.id.clone(),
             label,
             dest,
@@ -486,20 +492,20 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let failures = failures_text(&results);
-        let mut moved = undo.as_ref().map(crate::ui::search::renamed_pairs).unwrap_or_default();
+        let mut moved = undo.as_ref().map(crate::ui::browser::search::renamed_pairs).unwrap_or_default();
         if renames {
             moved.extend(results.iter().filter_map(|r| match &r.outcome {
                 ItemOutcome::Done(to) => Some((r.path.clone(), to.clone())),
                 _ => None,
             }));
         }
-        crate::ui::search::refresh_results(self, &moved, cx);
+        crate::ui::browser::search::refresh_results(self, &moved, cx);
         self.note_own_results(&results, undo.as_ref());
         if let Some(u) = undo {
             self.record_undo(u, cx);
         }
         self.status = Some(failures.unwrap_or_else(|| "Done".into()).into());
-        crate::ui::fda::offer_on_status(self, any_denied(&results), cx);
+        crate::ui::fileops::fda::offer_on_status(self, any_denied(&results), cx);
         self.load(refresh, cx);
         cx.notify();
     }
@@ -831,7 +837,7 @@ impl Workspace {
             let _ = tx.send_blocking((true, t));
         });
         let task = cx.spawn(async move |this, cx| {
-            let _guard = crate::ui::workspace::CancelGuard(cancel);
+            let _guard = crate::ui::shell::workspace::CancelGuard(cancel);
             while let Ok((done, t)) = rx.recv().await {
                 let key = dir.clone();
                 if this
@@ -899,7 +905,7 @@ impl Workspace {
                                     div()
                                         .size(px(11.))
                                         .rounded_full()
-                                        .bg(crate::ui::theme::tag_color(standard.color, &p).unwrap_or(p.muted)),
+                                        .bg(crate::ui::shell::theme::tag_color(standard.color, &p).unwrap_or(p.muted)),
                                 )
                                 .child(standard.name.clone()),
                         )
@@ -931,7 +937,7 @@ impl Workspace {
 
     fn connect_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = cx.entity().downgrade();
-        let view = cx.new(|cx| crate::ui::connect::ConnectView::new(workspace, window, cx));
+        let view = cx.new(|cx| crate::ui::remote::connect::ConnectView::new(workspace, window, cx));
         #[cfg(test)]
         {
             self.dialog_view = Some(AnyView::from(view.clone()).downgrade());
@@ -968,7 +974,7 @@ impl Workspace {
             return;
         }
         let workspace = cx.entity().downgrade();
-        let view = cx.new(|cx| crate::ui::batch_rename::BatchRenameView::new(paths, workspace, window, cx));
+        let view = cx.new(|cx| crate::ui::fileops::batch_rename::BatchRenameView::new(paths, workspace, window, cx));
         #[cfg(test)]
         {
             self.dialog_view = Some(AnyView::from(view.clone()).downgrade());

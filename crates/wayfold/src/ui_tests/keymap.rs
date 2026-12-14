@@ -4,7 +4,7 @@ use super::harness::{Env, dialog_open, keys, names, open, settle_until};
 use super::terminal::{close_terminal, open_terminal};
 use crate::app::actions::{NewFolder, SelectNext};
 use crate::app::keymap::KeymapProblems;
-use crate::ui::settings_tabs::keymap_notice;
+use crate::ui::settings::tabs::keymap_notice;
 use gpui_kit::{Action as _, Subscription, TestAppContext, VisualTestContext};
 use std::cell::RefCell;
 use std::rc::Rc;

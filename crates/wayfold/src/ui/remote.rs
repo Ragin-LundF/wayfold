@@ -7,12 +7,17 @@
 //! own name (T-389), which the badge, the sidebar and the tab show instead of its host; the real
 //! `user@host:port` stays in their tooltip, and the connect sheets always name the real host.
 
+pub mod connect;
+pub mod delete;
+pub mod network;
+pub mod sftp_connect;
+
 use crate::app::actions::*;
 use crate::ui::browser::{glyph_item, icon};
-use crate::ui::chrome::sidebar_item;
-use crate::ui::connect::{ServerStore, update_servers};
-use crate::ui::theme::{Palette, palette};
-use crate::ui::workspace::Workspace;
+use crate::ui::remote::connect::{ServerStore, update_servers};
+use crate::ui::shell::chrome::sidebar_item;
+use crate::ui::shell::theme::{Palette, palette};
+use crate::ui::shell::workspace::Workspace;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{Disableable as _, Sizable as _};
@@ -24,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use wayfold_core::fs::{is_virtual, split_virtual, unregister_remote, virtual_path};
-use wayfold_core::servers;
+use wayfold_core::remote::servers;
 use wayfold_core::sftp::client::CONNECTION_LOST;
 
 /// R9: a connection without a listing for this long is closed.
@@ -194,7 +199,7 @@ pub(crate) fn opened(id: &str, known: Known, by: EntityId, cx: &mut App) {
 
 /// Every main window but `except` lists its folders of connection `id` again.
 fn reload_windows(id: &str, except: Option<EntityId>, cx: &mut App) {
-    for ws in crate::ui::windows::main_workspaces(cx).into_iter().filter(|ws| Some(ws.entity_id()) != except) {
+    for ws in crate::ui::shell::windows::main_workspaces(cx).into_iter().filter(|ws| Some(ws.entity_id()) != except) {
         ws.update(cx, |w, cx| w.reload_remote(id, cx));
     }
 }
@@ -238,7 +243,7 @@ fn idle_timer(id: String, cx: &mut App) -> Task<()> {
 
 fn transfer_runs_on(id: &str, cx: &App) -> bool {
     let on_id = |p: &PathBuf| split_virtual(p).is_some_and(|(on, _)| on == id);
-    crate::ui::windows::main_workspaces(cx)
+    crate::ui::shell::windows::main_workspaces(cx)
         .iter()
         .any(|ws| ws.read(cx).transfers.iter().any(|t| !t.state.is_final() && t.sources.iter().chain([&t.dest]).any(on_id)))
 }

@@ -1,7 +1,7 @@
 //! Shared helpers for headless UI tests: isolated env, the real Workspace in a test window, waits.
 
 use crate::app::settings_model::{Settings, UiSize};
-use crate::ui::workspace::{Start, Workspace};
+use crate::ui::shell::workspace::{Start, Workspace};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
@@ -74,7 +74,7 @@ impl Drop for Env {
         wayfold_core::platform::use_test_eject(false);
         wayfold_core::platform::use_test_fda(false);
         wayfold_core::platform::admin::use_test_admin(false);
-        crate::ui::network::clear_test_discovery();
+        crate::ui::remote::network::clear_test_discovery();
     }
 }
 
@@ -114,9 +114,9 @@ pub fn start_with(cx: &mut TestAppContext, start: Start) -> (Entity<Workspace>, 
         gpui_kit::init(cx);
         // As `main` does at start; a second `open` in one test stands for the next start.
         let seed_saved = crate::app::settings_model::init(cx);
-        cx.set_global(crate::ui::connect::ServerStore(wayfold_core::servers::Servers::load()));
-        crate::ui::folder_history::init(cx);
-        crate::ui::shelf::init(cx);
+        cx.set_global(crate::ui::remote::connect::ServerStore(wayfold_core::remote::servers::Servers::load()));
+        crate::ui::browser::folder_history::init(cx);
+        crate::ui::stack::shelf::init(cx);
         crate::app::actions::bind_keys(cx);
         seed_saved
     });
@@ -216,7 +216,7 @@ pub fn right_click_row(ws: &Entity<Workspace>, cx: &mut VisualTestContext, name:
 pub fn set_ui_size(cx: &mut VisualTestContext, size: UiSize) {
     cx.update(|window, cx| {
         Settings::update(cx, |s| s.ui_size = size);
-        crate::ui::theme::apply(cx);
+        crate::ui::shell::theme::apply(cx);
         window.render_frame(cx);
     });
 }

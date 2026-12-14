@@ -1,23 +1,41 @@
 //! One browser pane: tab strip, breadcrumb, and list / icon / Miller-column views.
 //! All views are virtualized (`uniform_list`) so 100k-entry folders stay smooth.
 
+pub mod all_sizes;
+pub mod clipboard;
+pub mod entry_menu;
+pub mod expand_all;
+pub mod file_groups;
+pub mod file_visual;
+pub mod folder_history;
+pub mod folder_watch;
+pub mod git_status;
+pub mod icon_list;
+pub mod path_complete;
+pub mod pockets;
+pub mod recent_changes;
+pub mod search;
+pub mod select_pattern;
+pub mod selection_bar;
+pub mod thumbnails;
+
 use crate::app::actions::*;
-use crate::app::settings_model::Settings;
+use crate::app::settings_model::{Mode, Settings};
 use crate::app::state::*;
-use crate::ui::agent_marks::{AGENT_FILTER, AGENT_WORDS, AgentMarks, filter_chip};
-use crate::ui::chrome::{PaneCounts, status_info, tool_button};
-use crate::ui::entry_menu::{MenuItem, background_menu, entry_menu, show_in_enclosing_folder};
-use crate::ui::file_groups::{IconLine, group_heading, icon_lines};
-use crate::ui::file_visual::entry_visual;
+use crate::ui::agent::marks::{AGENT_FILTER, AGENT_WORDS, AgentMarks, filter_chip};
+use crate::ui::browser::entry_menu::{MenuItem, background_menu, entry_menu, show_in_enclosing_folder};
+use crate::ui::browser::file_groups::{IconLine, group_heading, icon_lines};
+use crate::ui::browser::file_visual::entry_visual;
+use crate::ui::browser::icon_list::{IconList, LineHeights, TabScroll};
+use crate::ui::browser::pockets::{pocket_line, pockets_per_line};
+use crate::ui::browser::recent_changes::{RECENT_WORDS, RecentMarks};
 use crate::ui::fileops::SizeState;
-use crate::ui::keyboard_menu::{anchor_path, forget_row, is_anchor, record_body, record_row};
-use crate::ui::pockets::{pocket_line, pockets_per_line};
-use crate::ui::recent_changes::{RECENT_WORDS, RecentMarks};
-use crate::ui::selection_bar;
-use crate::ui::settings_tabs::LABEL_FOLDER_GROUPS;
-use crate::ui::shortcuts::key_for;
-use crate::ui::theme::{self, HEADER_H, PANE_STATUS_H, PATH_ROW_H, Palette, TABSTRIP_H, palette};
-use crate::ui::workspace::{LIST_COLUMN_MAX_W, LIST_COLUMN_MIN_W, Workspace};
+use crate::ui::settings::tabs::LABEL_FOLDER_GROUPS;
+use crate::ui::shell::chrome::{PaneCounts, status_info, tool_button};
+use crate::ui::shell::keyboard_menu::{anchor_path, forget_row, is_anchor, record_body, record_row};
+use crate::ui::shell::shortcuts::key_for;
+use crate::ui::shell::theme::{self, HEADER_H, PANE_STATUS_H, PATH_ROW_H, Palette, TABSTRIP_H, palette};
+use crate::ui::shell::workspace::{LIST_COLUMN_MAX_W, LIST_COLUMN_MIN_W, Workspace};
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::base::TestTextExt as _;
 use gpui_kit::base::input::Escape;
@@ -30,6 +48,7 @@ use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _, Windo
 use gpui_kit::component::{Icon, Side, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use wayfold_core::fs::tags::Tag;
@@ -74,9 +93,9 @@ pub fn column_dirs(loc: &Path) -> Vec<PathBuf> {
 /// Drag payload for entries moved between panes / folders (F02 drag & drop).
 #[derive(Clone)]
 pub struct DraggedEntries {
-    pub paths: Vec<PathBuf>,
+    pub paths: std::rc::Rc<[PathBuf]>,
     /// Same order as `paths`: whether each is a folder (needed for native drags out).
-    pub dirs: Vec<bool>,
+    pub dirs: std::rc::Rc<[bool]>,
 }
 
 pub struct DragPreview {
@@ -114,10 +133,12 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+const TAG_DOT: f32 = 9.;
+
 pub fn tag_dots(e: &Entry, p: &Palette) -> impl IntoElement {
-    h_flex()
-        .gap(px(3.))
-        .children(e.tags.iter().filter_map(|t| theme::tag_color(t.color, p).map(|c| div().size(px(9.)).rounded_full().bg(c).flex_none())))
+    h_flex().gap(px(3.)).children(
+        e.tags.iter().filter_map(|t| theme::tag_color(t.color, p).map(|c| div().size(px(TAG_DOT)).rounded_full().bg(c).flex_none())),
+    )
 }
 
 /// Clipboard mark: icon + text, never color alone (F01).
@@ -158,7 +179,7 @@ fn git_words(badge: Option<Badge>) -> String {
     badge.map(|badge| format!(", Git {}", badge.label().to_lowercase())).unwrap_or_default()
 }
 
-pub use crate::ui::clipboard::ClipMode;
+use clipboard::ClipMode;
 
 /// T-240: a vertical bar that stays visible (the hint that more follows) while the content is longer
 /// than the view; `None` when turned off in Settings. Overlays its parent, which must be `relative()`.
@@ -189,13 +210,13 @@ pub fn render_pane(w: &Workspace, ix: usize, counts: &PaneCounts, window: &mut W
     if active {
         forget_row(w);
     }
-    crate::ui::overview::hand_back_focus(w, ix, window, cx);
+    crate::ui::tools::overview::hand_back_focus(w, ix, window, cx);
     let bar = selection_bar::render(w, ix, counts, window, cx);
     let room = selection_bar::room(w, bar.is_some());
 
     let body: AnyElement = match (listing, tab.view) {
-        _ if tab.overview => crate::ui::overview::render(w, ix, cx),
-        _ if w.search.active_for(tab.id) => crate::ui::search::render_results(w, ix, room, cx),
+        _ if tab.overview => crate::ui::tools::overview::render(w, ix, cx),
+        _ if w.search.active_for(tab.id) => crate::ui::browser::search::render_results(w, ix, room, window, cx),
         (Some(l), _) if l.error.is_some() => listing_error(&p, &tab.location, l.error.as_deref().unwrap_or(""), cx),
         (None, _) => status_message(&p, "Loading…", false),
         (_, ViewMode::List) => render_list(w, ix, room, window, cx).into_any_element(),
@@ -255,7 +276,7 @@ pub fn render_pane(w: &Workspace, ix: usize, counts: &PaneCounts, window: &mut W
                         .when(!tab.overview, |d| {
                             d.on_drop(cx.listener(move |w, d: &DraggedEntries, window, cx| {
                                 let dest = w.panes[ix].tab().location.clone();
-                                w.drop_paths(d.paths.clone(), dest, window, cx);
+                                w.drop_paths(d.paths.to_vec(), dest, window, cx);
                             }))
                             .on_drop(cx.listener(move |w, d: &ExternalPaths, window, cx| {
                                 let dest = w.panes[ix].tab().location.clone();
@@ -361,7 +382,7 @@ fn listing_error(p: &Palette, location: &Path, error: &str, cx: &mut Context<Wor
         return row;
     }
     let msg = format!("Cannot open folder: {error}");
-    if !crate::ui::fda::error_offers(error, location, cx) {
+    if !crate::ui::fileops::fda::error_offers(error, location, cx) {
         return status_message(p, &msg, true);
     }
     v_flex()
@@ -371,7 +392,7 @@ fn listing_error(p: &Palette, location: &Path, error: &str, cx: &mut Context<Wor
         .gap_3()
         .text_color(p.danger)
         .child(SharedString::from(msg))
-        .child(crate::ui::fda::grant_button("listing-fda"))
+        .child(crate::ui::fileops::fda::grant_button("listing-fda"))
         .into_any_element()
 }
 
@@ -518,7 +539,7 @@ fn filter_button(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> Butto
     tool_button(("filter", ix), "list-filter", "Filter files", &Search, cx).selected(filtered).toggled(filtered).on_click(cx.listener(
         move |w, _, window, cx| {
             w.activate_pane(ix, window, cx);
-            crate::ui::search::open_search_dialog(w, crate::ui::search::Scope::Filter, window, cx);
+            crate::ui::browser::search::open_search_dialog(w, crate::ui::browser::search::Scope::Filter, window, cx);
         },
     ))
 }
@@ -631,7 +652,7 @@ fn history_button(w: &Workspace, ix: usize, forward: bool, cx: &mut Context<Work
         w.go_in_history(forward, cx);
     }));
     if ix == w.active_pane {
-        crate::ui::shortcuts::with_key_badge(button, id, action, w, cx).into_any_element()
+        crate::ui::shell::shortcuts::with_key_badge(button, id, action, w, cx).into_any_element()
     } else {
         button.into_any_element()
     }
@@ -759,11 +780,16 @@ fn view_switcher(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> Butto
         ("view-icons", "Icons", "layout-grid", ViewMode::Icons, &ViewIcons),
         ("view-columns", "Columns", "columns-3", ViewMode::Columns, &ViewColumns),
     ];
+    let p = palette(cx);
     ButtonGroup::new(("view-switcher", ix)).children(options.into_iter().map(|(id, label, ico, mode, action)| {
-        tool_button((id, ix), ico, label, action, cx).selected(mode == view).on_click(cx.listener(move |w, _, window, cx| {
-            w.activate_pane(ix, window, cx);
-            w.set_view(mode, cx);
-        }))
+        let on = mode == view;
+        tool_button((id, ix), ico, label, action, cx)
+            .selected(on)
+            .when(on, |b| b.bg(p.text.opacity(theme::SEGMENT_FILL)).border_1().border_color(p.text.opacity(theme::SEGMENT_EDGE)))
+            .on_click(cx.listener(move |w, _, window, cx| {
+                w.activate_pane(ix, window, cx);
+                w.set_view(mode, cx);
+            }))
     }))
 }
 
@@ -908,6 +934,19 @@ fn select_background(w: &mut Workspace, ix: usize, window: &mut Window, cx: &mut
     cx.notify();
 }
 
+/// The room under the selection bar at a view's end (TH-17 N10): no row is drawn there, a click there reaches the view's
+/// background, and the wheel there scrolls the view's list.
+pub(crate) fn bar_room<H: ScrollbarHandle + Clone>(room: Pixels, scroll: &H) -> impl IntoElement + use<H> {
+    let scroll = scroll.clone();
+    div().flex_none().h(room).on_scroll(move |ev, window, _| {
+        let offset = scroll.offset();
+        let max = scroll.content_size().height - scroll.viewport_bounds().size.height;
+        let y = (offset.y + ev.delta.pixel_delta(window.line_height()).y).clamp(-max.max(px(0.)), px(0.));
+        scroll.set_offset(point(offset.x, y));
+        window.refresh();
+    })
+}
+
 pub(crate) const MENU_HEADER_MAX_CHARS: usize = 40;
 
 /// Keeps the start and the end of a long name (the extension stays visible), "…" in between.
@@ -976,15 +1015,32 @@ pub(crate) fn select_for_context(w: &mut Workspace, ix: usize, path: &Path, wind
     }
 }
 
-pub(crate) fn drag_source<E: StatefulInteractiveElement>(el: E, w: &Workspace, e: &Entry) -> E {
-    let (paths, dirs): (Vec<PathBuf>, Vec<bool>) = if w.tab().selection.contains(&e.path) {
-        let rows = w.rows();
-        w.tab().selected(&rows).into_iter().map(|e| (e.path.clone(), e.is_dir())).unzip()
+/// `selection` holds the selection's payload of the frame: every drawn selected row shares it, so a big selection
+/// costs one pass over the rows per frame, not one per drawn row (T-545). The selection is pane `ix`'s, which need not
+/// be the active pane.
+pub(crate) fn drag_source<E: StatefulInteractiveElement>(
+    el: E,
+    w: &Workspace,
+    ix: usize,
+    e: &Entry,
+    selection: &OnceCell<DraggedEntries>,
+) -> E {
+    let tab = w.panes[ix].tab();
+    let dragged = if tab.selection.contains(&e.path) {
+        selection
+            .get_or_init(|| {
+                let rows = w.rows_for(tab);
+                let (paths, dirs): (Vec<PathBuf>, Vec<bool>) =
+                    tab.selected(&rows).into_iter().map(|e| (e.path.clone(), e.is_dir())).unzip();
+                DraggedEntries { paths: paths.into(), dirs: dirs.into() }
+            })
+            .clone()
     } else {
-        (vec![e.path.clone()], vec![e.is_dir()])
+        DraggedEntries { paths: std::rc::Rc::from([e.path.clone()]), dirs: std::rc::Rc::from([e.is_dir()]) }
     };
-    let label: SharedString = if paths.len() == 1 { e.display_name().into() } else { format!("{} items", paths.len()).into() };
-    el.on_drag(DraggedEntries { paths, dirs }, move |_, _, _, cx| cx.new(|_| DragPreview { label: label.clone() })).external_drag_payload(
+    let label: SharedString =
+        if dragged.paths.len() == 1 { e.display_name().into() } else { format!("{} items", dragged.paths.len()).into() };
+    el.on_drag(dragged, move |_, _, _, cx| cx.new(|_| DragPreview { label: label.clone() })).external_drag_payload(
         // Other apps get local files only: a remote item exists only inside WayFold (NW-97).
         |d: &DraggedEntries, _, _| {
             (!d.paths.iter().any(|p| wfs::is_virtual(p)))
@@ -1002,17 +1058,70 @@ pub(crate) fn row_bg(sel: bool, tags: &[Tag], p: &Palette) -> Hsla {
     tags.iter().find_map(|t| theme::tag_color(t.color, p)).map_or(gpui_kit::transparent_black(), |c| c.opacity(TAG_TINT))
 }
 
-/// A file row's or tile's background (R8): the selection at 13 % accent with a 1 pt inset stroke, a 6 % text hover
-/// otherwise. The stroke is an overlay, so selecting never moves the content; `rounded` matches a `rounded_md` tile.
-pub(crate) fn row_look(row: Stateful<Div>, sel: bool, rounded: bool, tags: &[Tag], p: &Palette) -> Stateful<Div> {
-    row.relative()
-        .bg(row_bg(sel, tags, p))
-        .when(!sel, |d| d.hover(|s| s.bg(p.hover)))
-        .when(sel, |d| d.child(div().absolute().inset_0().when(rounded, |d| d.rounded_md()).border_1().border_color(p.selection_stroke)))
+/// Where a row's selection pill sits (TH-17 N4): a tile is wholly the pill; a list, column or search row gets a pill
+/// inset 6 pt from its sides, with the mode's corners.
+#[derive(Clone, Copy)]
+pub(crate) enum RowShape {
+    Tile,
+    Row(Mode),
 }
 
-/// Strength of the tag tint behind a row: visible in both themes, text contrast unchanged.
-const TAG_TINT: f32 = 0.18;
+impl RowShape {
+    /// (horizontal inset, vertical inset, corner radius) of the pill.
+    fn pill(self) -> (f32, f32, f32) {
+        match self {
+            Self::Tile => (0., 0., 6.),
+            Self::Row(Mode::Glide) => (6., 2., 8.),
+            Self::Row(Mode::Frame) => (6., 2., 6.),
+            Self::Row(Mode::Stack) => (6., 2., 4.),
+        }
+    }
+}
+
+/// Hover group of a file row, so its pill (a child) tints while the pointer is anywhere on the row.
+const ROW_GROUP: &str = "file-row";
+
+/// A file row's or tile's background (R8): a pill of the selection at 13 % accent with a 1 pt inset stroke, a 6 % text
+/// hover otherwise. The pill is the row's first child, under the content, so selecting never moves it. `ring` adds
+/// the 2 pt keyboard focus ring (accent at 70 %) on the pill's edge (TH-17 N5).
+pub(crate) fn row_look(row: Stateful<Div>, sel: bool, shape: RowShape, ring: bool, tags: &[Tag], p: &Palette) -> Stateful<Div> {
+    let (x, y, radius) = shape.pill();
+    let pill = div()
+        .absolute()
+        .left(px(x))
+        .right(px(x))
+        .top(px(y))
+        .bottom(px(y))
+        .rounded(px(radius))
+        .bg(row_bg(sel, tags, p))
+        .when(sel, |d| d.border_1().border_color(p.selection_stroke))
+        .when(!sel, |d| d.group_hover(ROW_GROUP, |s| s.bg(p.hover)));
+    // On the pill: a list clips its rows, so a ring outside would lose its edge on the first and last rows (TH-17 F4).
+    let ring = ring.then(|| {
+        div()
+            .debug_selector(|| "row-focus-ring".into())
+            .absolute()
+            .left(px(x))
+            .right(px(x))
+            .top(px(y))
+            .bottom(px(y))
+            .rounded(px(radius))
+            .border_2()
+            .border_color(p.focus.opacity(0.7))
+    });
+    row.relative().group(ROW_GROUP).child(pill).children(ring)
+}
+
+/// The row that wears the keyboard focus ring in pane `ix`: its cursor, while the list has focus and the last input
+/// came from the keyboard (focus-visible); a click or mouse move hides it.
+pub(crate) fn ring_path(w: &Workspace, ix: usize, window: &Window) -> Option<PathBuf> {
+    let shows = window.last_input_was_keyboard() && w.pane_focus[ix].is_focused(window);
+    shows.then(|| w.panes[ix].tab().cursor.clone()).flatten()
+}
+
+/// Strength of the tag tint behind an unselected row: a hint beside the dots, never mistaken for the selection
+/// (TH-17 N7).
+pub(crate) const TAG_TINT: f32 = 0.08;
 
 const COLUMNS: [&str; 3] = ["Size", "Kind", "Modified"];
 
@@ -1151,9 +1260,11 @@ fn render_list(w: &Workspace, ix: usize, room: Pixels, window: &Window, cx: &mut
             let cols = w.prefs.list_columns;
             let gutter = bar_gutter(cx);
             let anchor = anchor_path(w, ix);
+            let ring = ring_path(w, ix, window);
             let recent = RecentMarks::current(cx);
             let agent = AgentMarks::of(w, &tab.location);
             let row_h = theme::file_row_h(cx.global::<Settings>());
+            let selection_drag = OnceCell::new();
             let item_element = |item: &DisplayItem, cx: &mut Context<Workspace>| -> AnyElement {
                 let tree_row = match item {
                     DisplayItem::Header(kind) => {
@@ -1198,7 +1309,7 @@ fn render_list(w: &Workspace, ix: usize, room: Pixels, window: &Window, cx: &mut
                     .when(cut, |d| d.opacity(0.5))
                     .border_b_1()
                     .border_color(p.line.opacity(0.4));
-                let row = row_look(row, sel, false, &e.tags, &p)
+                let row = row_look(row, sel, RowShape::Row(w.mode), ring.as_ref() == Some(&e.path), &e.tags, &p)
                     .child(
                         h_flex()
                             .w(px(name_w + 5.))
@@ -1258,7 +1369,7 @@ fn render_list(w: &Workspace, ix: usize, room: Pixels, window: &Window, cx: &mut
                     .when(is_anchor(&anchor, &e.path), |d| d.on_prepaint(record_row(w, ix, &e.path)))
                     .on_click(cx.listener(move |w, ev, window, cx| click_entry(w, ix, &path, ev, window, cx)))
                     .on_mouse_down(MouseButton::Right, cx.listener(move |w, _, window, cx| select_for_context(w, ix, &path2, window, cx)));
-                let row = drag_source(row, w, e);
+                let row = drag_source(row, w, ix, e, &selection_drag);
                 let row = drop_target(row, e, ix, cx);
                 entry_context_menu(row, ws.clone()).into_any_element()
             };
@@ -1273,21 +1384,28 @@ fn render_list(w: &Workspace, ix: usize, room: Pixels, window: &Window, cx: &mut
                 .map(|line| match line {
                     IconLine::Group(group, n) => group_heading(ix, *group, *n, &tab, px(row_h), &p, cx),
                     IconLine::Row(i) => item_element(&DisplayItem::Row(*i), cx),
-                    IconLine::Tiles(pockets) => pocket_line(w, ix, &tab, &rows[pockets.clone()], row_h, window, cx),
+                    IconLine::Tiles(pockets) => {
+                        pocket_line(w, ix, &tab, &rows[pockets.clone()], row_h, &selection_drag, &anchor, window, cx)
+                    }
                 })
                 .collect::<Vec<_>>()
         }),
     )
     .track_scroll(&scroll)
-    .size_full()
-    .pb(room);
+    .size_full();
 
-    let view = v_flex().id(("list-background", ix)).size_full().child(header).child(if count == 0 {
-        empty_folder(&p).into_any_element()
-    } else {
-        let bar = scrollbar(&scroll, format!("list-{ix}").into(), cx);
-        div().relative().flex_1().min_h_0().child(list).children(bar).into_any_element()
-    });
+    let view = v_flex()
+        .id(("list-background", ix))
+        .size_full()
+        .child(header)
+        .child(if count == 0 {
+            empty_folder(&p).into_any_element()
+        } else {
+            let bar = scrollbar(&scroll, format!("list-{ix}").into(), cx);
+            let rows = div().debug_selector(move || format!("list-view-{ix}")).relative().flex_1().min_h_0();
+            rows.child(list).children(bar).into_any_element()
+        })
+        .child(bar_room(room, &scroll));
     background_context_menu(view, ix, cx)
 }
 
@@ -1469,7 +1587,7 @@ pub(crate) fn drop_target<E: InteractiveElement>(el: E, e: &Entry, _ix: usize, c
     el.drag_over::<DraggedEntries>(move |s, _, _, _| s.bg(p.selection))
         .on_drop(cx.listener(move |w, d: &DraggedEntries, window, cx| {
             cx.stop_propagation();
-            w.drop_paths(d.paths.clone(), dest.clone(), window, cx);
+            w.drop_paths(d.paths.to_vec(), dest.clone(), window, cx);
         }))
         .on_drop(cx.listener(move |w, d: &ExternalPaths, window, cx| {
             cx.stop_propagation();
@@ -1556,10 +1674,17 @@ pub fn size_text(w: &Workspace, e: &Entry) -> SharedString {
 }
 
 const TILE_W: f32 = 108.;
-/// Fits a two-line name and the tag/clipboard row at the Large text size (R18, RD-23: about 119 pt).
-const TILE_H: f32 = 122.;
-/// Height of one row of icon tiles, gap included.
-pub const ICON_ROW_H: f32 = TILE_H + 8.;
+/// Room between two lines of tiles.
+const TILE_LINE_GAP: f32 = 8.;
+
+/// Height of a line of tiles (T-544): the icon, a two-line name and the tag dots, inside the tile's padding (`p_2`,
+/// `gap_1`), plus the room between lines. Only a clipboard mark, a text line high, makes a line taller.
+fn tile_line_h(window: &Window) -> Pixels {
+    let rem = window.rem_size();
+    let font_size = rems(0.75).to_pixels(rem);
+    let text_line = window.pixel_snap(window.text_style().line_height.to_pixels(font_size.into(), rem));
+    rem * 1.5 + px(36.) + text_line * 2. + px(TAG_DOT) + px(TILE_LINE_GAP)
+}
 
 fn render_icons(w: &Workspace, ix: usize, room: Pixels, window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
     let p = palette(cx);
@@ -1568,111 +1693,130 @@ fn render_icons(w: &Workspace, ix: usize, room: Pixels, window: &mut Window, cx:
     let pane_w = (surface_width(w, ix, window) - 24. - gutter).max(TILE_W);
     let per_row = ((pane_w / (TILE_W + 8.)) as usize).max(1);
     w.set_icons_per_line(tab, per_row);
-    let row_count = icon_lines(&w.display_for(tab).1, per_row).len();
-    let body = if row_count == 0 {
+    let (rows, items) = w.display_for(tab);
+    let lines = std::rc::Rc::new(icon_lines(&items, per_row));
+    let shown = shown_entry_indices(w, tab, &rows);
+    let Some(list) = w.icon_lists.get(&tab.id).cloned() else { return div().into_any_element() };
+    let heights = LineHeights { heading: px(theme::icon_heading_h(cx.global::<Settings>())), tiles: tile_line_h(window) };
+    let cursor_line = || {
+        let cursor = tab.cursor.as_ref()?;
+        let row = rows.iter().position(|r| &r.entry.path == cursor)?;
+        lines.iter().position(|l| l.shows(row))
+    };
+    list.prepare(&lines, per_row, heights, cursor_line);
+    let body = if lines.is_empty() {
         empty_folder(&p).into_any_element()
     } else {
-        let scroll = w.scroll.get(&tab.id).cloned().unwrap_or_default();
-        let bar = scrollbar(&scroll, format!("icons-{ix}").into(), cx);
-        let rows = icon_rows(tab.id, &scroll, row_count, per_row, ix, cx).pb(room);
-        div().relative().size_full().child(rows).children(bar).into_any_element()
+        let bar = scrollbar(list.state(), format!("icons-{ix}").into(), cx);
+        let rows = icon_rows(&list, IconRows { lines, shown, anchor: anchor_path(w, ix) }, heights, ix, cx);
+        div().relative().flex_1().min_h_0().child(rows).children(bar).into_any_element()
     };
-    background_context_menu(v_flex().id(("icons-background", ix)).size_full().child(body), ix, cx)
+    background_context_menu(v_flex().id(("icons-background", ix)).size_full().child(body).child(bar_room(room, list.state())), ix, cx)
+        .into_any_element()
 }
 
-fn icon_rows(
-    tab_id: TabId,
-    scroll: &UniformListScrollHandle,
-    row_count: usize,
-    per_row: usize,
-    ix: usize,
-    cx: &mut Context<Workspace>,
-) -> UniformList {
-    uniform_list(
-        ("icons", tab_id.0),
-        row_count,
-        cx.processor(move |w: &mut Workspace, range: std::ops::Range<usize>, _window, cx| {
+/// The icon view lists only the tab's own folder (no tree, no search results), so each shown row is an entry of
+/// its listing; indices keep the rows past the borrow of the Workspace that collected them.
+fn shown_entry_indices(w: &Workspace, tab: &Tab, rows: &[TreeRow]) -> std::rc::Rc<[usize]> {
+    let Some(listing) = w.cache.get(&tab.location) else { return std::rc::Rc::from([]) };
+    rows.iter().filter_map(|row| listing.entries.element_offset(row.entry)).collect()
+}
+
+/// What the icon view collects once per draw (each a pass over the rows), not for each drawn line.
+struct IconRows {
+    lines: std::rc::Rc<Vec<IconLine>>,
+    /// The shown rows as indices into the folder's listing.
+    shown: std::rc::Rc<[usize]>,
+    anchor: Option<PathBuf>,
+}
+
+/// The list asks for each drawn line on its own.
+fn icon_rows(icon_list: &std::rc::Rc<IconList>, rows: IconRows, heights: LineHeights, ix: usize, cx: &mut Context<Workspace>) -> List {
+    let IconRows { lines, shown, anchor } = rows;
+    let ws = cx.entity();
+    let icon_list = icon_list.clone();
+    // The list asks for each line on its own, so the lines of this frame share the selection's payload.
+    let selection_drag = OnceCell::new();
+    list(icon_list.state().clone(), move |r, window, cx| {
+        ws.update(cx, |w, cx| {
+            let w = &*w;
             let p = palette(cx);
-            let tab = w.panes[ix].tab().clone();
-            let (rows, items) = w.display_for(&tab);
-            let lines = icon_lines(&items, per_row);
+            let tab = w.panes[ix].tab();
+            let tiles = match lines.get(r) {
+                None => return div().into_any_element(),
+                Some(IconLine::Group(group, count)) => return group_heading(ix, *group, *count, tab, heights.heading, &p, cx),
+                Some(IconLine::Tiles(tiles)) => &shown[tiles.clone()],
+                Some(IconLine::Row(i)) => &shown[*i..=*i],
+            };
+            let Some(listing) = w.cache.get(&tab.location) else { return div().into_any_element() };
             let gutter = bar_gutter(cx);
-            let anchor = anchor_path(w, ix);
+            let ring = ring_path(w, ix, window);
             let recent = RecentMarks::current(cx);
             let agent = AgentMarks::of(w, &tab.location);
-            // shortcut: a heading line is as tall as a tile line (uniform_list); a compact heading needs a variable-height list.
-            lines[range.start.min(lines.len())..range.end.min(lines.len())]
-                .iter()
-                .enumerate()
-                .map(|(n, line)| {
-                    let r = range.start + n;
-                    let tiles = match line {
-                        IconLine::Group(group, count) => return group_heading(ix, *group, *count, &tab, px(ICON_ROW_H), &p, cx),
-                        IconLine::Tiles(tiles) => &rows[tiles.clone()],
-                        IconLine::Row(i) => &rows[*i..=*i],
-                    };
-                    h_flex()
-                        .id(("icon-row", r))
-                        .h(px(ICON_ROW_H))
-                        .px_3()
-                        .pr(px(12.) + gutter)
-                        .gap_2()
-                        .children(tiles.iter().map(|row| {
-                            let e = row.entry;
-                            let sel = tab.selection.contains(&e.path);
-                            let cut = w.clip_mode_for(&e.path) == Some(ClipMode::Cut);
-                            let path = e.path.clone();
-                            let path2 = e.path.clone();
-                            let mark = recent.filter(|r| r.marks(e));
-                            let agent_mark = agent.as_ref().and_then(|a| a.marker(e, &p));
-                            let tile = v_flex()
-                                .id(SharedString::from(e.path.to_string_lossy().into_owned()))
-                                .debug_selector(|| format!("icon-tile-{}", e.name.to_string_lossy()))
-                                .role(Role::ListItem)
-                                .aria_label(a11y_label(w, e, w.git_status.badge(&e.path), mark.is_some(), agent_mark.is_some()))
-                                .aria_selected(sel)
-                                .w(px(TILE_W))
-                                .h(px(TILE_H))
-                                .p_2()
+            h_flex()
+                .id(("icon-row", r))
+                .items_stretch()
+                .min_h(heights.tiles)
+                .py(px(TILE_LINE_GAP / 2.))
+                .px_3()
+                .pr(px(12.) + gutter)
+                .gap_2()
+                .children(tiles.iter().filter_map(|&i| listing.entries.get(i)).map(|e| {
+                    let sel = tab.selection.contains(&e.path);
+                    if tab.cursor.as_ref() == Some(&e.path) {
+                        icon_list.cursor_drawn_in(r);
+                    }
+                    let cut = w.clip_mode_for(&e.path) == Some(ClipMode::Cut);
+                    let path = e.path.clone();
+                    let path2 = e.path.clone();
+                    let mark = recent.filter(|r| r.marks(e));
+                    let agent_mark = agent.as_ref().and_then(|a| a.marker(e, &p));
+                    let tile = v_flex()
+                        .id(SharedString::from(e.path.to_string_lossy().into_owned()))
+                        .debug_selector(|| format!("icon-tile-{}", e.name.to_string_lossy()))
+                        .role(Role::ListItem)
+                        .aria_label(a11y_label(w, e, w.git_status.badge(&e.path), mark.is_some(), agent_mark.is_some()))
+                        .aria_selected(sel)
+                        .w(px(TILE_W))
+                        .p_2()
+                        .gap_1()
+                        .items_center()
+                        .rounded_md()
+                        .when(cut, |d| d.opacity(0.5));
+                    let tile = row_look(tile, sel, RowShape::Tile, ring.as_ref() == Some(&e.path), &e.tags, &p)
+                        .child(entry_visual(e, 36., w.thumbnail(e, cx), &p))
+                        .child(
+                            div()
+                                .debug_selector(|| format!("icon-name-{}", e.name.to_string_lossy()))
+                                .when(sel, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                .w_full()
+                                .text_xs()
+                                .text_center()
+                                .line_clamp(2)
+                                .text_ellipsis()
+                                .child(shown_name(w, e)),
+                        )
+                        .child(
+                            h_flex()
+                                .debug_selector(|| format!("icon-marks-{}", e.name.to_string_lossy()))
                                 .gap_1()
-                                .items_center()
-                                .rounded_md()
-                                .when(cut, |d| d.opacity(0.5));
-                            let tile = row_look(tile, sel, true, &e.tags, &p)
-                                .child(entry_visual(e, 36., w.thumbnail(e, cx), &p))
-                                .child(
-                                    div()
-                                        .debug_selector(|| format!("icon-name-{}", e.name.to_string_lossy()))
-                                        .when(sel, |d| d.font_weight(FontWeight::SEMIBOLD))
-                                        .text_xs()
-                                        .text_center()
-                                        .line_clamp(2)
-                                        .child(shown_name(w, e)),
-                                )
-                                .child(
-                                    h_flex()
-                                        .debug_selector(|| format!("icon-marks-{}", e.name.to_string_lossy()))
-                                        .gap_1()
-                                        .children(mark.filter(|_| agent_mark.is_none()).map(|r| r.mark(&e.path, &p)))
-                                        .children(agent_mark)
-                                        .child(tag_dots(e, &p))
-                                        .children(clip_mark(w, e, &p)),
-                                )
-                                .when(is_anchor(&anchor, &e.path), |d| d.on_prepaint(record_row(w, ix, &e.path)))
-                                .on_click(cx.listener(move |w, ev, window, cx| click_entry(w, ix, &path, ev, window, cx)))
-                                .on_mouse_down(
-                                    MouseButton::Right,
-                                    cx.listener(move |w, _, window, cx| select_for_context(w, ix, &path2, window, cx)),
-                                );
-                            let tile = drag_source(tile, w, e);
-                            entry_context_menu(drop_target(tile, e, ix, cx), cx.entity().downgrade())
-                        }))
-                        .into_any_element()
-                })
-                .collect::<Vec<_>>()
-        }),
-    )
-    .track_scroll(scroll)
+                                .children(mark.filter(|_| agent_mark.is_none()).map(|r| r.mark(&e.path, &p)))
+                                .children(agent_mark)
+                                .child(tag_dots(e, &p))
+                                .children(clip_mark(w, e, &p)),
+                        )
+                        .when(is_anchor(&anchor, &e.path), |d| d.on_prepaint(record_row(w, ix, &e.path)))
+                        .on_click(cx.listener(move |w, ev, window, cx| click_entry(w, ix, &path, ev, window, cx)))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |w, _, window, cx| select_for_context(w, ix, &path2, window, cx)),
+                        );
+                    let tile = drag_source(tile, w, ix, e, &selection_drag);
+                    entry_context_menu(drop_target(tile, e, ix, cx), cx.entity().downgrade())
+                }))
+                .into_any_element()
+        })
+    })
     .size_full()
 }
 
@@ -1721,19 +1865,23 @@ fn render_columns(w: &Workspace, ix: usize, room: Pixels, window: &mut Window, c
             if shown.is_none_or(|(shown, _)| shown != dir) {
                 scroll.0.borrow().base_handle.set_offset(Point::default());
             }
-            w.reveal_pending_cursor(tab, &scroll);
+            w.reveal_pending_cursor(tab, &TabScroll::Uniform(scroll.clone()));
         }
-        let column = div().relative().flex_1().min_w(px(160.)).h_full().when(k + 1 < n, |d| d.border_r_1().border_color(p.line));
+        let column = v_flex().flex_1().min_w(px(160.)).h_full().when(k + 1 < n, |d| d.border_r_1().border_color(p.line));
         let bar = scrollbar(&scroll, format!("col-{ix}-{k}").into(), cx);
-        column
+        let rows = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
             .child(
                 uniform_list(
                     list_id,
                     count,
-                    cx.processor(move |w: &mut Workspace, range: std::ops::Range<usize>, _window, cx| {
+                    cx.processor(move |w: &mut Workspace, range: std::ops::Range<usize>, window, cx| {
                         let p = palette(cx);
                         let gutter = bar_gutter(cx);
                         let anchor = if is_current { anchor_path(w, ix) } else { None };
+                        let ring = if is_current { ring_path(w, ix, window) } else { None };
                         let recent = RecentMarks::current(cx);
                         let agent = AgentMarks::of(w, &dir_for_list);
                         let row_h = theme::file_row_h(cx.global::<Settings>());
@@ -1764,7 +1912,7 @@ fn render_columns(w: &Workspace, ix: usize, room: Pixels, window: &mut Window, c
                                     .pr(px(8.) + gutter)
                                     .gap_2()
                                     .text_sm();
-                                row_look(row, sel, false, &e.tags, &p)
+                                row_look(row, sel, RowShape::Row(w.mode), ring.as_ref() == Some(&e.path), &e.tags, &p)
                                     .child(entry_visual(e, theme::file_visual_size(row_h), w.thumbnail(e, cx), &p))
                                     .child(
                                         div()
@@ -1808,10 +1956,10 @@ fn render_columns(w: &Workspace, ix: usize, room: Pixels, window: &mut Window, c
                     }),
                 )
                 .track_scroll(&scroll)
-                .size_full()
-                .pb(room),
+                .size_full(),
             )
-            .children(bar)
+            .children(bar);
+        column.child(rows).child(bar_room(room, &scroll))
     }));
     background_context_menu(columns, ix, cx)
 }
@@ -1821,11 +1969,13 @@ impl Workspace {
         for p in &self.panes {
             for t in &p.tabs {
                 self.scroll.entry(t.id).or_default();
+                self.icon_lists.entry(t.id).or_insert_with(IconList::new);
             }
         }
         self.scroll_follow_locations();
         let live: std::collections::HashSet<TabId> = self.panes.iter().flat_map(|p| p.tabs.iter().map(|t| t.id)).collect();
         self.scroll.retain(|id, _| live.contains(id));
+        self.icon_lists.retain(|id, _| live.contains(id));
         self.scroll_shown.retain(|id, _| live.contains(id));
         self.scroll_reveal.get_mut().retain(|id, _| live.contains(id));
         self.column_scroll.borrow_mut().retain(|id, _| live.contains(id));
@@ -1845,9 +1995,14 @@ impl Workspace {
             if let Some(handle) = self.scroll.get(&t.id) {
                 handle.0.borrow().base_handle.set_offset(Point::default());
             }
+            if let Some(list) = self.icon_lists.get(&t.id) {
+                list.scroll_to_line(0, ScrollStrategy::Top);
+            }
         }
         for t in self.panes.iter().flat_map(|p| &p.tabs).filter(|t| t.view != ViewMode::Columns) {
-            self.reveal_pending_cursor(t, &self.scroll[&t.id]);
+            if let Some(handle) = self.cursor_scroll(t) {
+                self.reveal_pending_cursor(t, &handle);
+            }
         }
     }
 }

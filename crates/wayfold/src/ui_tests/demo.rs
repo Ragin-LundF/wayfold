@@ -4,14 +4,14 @@
 
 use super::harness::{Env, dialog_open, keys, open, settle, settle_until, start};
 use crate::demo;
-use crate::ui::network::use_test_discovery;
+use crate::ui::remote::network::use_test_discovery;
 use gpui_kit::base::test_support::{snapshots, texts};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Modifiers, SharedString, TestAppContext, VisualTestContext};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use wayfold_core::net::{Protocol, ServerEvent, ServerList};
+use wayfold_core::remote::net::{Protocol, ServerEvent, ServerList};
 
 /// Ends the demo even when the test fails, so later tests see the real seams again.
 struct DemoGuard;

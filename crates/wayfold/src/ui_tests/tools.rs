@@ -1,10 +1,17 @@
 //! Tools dialogs: shared segmented mode control (T-210) and aligned result tables (T-207).
 
-use super::duplicates::click;
+mod checksum;
+pub(super) mod disk_usage_inline;
+pub(super) mod duplicates;
+mod overview;
+
+use super::harness;
+
 use super::harness::{Env, dialog_open, menu_item, open, redraws_over_frames, settle, settle_until};
-use crate::ui::tools_compare::CompareView;
-use crate::ui::tools_diskusage::DiskUsageView;
-use crate::ui::workspace::Workspace;
+use crate::ui::shell::workspace::Workspace;
+use crate::ui::tools::compare::CompareView;
+use crate::ui::tools::diskusage::DiskUsageView;
+use duplicates::click;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
 use gpui_kit::{
@@ -14,8 +21,8 @@ use gpui_kit::{
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 use wayfold_core::archive::{self, ArchiveFormat};
-use wayfold_core::compare::{CompareMode, DiffStatus, Direction};
 use wayfold_core::pool::CancelToken;
+use wayfold_core::tools::compare::{CompareMode, DiffStatus, Direction};
 
 /// A name long enough to overflow the flexible column at any dialog width.
 const LONG_NAME: &str = "a-very-long-file-name-that-would-push-the-other-columns-out-of-line-if-it-could.txt";
@@ -259,7 +266,7 @@ fn disk_usage_deletes_a_row_on_a_volume_without_a_trash(cx: &mut TestAppContext)
     du_row_menu(&ws, &view, cx, "a.txt", "Move to Trash");
     settle_until(&ws, cx, "the delete dialog", |cx| cx.update(|window, _| window.try_find("delete-confirm").is_some()));
     assert!(env.work().join("a.txt").exists(), "nothing goes before the confirmation");
-    super::trash::confirm_delete(&ws, cx);
+    crate::ui_tests::fileops::trash::confirm_delete(&ws, cx);
     settle_until(&ws, cx, "row removed", |cx| view.read_with(cx, |v, _| v.child_index("a.txt").is_none()));
 
     assert!(!env.work().join("a.txt").exists());
@@ -536,7 +543,7 @@ fn t463_extract_opened_by_double_click_or_menu_closes_on_success(cx: &mut TestAp
         }
     };
 
-    super::enter_scroll::double_click_row(&ws, cx, "photos.zip");
+    crate::ui_tests::browser::enter_scroll::double_click_row(&ws, cx, "photos.zip");
     assert!(dialog_open(cx), "a double-click on an archive opens the Extract dialog");
     // A real Button press never takes focus (gpui-component prevents it), so `click` matches the app here.
     click(&ws, cx, "arc-extract");

@@ -46,7 +46,7 @@ Full details per version are in [CHANGELOG.md](CHANGELOG.md).
 
 ![Split view with terminal, Ink theme](docs/screenshots/split-terminal.png)
 
-- **Browse:** icon, list and column views; sort, group, per-folder view settings; breadcrumb and path field with completion; favorites, recents, volumes and tags in the sidebar; your session comes back after a restart.
+- **Browse:** icon, list and column views; sort, Folders and Files groups, group by kind, per-folder view settings; thumbnails for images and documents; breadcrumb and path field with completion; favorites, recents, volumes and tags in the sidebar; your session comes back after a restart.
 - **Tabs, panes, windows:** tabs, two side-by-side panes, several windows.
 - **File operations:** copy, cut, paste and drag and drop; rename, duplicate, alias, trash; undo, also for copies and moves between disks; background transfers with pause, cancel, retry and a conflict dialog; folder size in Get Info; "Retry as administrator" for protected folders; checksums (SHA-256, SHA-1, MD5, BLAKE3) and a permissions editor with preview and undo.
 - **Batch rename:** replace, prefix or suffix, sequence, case, regular expressions, with a before/after preview and clash check.
@@ -63,7 +63,7 @@ Full details per version are in [CHANGELOG.md](CHANGELOG.md).
 - **Tags:** read and write Finder tags, filter by tag from the sidebar.
 - **Archives:** create ZIP, TAR, TAR.GZ and TAR.ZST; extract those plus 7z and RAR.
 - **Compare folders:** Quick (size and date, reading only files whose date differs) or Exact (reads every same-size pair), with a reviewed copy plan for one-way or two-way sync. Existing files stay in place, and differing versions can be saved as separate copies.
-- **Disk usage:** treemap and largest-items list with drill-down, and a duplicate finder (you choose which copy to keep; extras go to the Trash).
+- **Disk usage:** shown in the window for a folder or the whole disk: tiles and largest-items list with drill-down, and a duplicate finder (you choose which copy to keep; extras go to the Trash).
 - **Terminal:** a real shell in the window (F4), several sessions, optional folder sync in both directions, an SSH session for a connected server, and marks for files an agent such as Claude Code changed in its folder.
 - **Git:** status letters on files and folders (M, A, D, R, ?, !) and the branch in the pane footer. Needs Git from Homebrew or the Command Line Tools for the letters.
 - **Network:** Bonjour discovery, Connect to Server (SMB, NFS, AFP, FTP, WebDAV through macOS), saved servers, eject.
@@ -72,13 +72,13 @@ Full details per version are in [CHANGELOG.md](CHANGELOG.md).
 ![Network servers and shares in the sidebar](docs/screenshots/network.png)
 
 - **Keyboard first:** command palette (⌘K), full menu bar, keyboard selection, VoiceOver labels. New users get a Welcome sheet (Help › Welcome… opens it again).
-- **Settings:** start folder, default file viewer ("Show in Finder" from other apps opens WayFold), six themes (Glacier, Linen and Jade light; Ink, Dusk and Graphite dark) with optional background artwork, highlight color, text and terminal font size, size units, archive options.
+- **Settings:** start folder, default file viewer ("Show in Finder" from other apps opens WayFold), six themes (Glacier, Linen and Jade light; Ink, Dusk and Graphite dark) with optional background artwork or your own picture, highlight color, Increase contrast, compact rows, text and terminal font size, size units, archive options.
 
 ![Settings on the Appearance tab with the theme swatches](docs/screenshots/settings.png)
 
 ## Comparison
 
-How WayFold compares with other Mac file managers. Facts come from the vendors' public pages, checked on 2026-11-28 (sources below). Pages change, so check the vendor before you buy. "?" means I could not confirm it from an official page. This is WayFold 1.3.0, and the table shows where others are ahead.
+How WayFold compares with other Mac file managers. Facts come from the vendors' public pages, checked on 2026-11-28 (sources below). Pages change, so check the vendor before you buy. "?" means I could not confirm it from an official page. This is WayFold 1.4.0, and the table shows where others are ahead.
 
 | | WayFold | Finder | Path Finder | ForkLift | Commander One |
 | --- | --- | --- | --- | --- | --- |

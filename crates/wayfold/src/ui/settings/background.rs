@@ -1,10 +1,12 @@
 //! Settings > Appearance > Background image (T-538): the user's own window background instead of the theme's artwork.
 
 use super::SettingsView;
-use crate::app::settings_model::Settings;
-use crate::ui::chrome::background_image;
-use crate::ui::settings_tabs::{hint, section};
-use crate::ui::theme::palette;
+use crate::app::settings_model::{BackgroundVeil, Settings};
+use crate::ui::fileops::{Segment, segmented};
+use crate::ui::settings::tabs::{group, hint, section};
+use crate::ui::shell::chrome::background_image;
+use crate::ui::shell::theme;
+use crate::ui::shell::theme::palette;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -12,12 +14,18 @@ use gpui_kit::*;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-use wayfold_core::background::{ImportedBackground, SHARP_SIZE, import_background, remove_backgrounds};
-use wayfold_core::{pool, storage};
+use wayfold_core::store::background::{ImportedBackground, SHARP_SIZE, import_background, remove_backgrounds};
+use wayfold_core::{pool, store::storage};
 
 pub(crate) const REQUIREMENTS: &str = "JPEG, PNG or HEIC. At least 2400 × 1500 px (16:10) for sharp results on Retina; up to 20 MB. \
      Larger images are scaled down; other shapes are cropped to fill.";
 const FOLDER: &str = "backgrounds";
+pub(crate) const LABEL_VEIL: &str = "Theme color over the image";
+const VEILS: [Segment<BackgroundVeil>; 3] = [
+    ("settings-background-veil-60", "60 %", BackgroundVeil::Light),
+    ("settings-background-veil-80", "80 %", BackgroundVeil::Standard),
+    ("settings-background-veil-90", "90 %", BackgroundVeil::Strong),
+];
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum BackgroundNote {
@@ -51,6 +59,8 @@ fn delete_older_copies(ticket: u64) {
 pub(crate) fn remove_custom_background(cx: &mut App) {
     let old = cx.global::<Settings>().custom_background.clone();
     Settings::update(cx, |s| s.custom_background = None);
+    // Sidebar text is fitted to the veil only while an image is shown (TH-17 N14).
+    theme::apply(cx);
     delete_older_copies(next_ticket());
     forget_image(old, cx);
 }
@@ -71,6 +81,7 @@ pub(crate) fn apply_import(ticket: u64, result: Result<ImportedBackground, Strin
     }
     let old = cx.global::<Settings>().custom_background.clone();
     Settings::update(cx, |s| s.custom_background = Some(imported.path.clone()));
+    theme::apply(cx);
     delete_older_copies(ticket);
     forget_image(old, cx);
     imported.is_small().then(|| {
@@ -100,7 +111,7 @@ fn forget_image(old: Option<PathBuf>, cx: &mut App) {
 #[cfg(not(test))]
 fn pick_image() -> async_channel::Receiver<Option<PathBuf>> {
     let pictures = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), |home| PathBuf::from(home).join("Pictures"));
-    wayfold_core::platform::open_panel::choose_file(&pictures, "Choose", &wayfold_core::background::EXTENSIONS)
+    wayfold_core::platform::open_panel::choose_file(&pictures, "Choose", &wayfold_core::store::background::EXTENSIONS)
 }
 
 #[cfg(test)]
@@ -174,6 +185,21 @@ impl SettingsView {
                             ),
                     ),
             )
+            .when(custom, |d| {
+                let veil = segmented(
+                    "settings-background-veil",
+                    &VEILS,
+                    settings.background_veil,
+                    |_| false,
+                    |v, _, cx| {
+                        Settings::update(cx, |s| s.background_veil = *v);
+                        theme::apply(cx);
+                    },
+                );
+                d.child(div().text_sm().child(LABEL_VEIL))
+                    .child(group(LABEL_VEIL, veil))
+                    .child(hint("Less shows more of your picture. Text stays readable: some themes keep a little more.", cx))
+            })
             .children(note)
             .child(hint(REQUIREMENTS, cx))
     }

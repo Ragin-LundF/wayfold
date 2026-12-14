@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use wayfold_core::fs::{SizeBase, set_size_base};
 use wayfold_core::ops::Verify;
-use wayfold_core::{pool, storage};
+use wayfold_core::{pool, store::storage};
 
 const FILE: &str = "settings";
 pub const DEFAULT_TERMINAL_FONT_SIZE: u8 = 12;
@@ -34,6 +34,9 @@ pub struct Settings {
     pub background_art: bool,
     /// T-538: the user's own background, a downscaled copy in the data folder; `None` = the theme's artwork.
     pub custom_background: Option<PathBuf>,
+    /// TH-17 N14: how much of the theme's base veils `custom_background`; an unknown stored value means 80 %.
+    #[serde(deserialize_with = "known_or_default")]
+    pub background_veil: BackgroundVeil,
     pub increase_contrast: bool,
     /// TH-Q9: Folders/Files group headings in the browser.
     pub group_folders: bool,
@@ -102,6 +105,7 @@ impl Default for Settings {
             compact_rows: false,
             background_art: true,
             custom_background: None,
+            background_veil: BackgroundVeil::default(),
             increase_contrast: false,
             group_folders: true,
             mode: Mode::Glide,
@@ -199,6 +203,27 @@ pub enum Mode {
     Glide,
     Frame,
     Stack,
+}
+
+/// How much of the theme's base lies over a custom background: 60, 80 or 90 %. Less shows more of the picture;
+/// `theme::custom_veil` may still raise it so text stays readable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundVeil {
+    Light,
+    #[default]
+    Standard,
+    Strong,
+}
+
+impl BackgroundVeil {
+    pub fn percent(self) -> u8 {
+        match self {
+            Self::Light => 60,
+            Self::Standard => 80,
+            Self::Strong => 90,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -438,6 +463,7 @@ impl Settings {
         self.compact_rows = fresh.compact_rows;
         self.background_art = fresh.background_art;
         self.custom_background = fresh.custom_background;
+        self.background_veil = fresh.background_veil;
         self.increase_contrast = fresh.increase_contrast;
         self.ui_size = fresh.ui_size;
         self.terminal_font_size = fresh.terminal_font_size;
@@ -496,7 +522,7 @@ pub fn init(cx: &mut App) -> io::Result<()> {
     settings.welcome_shown |= existing_user;
     set_size_base(settings.size_base);
     cx.set_global(settings);
-    crate::ui::theme::apply(cx);
+    crate::ui::shell::theme::apply(cx);
     seed_saved
 }
 

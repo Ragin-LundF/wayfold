@@ -587,7 +587,7 @@ fn fw23_verified_move_removes_source_and_writes_journal_entry() {
     assert!(!dir.exists());
     assert_eq!(fs::read(d.path().join("dir/f")).unwrap().len(), 50_000);
 
-    let journal = fs::read_to_string(crate::storage::data_dir().join("journal.jsonl")).unwrap();
+    let journal = fs::read_to_string(crate::store::storage::data_dir().join("journal.jsonl")).unwrap();
     let records: Vec<serde_json::Value> = journal.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
     let intent = records
         .iter()
@@ -771,7 +771,7 @@ fn fw27_copy_merge_keeps_both_sides_and_clashing_files_follow_the_answer() {
     assert_eq!(fs::read(dst.join("skip")).unwrap(), b"old");
     assert_eq!(fs::read(dst.join("replace")).unwrap(), b"new");
     assert_eq!(fs::read(dst.join("sub/clash 2")).unwrap(), b"new");
-    let trash = crate::storage::data_dir().join("test-trash");
+    let trash = crate::store::storage::data_dir().join("test-trash");
     assert!(
         fs::read_dir(trash).unwrap().any(|e| fs::read(e.unwrap().path()).is_ok_and(|b| b == replaced.as_bytes())),
         "replaced file is in the trash"

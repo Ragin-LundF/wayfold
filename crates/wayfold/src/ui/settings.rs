@@ -1,14 +1,16 @@
 //! Settings dialog (spec 10, T3): tabs General, Browser, Compression, Appearance. General holds the
 //! start folder (T6) and the "Default file manager" section of spec 09 (T5); the other sections live in
-//! `settings_tabs`.
+//! `tabs`.
+
+pub mod saved_workspaces;
+pub mod tabs;
 
 use crate::app::settings_model::Settings;
 use crate::app::state::resolve_input;
 use crate::ui::browser::icon;
-use crate::ui::dialog_chrome::{self, as_primary, footer, primary_button};
-use crate::ui::settings_tabs;
-use crate::ui::theme::{BASE_FONT_SIZE, SHORT_WINDOW_H, palette};
-use crate::ui::workspace::Workspace;
+use crate::ui::shell::dialog_chrome::{self, as_primary, footer, primary_button};
+use crate::ui::shell::theme::{BASE_FONT_SIZE, SHORT_WINDOW_H, palette};
+use crate::ui::shell::workspace::Workspace;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -339,7 +341,7 @@ pub fn open_settings(w: &mut Workspace, window: &mut Window, cx: &mut Context<Wo
     let start_text = cx.global::<Settings>().start_folder.clone();
     let start_input = cx.new(|cx| InputState::new(window, cx).default_value(start_text.clone()));
     let home = w.home.clone();
-    crate::ui::fda::recheck(cx);
+    crate::ui::fileops::fda::recheck(cx);
     let view = cx.new(|cx| {
         // Observed, not subscribed: the folder picker sets the text without an input event.
         let start_observe = cx.observe(&start_input, |v: &mut SettingsView, _, cx| v.on_start_text(cx));
@@ -405,7 +407,7 @@ impl SettingsView {
     fn select(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         self.tab = tab;
         if tab == SettingsTab::General {
-            crate::ui::fda::recheck(cx);
+            crate::ui::fileops::fda::recheck(cx);
         }
         cx.set_global(LastTab(tab));
         cx.notify();
@@ -569,27 +571,31 @@ impl Render for SettingsView {
         let sections = match self.tab {
             SettingsTab::General => {
                 let mut sections = vec![
-                    settings_tabs::start_section(&self.start_input, self.start_missing, cx).into_any_element(),
+                    tabs::start_section(&self.start_input, self.start_missing, cx).into_any_element(),
                     self.render_default_manager(cx).into_any_element(),
-                    settings_tabs::sidebar_section(cx).into_any_element(),
-                    settings_tabs::external_apps_section(cx).into_any_element(),
-                    settings_tabs::terminal_section(self.shells.as_deref(), cx).into_any_element(),
-                    settings_tabs::key_preset_section(cx).into_any_element(),
-                    settings_tabs::full_disk_access_section(cx).into_any_element(),
+                    tabs::sidebar_section(cx).into_any_element(),
+                    tabs::external_apps_section(cx).into_any_element(),
+                    tabs::terminal_section(self.shells.as_deref(), cx).into_any_element(),
+                    tabs::key_preset_section(cx).into_any_element(),
+                    tabs::full_disk_access_section(cx).into_any_element(),
                 ];
-                sections.extend(settings_tabs::keymap_notice(cx));
+                sections.extend(tabs::keymap_notice(cx));
                 sections
             }
-            SettingsTab::Browser => settings_tabs::browser_tab(cx),
+            SettingsTab::Browser => tabs::browser_tab(cx),
             SettingsTab::Appearance => {
                 let background = self.render_background(cx).into_any_element();
-                settings_tabs::appearance_tab(background, self.background_busy, cx)
+                tabs::appearance_tab(background, self.background_busy, cx)
             }
-            SettingsTab::Compression => settings_tabs::compression_tab(cx),
+            SettingsTab::Compression => tabs::compression_tab(cx),
         };
         self.follow_focus(sections.len(), window, cx);
-        let sections: Vec<_> =
-            sections.into_iter().zip(&self.section_focus).map(|(section, focus)| div().track_focus(focus).child(section)).collect();
+        let sections: Vec<_> = sections
+            .into_iter()
+            .zip(&self.section_focus)
+            .enumerate()
+            .map(|(ix, (section, focus))| tabs::separated(ix, section, cx).track_focus(focus))
+            .collect();
         // Capture phase: the strip stops the arrow keys after moving its focus.
         v_flex()
             .capture_key_down(cx.listener(Self::on_key))
@@ -684,7 +690,7 @@ impl SettingsView {
         let p = palette(cx);
         let row = self.row();
         let help_open = self.help_open;
-        settings_tabs::section("Default file manager", "folder-check", cx)
+        tabs::section("Default file manager", "folder-check", cx)
             .child(
                 h_flex()
                     .gap_1()

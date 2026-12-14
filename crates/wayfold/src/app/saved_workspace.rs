@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use wayfold_core::storage::{self, path_bytes};
+use wayfold_core::store::storage::{self, path_bytes};
 
 /// Storage name of the list (`storage::load::<Vec<SavedWorkspace>>(WORKSPACES_FILE)`).
 pub const WORKSPACES_FILE: &str = "workspaces";

@@ -1,14 +1,21 @@
 //! Core analysis and archive tools (F07 compare, P04 disk usage, F08 archives).
 //! Entry points dispatched from menus, context menu and the command palette; the dialogs
-//! live in `tools_compare` and `tools_archive`; disk usage (`tools_diskusage`) shows in the main area.
+//! live in `compare` and `archive`; disk usage (`diskusage`) shows in the main area.
+
+pub mod archive;
+pub mod checksum;
+pub mod compare;
+pub mod diskusage;
+pub mod duplicates;
+pub mod overview;
 
 use crate::app::state::display_name;
-use crate::ui::dialog_chrome;
-use crate::ui::theme::palette;
-use crate::ui::tools_archive::{CreateArchiveView, ExtractArchiveView};
-use crate::ui::tools_compare::CompareView;
-use crate::ui::tools_diskusage::DiskUsageView;
-use crate::ui::workspace::Workspace;
+use crate::ui::shell::dialog_chrome;
+use crate::ui::shell::theme::palette;
+use crate::ui::shell::workspace::Workspace;
+use crate::ui::tools::archive::{CreateArchiveView, ExtractArchiveView};
+use crate::ui::tools::compare::CompareView;
+use crate::ui::tools::diskusage::DiskUsageView;
 use gpui_kit::Focusable as _;
 use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::WindowExt as _;

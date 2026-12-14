@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::io::ErrorKind;
 use std::rc::Rc;
-use wayfold_core::storage;
+use wayfold_core::store::storage;
 
 const FILE: &str = "keymap";
 

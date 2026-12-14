@@ -2,13 +2,21 @@
 //! permissions and tags, or a count and total for a multi-selection; content decodes on a worker
 //! with generation-based cancellation.
 
+pub mod filmstrip;
+pub mod frame_backdrop;
+pub mod media_player;
+pub mod pdf_reader;
+pub mod pin;
+pub mod window;
+pub mod wipe;
+
 use crate::app::settings_model::{Mode, Settings};
 use crate::ui::browser::{format_time, icon, size_text};
-use crate::ui::checksum::offers_checksum;
-use crate::ui::media_player::{MediaBody, MediaPlayer};
-use crate::ui::pdf_reader::pdf_key;
-use crate::ui::theme::{NARROW_W, PANE_HEADER_H, Palette, SURFACE_INSET, SURFACE_RADIUS, palette, tag_color};
-use crate::ui::workspace::{CancelGuard, Workspace};
+use crate::ui::preview::media_player::{MediaBody, MediaPlayer};
+use crate::ui::preview::pdf_reader::pdf_key;
+use crate::ui::shell::theme::{NARROW_W, PANE_HEADER_H, Palette, SURFACE_INSET, SURFACE_RADIUS, palette, tag_color};
+use crate::ui::shell::workspace::{CancelGuard, Workspace};
+use crate::ui::tools::checksum::offers_checksum;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Disableable as _, Sizable as _};
@@ -504,7 +512,7 @@ pub fn render_preview(w: &mut Workspace, window: &mut Window, cx: &mut Context<W
     }
     // The stage shows the hovered film item; everything else stays with the selection. With nothing selected there is
     // no stage height to keep, and a growing stage would move the strip away from the mouse: no candidate then.
-    let candidate = w.preview.candidate.clone().filter(|_| focused.is_some()).and_then(|c| crate::ui::filmstrip::film_item(w, &c));
+    let candidate = w.preview.candidate.clone().filter(|_| focused.is_some()).and_then(|c| crate::ui::preview::filmstrip::film_item(w, &c));
     let staged = candidate.clone().or_else(|| focused.clone());
     // TH-20: with a reference pinned, Frame shows it beside the active item.
     let paired = w.mode == Mode::Frame && w.pin.is_some();
@@ -539,7 +547,7 @@ pub fn render_preview(w: &mut Workspace, window: &mut Window, cx: &mut Context<W
     let has_candidate = pinned.is_some();
     let stage = match &staged {
         None => div().debug_selector(|| "preview-empty".into()).text_color(p.muted).child("Select a file to preview.").into_any_element(),
-        Some(e) if wiping => crate::ui::wipe::render_wipe(w, e, room, window, cx),
+        Some(e) if wiping => crate::ui::preview::wipe::render_wipe(w, e, room, window, cx),
         Some(e) => stage_content(w, e, media, pinned, halved, window, cx),
     };
     let stage = div()
@@ -555,10 +563,10 @@ pub fn render_preview(w: &mut Workspace, window: &mut Window, cx: &mut Context<W
     } else {
         stage.into_any_element()
     };
-    let glows = w.mode == Mode::Frame && !crate::ui::theme::flat_window(cx);
+    let glows = w.mode == Mode::Frame && !crate::ui::shell::theme::flat_window(cx);
     let backdrop = staged.as_ref().filter(|_| glows).and_then(|e| w.frame_backdrop(e, cx));
-    let stage = crate::ui::frame_backdrop::behind(stage, backdrop);
-    let film = crate::ui::filmstrip::render_filmstrip(w, focused.as_ref(), layout.get().content_w, cx);
+    let stage = crate::ui::preview::frame_backdrop::behind(stage, backdrop);
+    let film = crate::ui::preview::filmstrip::render_filmstrip(w, focused.as_ref(), layout.get().content_w, cx);
     let body = v_flex()
         .p_4()
         .gap_3()
@@ -846,7 +854,7 @@ fn preview_head(w: &Workspace, focused: Option<&Entry>, cx: &mut Context<Workspa
         .gap_1()
         .child(div().debug_selector(move || format!("inspector-title-{title}")).font_weight(FontWeight::SEMIBOLD).child(title))
         .child(div().flex_1())
-        .children(crate::ui::wipe::wipe_button(w, cx))
+        .children(crate::ui::preview::wipe::wipe_button(w, cx))
         .children(pin_button(w, focused.is_some(), cx))
         .child(mode_button(w.prefs.preview_window, cx))
         .children(quick_look)
@@ -1030,7 +1038,7 @@ fn csv_table(id: ElementId, rows: &[Vec<String>], truncated: bool, cx: &mut Cont
 mod tests {
     use super::frame_fill;
     use crate::app::settings_model::{Accent, Theme};
-    use crate::ui::theme::Palette;
+    use crate::ui::shell::theme::Palette;
 
     #[test]
     fn th17_an_inspector_over_the_list_is_opaque_and_the_side_pane_stays_glass() {

@@ -7,12 +7,12 @@ use crate::app::actions::{
     CopyTo, CopyToOtherPane, MoveOrCopyTo, NewFolder, OpenSettings, SelectNext, ToggleSplit, TrashItems, choose_key_preset,
 };
 use crate::app::settings_model::{KeyPreset, Settings};
-use crate::ui::welcome::offer_welcome;
-use crate::ui::workspace::Workspace;
+use crate::ui::shell::welcome::offer_welcome;
+use crate::ui::shell::workspace::Workspace;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Action as _, Entity, TestAppContext, VisualTestContext};
-use wayfold_core::storage;
+use wayfold_core::store::storage;
 
 fn offer(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
     cx.update(|window, cx| offer_welcome(ws, window, cx));

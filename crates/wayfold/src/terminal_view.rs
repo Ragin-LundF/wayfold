@@ -1,4 +1,4 @@
-//! Terminal panel (T01/T02). Owned by the terminal implementer; mounted by `ui::workspace`.
+//! Terminal panel (T01/T02). Owned by the terminal implementer; mounted by `ui::shell::workspace`.
 //!
 //! Renders `wayfold_core::terminal` sessions: a PTY grid per session tab, and a header with
 //! the follow mode, bound pane, prompt state and "Sync now". Sessions live as long as the
@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use crate::app::settings_model::Settings;
 use crate::ui::browser::icon;
-use crate::ui::theme::{BOTTOM_PANE_RADIUS, PANE_HEADER_H, palette};
+use crate::ui::shell::theme::{BOTTOM_PANE_RADIUS, PANE_HEADER_H, palette};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};

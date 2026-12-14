@@ -1,8 +1,8 @@
 //! Bonjour browsing for file servers (R01) through the `dns_sd.h` C API in libSystem. It needs no
 //! crate and no run loop: one shared daemon connection whose socket is polled, so cancel is cheap.
 
-use crate::net::{Protocol, ServerEvent, ServerList};
 use crate::pool::CancelToken;
+use crate::remote::net::{Protocol, ServerEvent, ServerList};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -279,7 +279,7 @@ extern "C" fn on_resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::display_name;
+    use crate::remote::net::display_name;
     use std::time::{Duration, Instant};
 
     /// Real network: browse a few seconds and print what was found (it may find nothing, but

@@ -1,11 +1,11 @@
 //! Spec 10 T2: `settings.json` defaults, round trip and the one-time seeding from `prefs.json`.
 
 use super::harness::{Env, open, settle_until};
-use crate::app::settings_model::{Accent, Destination, Settings, StartMode, Theme, UiSize};
+use crate::app::settings_model::{Accent, BackgroundVeil, Destination, Settings, StartMode, Theme, UiSize};
 use gpui_kit::TestAppContext;
 use wayfold_core::fs::SizeBase;
 use wayfold_core::ops::Verify;
-use wayfold_core::storage;
+use wayfold_core::store::storage;
 
 fn write_data(env: &Env, name: &str, json: &str) {
     std::fs::write(env.root.join("data").join(name), json).unwrap();
@@ -54,6 +54,19 @@ fn an_unknown_stored_accent_loads_as_blue_and_keeps_the_rest_of_the_file() {
     assert_eq!(s.theme, Theme::Jade);
     let s: Settings = serde_json::from_str(r#"{"accent":"graphite"}"#).unwrap();
     assert_eq!(s.accent, Accent::Graphite);
+}
+
+/// TH-17 N14: files without the veil (or with one a newer version wrote) load the 80 % default.
+#[test]
+fn a_missing_or_unknown_background_veil_loads_as_80_percent() {
+    for json in [r#"{"theme":"ink"}"#, r#"{"theme":"ink","background_veil":"faint"}"#, r#"{"theme":"ink","background_veil":70}"#] {
+        let s: Settings = serde_json::from_str(json).unwrap_or_else(|e| panic!("{json} loads: {e}"));
+        assert_eq!((s.background_veil, s.theme), (BackgroundVeil::Standard, Theme::Ink), "{json}");
+    }
+    let s: Settings = serde_json::from_str(r#"{"theme":"ink","background_veil":"light"}"#).unwrap();
+    assert_eq!(s.background_veil.percent(), 60);
+    let json = serde_json::to_string(&Settings { background_veil: BackgroundVeil::Strong, ..Settings::default() }).unwrap();
+    assert!(json.contains(r#""background_veil":"strong""#), "{json}");
 }
 
 #[test]

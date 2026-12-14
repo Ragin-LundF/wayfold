@@ -1,11 +1,16 @@
 //! TH-22 (R17): in Stack mode the inspector shows the app-wide shelf next to the sidebar shelf: Add selection, the
 //! source list with reveal and remove, and the shelf's undo.
 
+mod sheet;
+mod shelf;
+
+use super::harness;
+
 use super::harness::{Env, keys, open, settle, settle_until};
 use crate::app::actions::AddToShelf;
 use crate::app::settings_model::Mode;
-use crate::ui::shelf::ShelfStore;
-use crate::ui::workspace::Workspace;
+use crate::ui::shell::workspace::Workspace;
+use crate::ui::stack::shelf::ShelfStore;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Entity, Modifiers, TestAppContext, VisualTestContext};
 use std::path::{Path, PathBuf};
@@ -133,11 +138,15 @@ fn th22_a_vanished_source_is_marked_missing(cx: &mut TestAppContext) {
     cx.dispatch_action(AddToShelf);
     let a = env.work().join("a.txt");
     assert_eq!(row_label(cx, &a), "a.txt");
+    // TH-17 N12: a found item shows the file row's 28 pt visual.
+    settle_until(&ws, cx, "a.txt's row visual", |cx| drawn(cx, "stack-row-visual-a.txt".into()));
+    assert_eq!(cx.debug_bounds("stack-row-visual-a.txt").map(|b| b.size.width), Some(gpui_kit::px(28.)));
 
     std::fs::remove_file(&a).unwrap();
-    cx.update(|_, cx| crate::ui::shelf::check_missing(cx));
+    cx.update(|_, cx| crate::ui::stack::shelf::check_missing(cx));
     settle_until(&ws, cx, "the check flags a.txt", |cx| cx.read(|cx| cx.global::<ShelfStore>().missing.contains(&a)));
     assert_eq!(row_label(cx, &a), "a.txt, missing", "said in words, not by the dimming alone");
+    assert!(!drawn(cx, "stack-row-visual-a.txt".into()), "a missing item falls back to a plain icon");
 }
 
 #[gpui_kit::test]

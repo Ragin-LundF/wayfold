@@ -776,7 +776,7 @@ fn trash_replaced(target: &Path, replace: Option<FileIdentity>) -> io::Result<Op
 }
 
 fn same_content(a: &Path, b: &Path, cancel: &crate::pool::CancelToken) -> bool {
-    match (crate::compare::hash_file(a, cancel), crate::compare::hash_file(b, cancel)) {
+    match (crate::tools::compare::hash_file(a, cancel), crate::tools::compare::hash_file(b, cancel)) {
         (Ok(x), Ok(y)) => x == y,
         _ => false,
     }

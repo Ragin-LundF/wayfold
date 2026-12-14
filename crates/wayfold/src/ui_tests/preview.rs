@@ -1,13 +1,20 @@
 //! T-233: resizable side preview, and the floating preview panel that follows the cursor.
 
+mod filmstrip;
+mod footprint;
+mod frame_pin;
+mod info;
+
+use super::harness;
+
 use super::harness::{Env, keys, open, settle, settle_until};
 use crate::app::actions::{Refresh, TogglePreview, TogglePreviewMode};
-use crate::ui::media_player::{STAND_IN_PLAYERS, media_key};
-use crate::ui::pdf_reader::{ReaderState, pdf_key};
+use crate::ui::preview::media_player::{STAND_IN_PLAYERS, media_key};
+use crate::ui::preview::pdf_reader::{ReaderState, pdf_key};
+use crate::ui::preview::window::{PREVIEW_MAX_W, PREVIEW_MIN_W, PreviewPanel};
 use crate::ui::preview::{PreviewKey, RECENT_IMAGE_BYTES, RECENT_IMAGES};
-use crate::ui::preview_window::{PREVIEW_MAX_W, PREVIEW_MIN_W, PreviewPanel};
-use crate::ui::theme::{MIN_LIST_W, PREVIEW_W, default_sidebar_w};
-use crate::ui::workspace::{Prefs, Workspace};
+use crate::ui::shell::theme::{MIN_LIST_W, PREVIEW_W, default_sidebar_w};
+use crate::ui::shell::workspace::{Prefs, Workspace};
 use gpui_kit::base::Root;
 use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
 use gpui_kit::{
@@ -18,7 +25,7 @@ use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::Duration;
-use wayfold_core::storage;
+use wayfold_core::store::storage;
 
 fn find(cx: &mut VisualTestContext, id: &'static str) -> Option<ElementSnapshot> {
     cx.update(|window, cx| {

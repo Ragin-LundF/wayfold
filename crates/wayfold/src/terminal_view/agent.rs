@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use super::{TerminalPanel, TerminalPanelEvent, TerminalTab};
 use crate::app::settings_model::Settings;
 use crate::ui::browser::{SpinningIcon, icon};
-use crate::ui::theme::{NARROW_W, Palette, STATUS_H, palette};
+use crate::ui::shell::theme::{NARROW_W, Palette, STATUS_H, palette};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;

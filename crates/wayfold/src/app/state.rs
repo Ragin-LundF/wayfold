@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use wayfold_core::fs::{Entry, Visibility, is_virtual};
-use wayfold_core::storage::path_bytes;
+use wayfold_core::store::storage::path_bytes;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 fn next_id() -> u64 {
