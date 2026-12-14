@@ -163,6 +163,8 @@ Designing Data-Intensive Applications"
   tag "home/Pictures/Lisbon 2026/Alfama panorama.jpg" Yellow 5
   photo "home/Pictures/Wallpapers/Dunes.jpg" 52 202607020900
   photo "home/Pictures/Wallpapers/Fjord.jpg" 53 202607020901
+  photo "home/Pictures/Postcard Belem.jpg" 54 202611031015
+  photo "home/Pictures/Tram 28 print.jpg" 55 202611031020
   file "home/Movies/Lisbon trip.mov" 640m 202611021930
   file "home/Music/Playlists/Focus.m3u" - 202609111200 "#EXTM3U"
 

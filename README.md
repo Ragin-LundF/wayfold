@@ -4,8 +4,8 @@ WayFold is a file manager for macOS and an alternative to Finder. It brings fold
 
 Tabs keep folders close at hand, and split panes let you browse two locations side by side. You can switch between list, icon and column views, keep favorite folders in the sidebar, and use keyboard shortcuts to move around. The aim is to make everyday file work feel direct, with more tools available when you need them.
 
-![Main window, dark](docs/screenshots/main-dark.png)
-![Main window, light](docs/screenshots/main-light.png)
+![Main window in the dark Ink theme with background artwork, Glide mode](docs/screenshots/main-dark.png)
+![Main window in the light Glacier theme with background artwork, Glide mode](docs/screenshots/main-light.png)
 
 WayFold is built in Rust with GPUI, using a native application interface. It is developed for macOS; Linux support may be considered later.
 
@@ -44,7 +44,7 @@ A few shortcuts to get started:
 
 Full details per version are in [CHANGELOG.md](CHANGELOG.md).
 
-![Split view with terminal](docs/screenshots/split-terminal.png)
+![Split view with terminal, Ink theme](docs/screenshots/split-terminal.png)
 
 - **Browse:** icon, list and column views; sort, group, per-folder view settings; breadcrumb and path field with completion; favorites, recents, volumes and tags in the sidebar; your session comes back after a restart.
 - **Tabs, panes, windows:** tabs, two side-by-side panes, several windows.
@@ -53,7 +53,12 @@ Full details per version are in [CHANGELOG.md](CHANGELOG.md).
 - **Search:** filter as you type, Spotlight, recursive name search, and search inside files with text or regular expressions; the ⌘K palette also offers "Files named …" rows.
 - **Preview:** Space opens a side pane or floating panel for images, text and code, Markdown, HTML, CSV and PDF; other types through Quick Look.
 
-![Preview](docs/screenshots/preview.png)
+![Glide inspector with image preview, filmstrip and file details](docs/screenshots/preview.png)
+
+- **Modes:** Glide browses with the inspector beside the folder; Frame pins a reference file and shows it side by side with the selected one; Stack shows the shelf as prints with its source list and shows folders as pockets with item counts.
+
+![Frame mode: a pinned photo next to the selected one](docs/screenshots/frame.png)
+![Stack mode: folder pockets and a filled shelf in the inspector](docs/screenshots/stack.png)
 
 - **Tags:** read and write Finder tags, filter by tag from the sidebar.
 - **Archives:** create ZIP, TAR, TAR.GZ and TAR.ZST; extract those plus 7z and RAR.
@@ -64,12 +69,12 @@ Full details per version are in [CHANGELOG.md](CHANGELOG.md).
 - **Network:** Bonjour discovery, Connect to Server (SMB, NFS, AFP, FTP, WebDAV through macOS), saved servers, eject.
 - **SFTP:** built in, no macOS mount. Host key check against `~/.ssh/known_hosts`, SSH agent, key or password (Keychain on request), `~/.ssh/config` host names, copy and paste both ways (Replace deletes the old item once the new copy is complete), New Folder, Rename and permanent Delete. No Undo, no Merge, no ProxyJump, and no preview, tags or search on a server.
 
-![Network](docs/screenshots/network.png)
+![Network servers and shares in the sidebar](docs/screenshots/network.png)
 
 - **Keyboard first:** command palette (⌘K), full menu bar, keyboard selection, VoiceOver labels. New users get a Welcome sheet (Help › Welcome… opens it again).
-- **Settings:** start folder, default file viewer ("Show in Finder" from other apps opens WayFold), light or dark theme, text and terminal font size, size units, archive options.
+- **Settings:** start folder, default file viewer ("Show in Finder" from other apps opens WayFold), six themes (Glacier, Linen and Jade light; Ink, Dusk and Graphite dark) with optional background artwork, highlight color, text and terminal font size, size units, archive options.
 
-![Settings](docs/screenshots/settings.png)
+![Settings on the Appearance tab with the theme swatches](docs/screenshots/settings.png)
 
 ## Comparison
 
