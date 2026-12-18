@@ -919,7 +919,8 @@ mod tests {
     #[test]
     fn an_agent_with_many_keys_fails_as_auth_not_connection_and_offers_the_config_key_first() {
         let Some(fx) = Sshd::start_or_skip_with("MaxAuthTries 2\n") else { return };
-        let mut keys: Vec<PathBuf> = (0..4).map(|i| fx.key(&format!("wrong{i}"))).collect();
+        // OpenSSH 10 lets 6 key queries pass free (PubkeyAuthOptions max-pk-ok:6) before MaxAuthTries counts.
+        let mut keys: Vec<PathBuf> = (0..10).map(|i| fx.key(&format!("wrong{i}"))).collect();
         for key in &keys {
             keygen(key, "").unwrap();
         }

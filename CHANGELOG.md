@@ -2,6 +2,17 @@
 
 All notable changes to WayFold are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 1.5.0 - 2026-12-18
+
+### Added
+- **Select and copy text in the terminal.** Drag to select, double-click for a word, triple-click for a line, Shift-click to extend; ⌘C copies and ⌘A selects all output, including the scrollback. Dragging past the top or bottom edge scrolls on, and typing clears the selection.
+- **Mac editing keys in the terminal.** ⌥← and ⌥→ jump by word, ⌥⌫ deletes a word, ⌘← and ⌘→ go to the start and end of the line, ⌘⌫ sends ^U. Ctrl, Shift and ⌥ with the cursor keys, and F1–F12 (except F4, which shows or hides the terminal), now reach programs like vim and htop. ⌥ still types your keyboard's characters, such as @ on a German layout.
+- **Scrolling the terminal from the keyboard.** ⌥↑ and ⌥↓ page through the scrollback, ⌘↑ jumps to its top and ⌘↓ back to the live screen. In full-screen programs ⌥↑ and ⌥↓ still go to the program.
+- **Mouse in full-screen programs.** Programs that ask for the mouse (vim with `mouse=a`, htop, tmux) get clicks, drags and the scroll wheel; hold Shift to select text instead. In less and man the scroll wheel scrolls the page.
+
+### Changed
+- **Split strip.** The number of selected items now sits in its own chip above Copy instead of covering the Copy and Move icons, and the buttons have more space between them.
+
 ## 1.4.0 - 2026-12-15
 
 ### Added

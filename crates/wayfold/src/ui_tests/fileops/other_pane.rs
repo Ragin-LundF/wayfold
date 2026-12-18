@@ -430,7 +430,9 @@ fn th14_strip_buttons_are_icons_with_their_text_in_the_tooltip(cx: &mut TestAppC
         let strip = strip_button(cx, "pane-strip").bounds();
         assert!(b.left() >= strip.left() && b.right() <= strip.right(), "{id} {b:?} fits the strip {strip:?} at the largest text size");
     }
-    assert!(cx.debug_bounds("strip-copy-count").is_some() && cx.debug_bounds("strip-move-count").is_some(), "ready: counts show");
+    let count = cx.debug_bounds("strip-count").expect("ready: the count shows");
+    let copy = strip_button(cx, "strip-copy").bounds();
+    assert!(count.bottom() <= copy.top(), "the count {count:?} sits above Copy {copy:?}, not over it");
 }
 
 #[gpui_kit::test]
@@ -439,11 +441,13 @@ fn th14_copy_and_move_glyphs_point_toward_the_inactive_pane(cx: &mut TestAppCont
     let (ws, cx, _) = split_with_selection(cx, &env);
     assert!(cx.debug_bounds("strip-copy-glyph-move-right").is_some(), "left pane active: Copy points right");
     assert!(cx.debug_bounds("strip-move-glyph-arrow-right-to-line").is_some(), "and Move too");
+    let copy_with_selection = strip_button(cx, "strip-copy").bounds();
 
     keys(&ws, cx, "tab");
     assert!(cx.debug_bounds("strip-copy-glyph-move-left").is_some(), "right pane active: Copy points left");
     assert!(cx.debug_bounds("strip-move-glyph-arrow-left-to-line").is_some(), "and Move too");
-    assert!(cx.debug_bounds("strip-copy-count").is_none(), "no selection, no count badge");
+    assert!(cx.debug_bounds("strip-count").is_none(), "no selection, no count badge");
+    assert_eq!(strip_button(cx, "strip-copy").bounds(), copy_with_selection, "Copy keeps its place without a selection");
 }
 
 #[gpui_kit::test]

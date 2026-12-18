@@ -19,7 +19,7 @@ The dependency points one way: `wayfold` uses `wayfold-core`, never the other wa
 | `main.rs` | start-up: globals, key bindings, menus, the first window |
 | `app/` | actions and key bindings (`actions.rs`), `keymap.json` (`keymap.rs`), settings (`settings_model.rs`), workspace state (`state.rs`), listing cache, saved workspaces, URLs macOS asks us to open. No rendering. |
 | `ui/` | the GPUI views, in feature folders (below) |
-| `terminal_view.rs`, `terminal_view/` | the terminal panel and its agent tracker |
+| `terminal_view.rs`, `terminal_view/` | the terminal panel, its mouse and selection handling, and its agent tracker |
 | `assets.rs` | icons and images the app bundles |
 | `demo.rs` | demo mode for the README screenshots |
 

@@ -3,7 +3,7 @@
 use alacritty_terminal::Term;
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
@@ -18,6 +18,8 @@ pub struct CellStyle {
     pub italic: bool,
     pub underline: bool,
     pub inverse: bool,
+    /// Inside the mouse selection.
+    pub selected: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,9 +50,11 @@ pub(super) fn capture<T: EventListener>(term: &Term<T>, exited: bool) -> Termina
     let grid = term.grid();
     let offset = grid.display_offset();
     let colors = term.colors();
+    let selection = term.selection.as_ref().and_then(|selection| selection.to_range(term));
     let rows = (0..grid.screen_lines())
         .map(|row| {
-            let line = &grid[Line(row as i32 - offset as i32)];
+            let line_index = Line(row as i32 - offset as i32);
+            let line = &grid[line_index];
             (0..grid.columns())
                 .filter_map(|column| {
                     let cell = &line[Column(column)];
@@ -64,6 +68,11 @@ pub(super) fn capture<T: EventListener>(term: &Term<T>, exited: bool) -> Termina
                         italic: cell.flags.contains(Flags::ITALIC),
                         underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
                         inverse: cell.flags.contains(Flags::INVERSE),
+                        // As alacritty's `contains_cell`: a wide char is selected when its spacer column is.
+                        selected: selection.is_some_and(|range| {
+                            range.contains(Point::new(line_index, Column(column)))
+                                || (cell.flags.contains(Flags::WIDE_CHAR) && range.contains(Point::new(line_index, Column(column + 1))))
+                        }),
                     };
                     let ch = if cell.flags.contains(Flags::HIDDEN) { ' ' } else { cell.c };
                     Some(SnapshotCell { ch, style, wide: cell.flags.contains(Flags::WIDE_CHAR) })

@@ -1,5 +1,5 @@
 //! RD-16: the action strip between the split panes. Copy and Move point away from the active pane and
-//! take the accent with the selection's count once they can run; Compare, Swap and Same follow.
+//! take the accent once they can run, with the selection's count above them; Compare, Swap and Same follow.
 
 use crate::app::actions::{CompareFolders, CopyToOtherPane, MoveToOtherPane, SameFolderInOtherPane, SwapPanes};
 use crate::ui::browser::{icon, shown_name};
@@ -42,31 +42,28 @@ pub(crate) fn render(w: &Workspace, counts: &PaneCounts, window: &Window, cx: &A
             window.dispatch_action(action.boxed_clone(), cx);
         })
     };
-    // Copy and Move point toward the inactive pane; ready, they take the accent and show the count as a badge.
+    // Copy and Move point toward the inactive pane; ready, they take the accent.
     let transfer = |id: &'static str, glyph: &'static str, verb: &'static str, action: Box<dyn Action>| {
         let subject = what.as_ref().map_or_else(String::new, |what| format!("{what} "));
         let a11y = format!("{verb} {subject}to {side} pane");
         let tip = format!("{verb} {subject}to {}", folder_label(dest));
         let button = button(id, glyph, a11y, tip, action).disabled(!ready).when(ready, |b| b.bg(p.selection).text_color(p.accent));
-        div().relative().debug_selector(move || format!("{id}-glyph-{glyph}")).child(button).when(ready, |d| {
-            d.child(
-                div()
-                    .debug_selector(move || format!("{id}-count"))
-                    .absolute()
-                    .top(px(-4.))
-                    .right(px(-5.))
-                    .min_w(px(14.))
-                    .px(px(3.))
-                    .rounded_full()
-                    .bg(p.accent)
-                    .text_color(p.accent_fg)
-                    .text_size(rems(9. / BASE_FONT_SIZE))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_center()
-                    .child(n.to_string()),
-            )
-        })
+        div().debug_selector(move || format!("{id}-glyph-{glyph}")).child(button)
     };
+    // The selection's count sits in its own row above the transfers, so it never covers a glyph. The row is
+    // always there, invisible until ready, so the buttons do not jump when a selection starts.
+    let count = div()
+        .when(ready, |d| d.debug_selector(|| "strip-count".into()))
+        .when(!ready, Styled::invisible)
+        .min_w(px(14.))
+        .px(px(3.))
+        .rounded_full()
+        .bg(p.accent)
+        .text_color(p.accent_fg)
+        .text_size(rems(9. / BASE_FONT_SIZE))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_center()
+        .child(n.to_string());
     let plain = |id, glyph, a11y: &str, action| button(id, glyph, a11y.to_owned(), a11y.to_owned(), action);
     v_flex()
         .id("pane-strip")
@@ -79,10 +76,12 @@ pub(crate) fn render(w: &Workspace, counts: &PaneCounts, window: &Window, cx: &A
         .h_full()
         .items_center()
         .justify_center()
-        .gap_1()
+        // Room between the targets, so each is easy to hit and the count is not squeezed against Copy.
+        .gap(px(9.))
         .bg(p.panel)
         .border_r_1()
         .border_color(p.line)
+        .child(count)
         .child(transfer("strip-copy", if to_right { "move-right" } else { "move-left" }, "Copy", Box::new(CopyToOtherPane)))
         .child(transfer(
             "strip-move",
@@ -90,7 +89,7 @@ pub(crate) fn render(w: &Workspace, counts: &PaneCounts, window: &Window, cx: &A
             "Move",
             Box::new(MoveToOtherPane),
         ))
-        // 10 pt between the transfers and the rest, with the two gaps around it.
+        // 20 pt between the transfers and the rest, with the two gaps around it.
         .child(div().h(px(2.)))
         .child(crate::ui::remote::off_if_refused(
             plain("strip-compare", "git-compare", "Compare both folders", Box::new(CompareFolders))

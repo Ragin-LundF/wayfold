@@ -16,9 +16,12 @@ use crate::ui_tests::settings::tabs::saved_settings_match;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
-use gpui_kit::{Entity, Focusable as _, Hsla, SharedString, TestAppContext, VisualTestContext, px, rgb};
+use gpui_kit::{
+    Entity, Focusable as _, Hsla, Modifiers, MouseButton, MouseDownEvent, Pixels, Point, ScrollDelta, ScrollEvent, SharedString,
+    TestAppContext, VisualTestContext, point, px, rgb,
+};
 use std::path::{Path, PathBuf};
-use wayfold_core::terminal::{CellStyle, FollowMode, ForegroundProcess, PromptState, SnapshotCell};
+use wayfold_core::terminal::{CellStyle, FollowMode, ForegroundProcess, MouseTracking, PromptState, SnapshotCell};
 
 /// Opens the workspace on `env.work()` with the terminal shown and `mode` chosen in the dropdown.
 pub(super) fn open_terminal<'a>(
@@ -838,5 +841,323 @@ fn t288_tab_and_shift_tab_reach_the_shell_and_focus_stays_in_the_terminal(cx: &m
     let writes = test_pty::WRITES.lock().unwrap().clone();
     assert_eq!(writes, vec![b"\t".to_vec(), b"\x1b[Z".to_vec()]);
     assert!(terminal_focused(cx), "focus stays in the terminal");
+    close_terminal(&panel, cx);
+}
+
+/// T-680: in the terminal ⌘↑ jumps to the top of the scrollback and ⌘↓ back to the live screen; neither
+/// runs Go Up in the browser nor types into the shell.
+#[gpui_kit::test]
+fn t680_cmd_up_and_down_scroll_to_the_top_of_the_scrollback_and_back(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, panel, cx) = open_terminal(cx, &env, "Independent");
+    keys(&ws, cx, "s e q space 1 space 2 0 0 enter");
+    let lines = |cx: &mut VisualTestContext| panel.read_with(cx, |p, _| p.visible_lines());
+    settle_until(&ws, cx, "the seq output", |cx| lines(cx).iter().any(|line| line == "200"));
+    let live = lines(cx);
+    let browser_at = location(&ws, cx);
+    test_pty::WRITES.lock().unwrap().clear();
+
+    keys(&ws, cx, "cmd-up");
+    assert!(lines(cx).iter().any(|line| line == "1"), "the first line is in view: {:?}", lines(cx));
+    assert_eq!(location(&ws, cx), browser_at, "⌘↑ did not go up in the browser");
+
+    keys(&ws, cx, "cmd-down");
+    assert_eq!(lines(cx), live, "back on the live screen");
+    assert_nothing_written();
+    close_terminal(&panel, cx);
+}
+
+/// ⌥↑/⌥↓ page through the scrollback without writing to the shell; on the alternate screen
+/// they go to the program.
+#[gpui_kit::test]
+fn alt_up_and_down_page_through_the_scrollback(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, panel, cx) = open_terminal(cx, &env, "Independent");
+    keys(&ws, cx, "s e q space 1 space 2 0 0 enter");
+    let lines = |cx: &mut VisualTestContext| panel.read_with(cx, |p, _| p.visible_lines());
+    settle_until(&ws, cx, "the seq output", |cx| lines(cx).iter().any(|line| line == "200"));
+    let live = lines(cx);
+    let page = live.len();
+    let first_number = |lines: &[String]| lines.iter().find_map(|line| line.parse::<usize>().ok()).expect("a number in view");
+    let live_first = first_number(&live);
+    test_pty::WRITES.lock().unwrap().clear();
+
+    keys(&ws, cx, "alt-up");
+    let paged = lines(cx);
+    assert_eq!(first_number(&paged) + page, live_first, "one page up: {paged:?}");
+    assert!(!paged.iter().any(|line| line == "1"), "not yet at the top: {paged:?}");
+
+    keys(&ws, cx, "alt-down");
+    assert_eq!(lines(cx), live, "back on the live screen");
+    assert_nothing_written();
+
+    keys(&ws, cx, "p r i n t f space ' \\ e [ ? 1 0 4 9 h ' enter");
+    let alternate =
+        |cx: &mut VisualTestContext| panel.read_with(cx, |p, _| p.active_mouse_mode().is_some_and(|mode| mode.alternate_scroll));
+    settle_until(&ws, cx, "the alternate screen", alternate);
+    test_pty::WRITES.lock().unwrap().clear();
+    keys(&ws, cx, "alt-up");
+    assert_eq!(test_pty::WRITES.lock().unwrap().clone(), [b"\x1b[1;3A".to_vec()], "the program gets ⌥↑");
+    close_terminal(&panel, cx);
+}
+
+/// macOS terminal editing keys reach the shell, none taken by an app binding: ⌥←/→ by word, ⌘←/→
+/// to the line's ends, ⌘⌫ and ⌥⌫ delete, F-keys for full-screen programs.
+#[gpui_kit::test]
+fn mac_editing_and_function_keys_reach_the_shell(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, panel, cx) = open_terminal(cx, &env, "Independent");
+    test_pty::WRITES.lock().unwrap().clear();
+
+    keys(&ws, cx, "alt-left alt-right cmd-left cmd-right alt-backspace cmd-backspace ctrl-right f5");
+
+    let writes = test_pty::WRITES.lock().unwrap().clone();
+    let expected: [&[u8]; 8] = [b"\x1bb", b"\x1bf", b"\x01", b"\x05", b"\x1b\x7f", b"\x15", b"\x1b[1;5C", b"\x1b[15~"];
+    assert_eq!(writes, expected.map(<[u8]>::to_vec));
+    close_terminal(&panel, cx);
+}
+
+/// Dragging over output selects it, ⌘C copies it and types nothing; a double-click takes a word.
+#[gpui_kit::test]
+fn a_mouse_drag_selects_output_and_cmd_c_copies_it(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, panel, cx) = open_terminal(cx, &env, "Independent");
+    keys(&ws, cx, "e c h o space e r r o r : space b a d enter");
+    let row = |cx: &mut VisualTestContext| panel.read_with(cx, |p, _| p.visible_lines().iter().position(|line| line == "error: bad"));
+    settle_until(&ws, cx, "the echo output", |cx| row(cx).is_some());
+    let row = row(cx).expect("output row") as f32;
+    let (bounds, cell) = panel.read_with(cx, |p, _| p.grid_geometry());
+    let line = (bounds.size.height / panel.read_with(cx, |p, _| p.visible_lines().len()) as f32).floor();
+    let at = |col: f32| point(bounds.origin.x + cell * col, bounds.origin.y + line * (row + 0.5));
+    test_pty::WRITES.lock().unwrap().clear();
+
+    cx.simulate_mouse_down(at(0.1), MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(at(4.9), Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(at(4.9), MouseButton::Left, Modifiers::none());
+    keys(&ws, cx, "cmd-c");
+    assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("error"));
+    assert_nothing_written();
+
+    let down =
+        MouseDownEvent { position: at(8.5), button: MouseButton::Left, modifiers: Modifiers::none(), click_count: 2, first_mouse: false };
+    cx.simulate_event(down);
+    cx.simulate_mouse_up(at(8.5), MouseButton::Left, Modifiers::none());
+    keys(&ws, cx, "cmd-c");
+    assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("bad"), "a double-click takes the word");
+    close_terminal(&panel, cx);
+}
+
+/// The centre of the visible cell at `(row, col)`.
+fn cell_centre(panel: &Entity<TerminalPanel>, cx: &mut VisualTestContext, row: usize, col: usize) -> Point<Pixels> {
+    let (bounds, cell) = panel.read_with(cx, |p, _| p.grid_geometry());
+    let line = (bounds.size.height / panel.read_with(cx, |p, _| p.visible_lines().len()) as f32).floor();
+    point(bounds.origin.x + cell * (col as f32 + 0.5), bounds.origin.y + line * (row as f32 + 0.5))
+}
+
+fn wheel_up(cx: &mut VisualTestContext, at: Point<Pixels>, lines: f32) {
+    cx.simulate_event(ScrollEvent { position: at, delta: ScrollDelta::Lines(point(0., lines)), ..ScrollEvent::default() });
+}
+
+/// Once the program turns on SGR mouse tracking, clicks and the wheel go to it as reports and
+/// select nothing; Shift held keeps the mouse for selecting.
+#[gpui_kit::test]
+fn a_program_that_tracks_the_mouse_gets_clicks_and_wheel_and_shift_still_selects(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, panel, cx) = open_terminal(cx, &env, "Independent");
+    keys(&ws, cx, "p r i n t f space ' \\ e [ ? 1 0 0 0 h \\ e [ ? 1 0 0 6 h ' enter");
+    let tracking = |cx: &mut VisualTestContext| panel.read_with(cx, |p, _| p.active_mouse_mode().map(|mode| (mode.tracking, mode.sgr)));
+    settle_until(&ws, cx, "mouse tracking", |cx| tracking(cx) == Some((MouseTracking::Click, true)));
+    test_pty::WRITES.lock().unwrap().clear();
+
+    let at = cell_centre(&panel, cx, 2, 4);
+    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    wheel_up(cx, at, 2.);
+    let writes = test_pty::WRITES.lock().unwrap().clone();
+    let expected: [&[u8]; 4] = [b"\x1b[<0;5;3M", b"\x1b[<0;5;3m", b"\x1b[<64;5;3M", b"\x1b[<64;5;3M"];
+    assert_eq!(writes, expected.map(<[u8]>::to_vec));
+    keys(&ws, cx, "cmd-c");
+    assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), None, "a reported click selects nothing");
+
+    test_pty::WRITES.lock().unwrap().clear();
+    let shift = Modifiers::shift();
+    let (start, end) = (cell_centre(&panel, cx, 0, 0), cell_centre(&panel, cx, 0, 5));
+    cx.simulate_mouse_down(start, MouseButton::Left, shift);
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), shift);
+    cx.simulate_mouse_up(end, MouseButton::Left, shift);
+    assert_nothing_written();
+    keys(&ws, cx, "cmd-c");
+    assert!(cx.read_from_clipboard().and_then(|item| item.text()).is_some_and(|text| !text.is_empty()), "Shift-drag selects");
+    close_terminal(&panel, cx);
+}
+
+/// On the alternate screen without mouse tracking the wheel sends arrow keys, so `less` scrolls.
+#[gpui_kit::test]
+fn the_wheel_sends_arrow_keys_on_the_alternate_screen(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, panel, cx) = open_terminal(cx, &env, "Independent");
+    keys(&ws, cx, "p r i n t f space ' \\ e [ ? 1 0 4 9 h ' enter");
+    let alternate =
+        |cx: &mut VisualTestContext| panel.read_with(cx, |p, _| p.active_mouse_mode().is_some_and(|mode| mode.alternate_scroll));
+    settle_until(&ws, cx, "the alternate screen", alternate);
+    test_pty::WRITES.lock().unwrap().clear();
+
+    let at = cell_centre(&panel, cx, 1, 1);
+    wheel_up(cx, at, 2.);
+    let writes = test_pty::WRITES.lock().unwrap().clone();
+    assert_eq!(writes.len(), 1);
+    assert!(writes[0] == b"\x1b[A\x1b[A" || writes[0] == b"\x1bOA\x1bOA", "two Up arrows, got {:?}", writes[0]);
+    close_terminal(&panel, cx);
+}
+
+/// A point `lines` rows above the grid's top edge, in its first column.
+fn above_grid(panel: &Entity<TerminalPanel>, cx: &mut VisualTestContext, lines: f32) -> Point<Pixels> {
+    let (bounds, cell) = panel.read_with(cx, |p, _| p.grid_geometry());
+    let line = bounds.size.height / panel.read_with(cx, |p, _| p.visible_lines().len()) as f32;
+    point(bounds.origin.x + cell * 0.5, bounds.origin.y - line * lines)
+}
+
+fn autoscroll_ticks(ws: &Entity<Workspace>, cx: &mut VisualTestContext, ticks: usize) {
+    for _ in 0..ticks {
+        cx.executor().advance_clock(std::time::Duration::from_millis(50));
+        settle(ws, cx);
+    }
+}
+
+/// A selection drag held above the grid scrolls the scrollback on a timer without moving the mouse,
+/// the selection grows into the scrollback, and a release outside the terminal ends it.
+#[gpui_kit::test]
+fn a_selection_drag_above_the_grid_scrolls_back_until_released_outside(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, panel, cx) = open_terminal(cx, &env, "Independent");
+    keys(&ws, cx, "s e q space 1 0 1 space 1 6 0 enter");
+    let lines = |cx: &mut VisualTestContext| panel.read_with(cx, |p, _| p.visible_lines());
+    settle_until(&ws, cx, "the seq output", |cx| lines(cx).iter().any(|line| line == "160"));
+    let screen = lines(cx);
+    let first = screen.iter().find_map(|line| line.parse::<u32>().ok()).expect("a number on screen");
+    let row = screen.iter().position(|line| line == "160").expect("last number row");
+
+    let (start, outside) = (cell_centre(&panel, cx, row, 0), above_grid(&panel, cx, 1.5));
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(outside, Some(MouseButton::Left), Modifiers::none());
+    autoscroll_ticks(&ws, cx, 5);
+    assert_ne!(lines(cx), screen, "the view scrolled back while the mouse stood still");
+
+    cx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+    let released = lines(cx);
+    autoscroll_ticks(&ws, cx, 5);
+    assert_eq!(lines(cx), released, "a release outside the terminal stops the scrolling");
+    keys(&ws, cx, "cmd-c");
+    let copied = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
+    let earlier = (first - 1).to_string();
+    assert!(copied.lines().any(|line| line == earlier), "the selection reaches the scrollback line {earlier}: {copied:?}");
+    close_terminal(&panel, cx);
+}
+
+/// A program that got a left press gets its release even when the mouse is let go outside the
+/// terminal; a release out there without a press in the terminal is not reported.
+#[gpui_kit::test]
+fn a_program_gets_the_release_of_a_press_let_go_outside_the_terminal(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, panel, cx) = open_terminal(cx, &env, "Independent");
+    keys(&ws, cx, "p r i n t f space ' \\ e [ ? 1 0 0 0 h \\ e [ ? 1 0 0 6 h ' enter");
+    let tracking = |cx: &mut VisualTestContext| panel.read_with(cx, |p, _| p.active_mouse_mode().map(|mode| (mode.tracking, mode.sgr)));
+    settle_until(&ws, cx, "mouse tracking", |cx| tracking(cx) == Some((MouseTracking::Click, true)));
+    test_pty::WRITES.lock().unwrap().clear();
+
+    let (press, outside) = (cell_centre(&panel, cx, 2, 4), above_grid(&panel, cx, 3.));
+    cx.simulate_mouse_down(press, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(outside, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_down(outside, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+    // Shift at the release does not take a reported press away from the program; nor does a middle
+    // button let go outside.
+    cx.simulate_mouse_down(press, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(press, MouseButton::Left, Modifiers::shift());
+    cx.simulate_mouse_down(press, MouseButton::Middle, Modifiers::none());
+    cx.simulate_mouse_up(outside, MouseButton::Middle, Modifiers::none());
+    let writes = test_pty::WRITES.lock().unwrap().clone();
+    let expected: [&[u8]; 6] = [b"\x1b[<0;5;3M", b"\x1b[<0;1;1m", b"\x1b[<0;5;3M", b"\x1b[<0;5;3m", b"\x1b[<1;5;3M", b"\x1b[<1;1;1m"];
+    assert_eq!(writes, expected.map(<[u8]>::to_vec));
+    close_terminal(&panel, cx);
+}
+
+/// Echoes `text` in the shell and returns the row it shows on and a point in its cells.
+fn echoed_row(
+    ws: &Entity<Workspace>,
+    panel: &Entity<TerminalPanel>,
+    cx: &mut VisualTestContext,
+    keystrokes: &str,
+    text: &str,
+) -> impl Fn(f32) -> Point<Pixels> + use<> {
+    keys(ws, cx, keystrokes);
+    let row = |cx: &mut VisualTestContext| panel.read_with(cx, |p, _| p.visible_lines().iter().position(|line| line == text));
+    settle_until(ws, cx, "the echoed line", |cx| row(cx).is_some());
+    let row = row(cx).expect("output row") as f32;
+    let (bounds, cell) = panel.read_with(cx, |p, _| p.grid_geometry());
+    let line = (bounds.size.height / panel.read_with(cx, |p, _| p.visible_lines().len()) as f32).floor();
+    move |col: f32| point(bounds.origin.x + cell * col, bounds.origin.y + line * (row + 0.5))
+}
+
+fn drag(cx: &mut VisualTestContext, from: Point<Pixels>, to: Point<Pixels>) {
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+}
+
+fn copied(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<String> {
+    keys(ws, cx, "cmd-c");
+    cx.read_from_clipboard().and_then(|item| item.text())
+}
+
+/// Shift-click moves the end of a selection; a typed key then drops it, so ⌘C copies nothing.
+#[gpui_kit::test]
+fn shift_click_extends_the_selection_and_a_typed_key_clears_it(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, panel, cx) = open_terminal(cx, &env, "Independent");
+    let at = echoed_row(&ws, &panel, cx, "e c h o space e r r o r : space b a d enter", "error: bad");
+
+    drag(cx, at(0.1), at(4.9));
+    cx.simulate_mouse_down(at(9.9), MouseButton::Left, Modifiers::shift());
+    cx.simulate_mouse_up(at(9.9), MouseButton::Left, Modifiers::shift());
+    assert_eq!(copied(&ws, cx).as_deref(), Some("error: bad"), "Shift-click extends the selection to the click");
+
+    keys(&ws, cx, "x");
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("untouched".into()));
+    assert_eq!(copied(&ws, cx).as_deref(), Some("untouched"), "the typed key cleared the selection");
+    close_terminal(&panel, cx);
+}
+
+/// ⌘A selects the whole terminal text and types nothing.
+#[gpui_kit::test]
+fn cmd_a_selects_all_the_terminal_text(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, panel, cx) = open_terminal(cx, &env, "Independent");
+    let _ = echoed_row(&ws, &panel, cx, "e c h o space a l l space t e x t enter", "all text");
+    test_pty::WRITES.lock().unwrap().clear();
+
+    keys(&ws, cx, "cmd-a");
+    let text = copied(&ws, cx).unwrap_or_default();
+    assert!(text.lines().any(|line| line == "all text"), "⌘A took the output: {text:?}");
+    assert_nothing_written();
+    close_terminal(&panel, cx);
+}
+
+/// A drag into the padding right of a full-width line ends on the right of its last cell, so the last
+/// character is copied.
+#[gpui_kit::test]
+fn a_drag_past_the_right_edge_selects_the_last_character(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, panel, cx) = open_terminal(cx, &env, "Independent");
+    let (_, cols) = panel.read_with(cx, |p, _| p.active_grid_size()).expect("grid size");
+    let width: Vec<String> = cols.to_string().chars().map(String::from).collect();
+    let keystrokes = format!("p r i n t f space ' % 0 {} d \\ n ' space 7 enter", width.join(" "));
+    let full = format!("{}7", "0".repeat(cols - 1));
+    let at = echoed_row(&ws, &panel, cx, &keystrokes, &full);
+
+    // A fraction under one half past the last column: clamped alone, it would be the cell's left side.
+    drag(cx, at(cols as f32 - 0.9), at(cols as f32 + 0.2));
+    assert_eq!(copied(&ws, cx).as_deref(), Some("7"));
     close_terminal(&panel, cx);
 }
