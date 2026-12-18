@@ -287,6 +287,10 @@ pub fn bind_keys(cx: &mut App) {
         // T-288: no focus cycling inside the terminal; its on_key_down sends Tab/Shift-Tab to the shell.
         KeyBinding::new("tab", NoAction, Some("Terminal")),
         KeyBinding::new("shift-tab", NoAction, Some("Terminal")),
+        // T-680: ⌘↑/⌘↓ scroll the terminal (its on_key_down). ⌘↑ would run the Workspace's GoUp; ⌘↓ has only a
+        // Browser binding (OpenItems), so its guard just keeps the pair safe from a future Workspace binding.
+        KeyBinding::new("cmd-up", NoAction, Some("Terminal")),
+        KeyBinding::new("cmd-down", NoAction, Some("Terminal")),
         KeyBinding::new("alt-up", MoveSectionUp, Some(SIDEBAR_HEADING)),
         KeyBinding::new("alt-down", MoveSectionDown, Some(SIDEBAR_HEADING)),
         KeyBinding::new("cmd-z", Undo, Some(SHELF)),

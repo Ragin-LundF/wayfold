@@ -5,6 +5,7 @@
 //! panel entity, so hiding the panel never kills a shell.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,7 @@ use wayfold_core::terminal::{
 };
 
 mod agent;
+mod mouse;
 
 #[cfg(test)]
 pub(crate) use agent::{AGENT_JUMP_GRACE, AgentRow, FOLLOW_MODE_WHILE_AGENT, NOT_WHILE_AGENT, test_foreground};
@@ -39,6 +41,7 @@ pub(crate) use agent::{StatusBadge, state_icon};
 mod colors {
     pub const TERMINAL_BG: u32 = 0x111419;
     pub const TEXT: u32 = 0xa8d4b0;
+    pub const SELECTION: u32 = 0x2f4a6b;
 }
 
 /// Preferred terminal fonts, best first; the Nerd Font builds also carry the powerline glyphs of
@@ -135,6 +138,19 @@ pub struct TerminalPanel {
     mode_select: Entity<SelectState<Vec<&'static str>>>,
     focus_handle: FocusHandle,
     scroll_remainder: f32,
+    /// The painted grid's bounds and cell width, for mapping the mouse to cells.
+    grid_geometry: Rc<Cell<(Bounds<Pixels>, Pixels)>>,
+    /// A left-button drag is extending the selection.
+    selecting: bool,
+    /// Where the selection drag last was, also outside the grid.
+    drag_position: Point<Pixels>,
+    /// A timer scrolls while the selection drag is above or below the grid.
+    autoscrolling: bool,
+    /// Per button (left, middle, right): the press went to the program, so it is owed the release,
+    /// wherever that happens.
+    reported_presses: [bool; 3],
+    /// The cell of the last mouse report, so moves within one cell send nothing.
+    reported_cell: Option<(usize, usize)>,
     error: Option<SharedString>,
     /// Spawns still running on the pool; avoids a duplicate tab when the last one closes meanwhile.
     pending_spawns: usize,
@@ -188,6 +204,12 @@ impl TerminalPanel {
             mode_select,
             focus_handle: cx.focus_handle(),
             scroll_remainder: 0.,
+            grid_geometry: Rc::default(),
+            selecting: false,
+            drag_position: Point::default(),
+            autoscrolling: false,
+            reported_presses: [false; 3],
+            reported_cell: None,
             error: None,
             pending_spawns: 0,
             font: app_terminal_font(cx),
@@ -451,32 +473,51 @@ impl TerminalPanel {
         };
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
-        if modifiers.platform && keystroke.key == "v" {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                let bytes = tab.session.paste_bytes(&text);
-                tab.write_typed(bytes);
+        let command = modifiers.platform && !modifiers.control && !modifiers.alt && !modifiers.shift;
+        let option = modifiers.alt && !modifiers.control && !modifiers.platform && !modifiers.shift;
+        match keystroke.key.as_str() {
+            "c" if command => {
+                if let Some(text) = tab.session.selection_text() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                cx.stop_propagation();
+                return;
             }
-            cx.stop_propagation();
-            return;
+            "a" if command => {
+                tab.session.select_all();
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            // T-680: ⌘↑/⌘↓ jump to the top of the scrollback and back to the live screen, as in iTerm.
+            "up" | "down" if command => {
+                tab.session.scroll_to_end(keystroke.key == "up");
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            // ⌥↑/⌥↓ page through the scrollback; on the alternate screen they go to the program.
+            "up" | "down" if option && tab.session.scroll_page(keystroke.key == "up") => {
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            "v" if command => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    let bytes = tab.session.paste_bytes(&text);
+                    tab.session.clear_selection();
+                    tab.write_typed(bytes);
+                }
+                cx.stop_propagation();
+                return;
+            }
+            _ => {}
         }
         let mods = KeyMods { control: modifiers.control, alt: modifiers.alt, shift: modifiers.shift, platform: modifiers.platform };
         if let Some(bytes) = encode_key(&keystroke.key, keystroke.key_char.as_deref(), mods, tab.session.app_cursor()) {
+            tab.session.clear_selection();
             tab.write_typed(bytes);
             cx.stop_propagation();
-        }
-    }
-
-    fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(self.active) else {
-            return;
-        };
-        let line_height = line_height(terminal_font_size(cx));
-        self.scroll_remainder += event.delta.pixel_delta(line_height).y / line_height;
-        let lines = self.scroll_remainder.trunc();
-        if lines != 0. {
-            self.scroll_remainder -= lines;
-            tab.session.scroll(lines as i32);
-            cx.notify();
         }
     }
 
@@ -637,7 +678,7 @@ impl TerminalPanel {
             )
     }
 
-    fn render_grid(&self, font_size: Pixels) -> impl IntoElement {
+    fn render_grid(&self, font_size: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         let grid = div().id("terminal-grid").flex_1().min_h_0().overflow_hidden().px_2().py_1();
         let Some(tab) = self.tabs.get(self.active) else {
             return grid;
@@ -645,7 +686,9 @@ impl TerminalPanel {
         let snapshot = tab.session.snapshot();
         let session = Rc::clone(&tab.session);
         let font = self.font.clone();
+        let geometry = Rc::clone(&self.grid_geometry);
         let line_height = line_height(font_size);
+        let selection_drag = self.selecting.then(|| cx.listener(Self::on_selection_drag));
         grid.child(
             canvas(
                 move |bounds, window, _| {
@@ -654,9 +697,17 @@ impl TerminalPanel {
                     let cols = (bounds.size.width / cell_width).floor().max(1.) as u16;
                     let rows = (bounds.size.height / line_height).floor().max(1.) as u16;
                     session.resize(rows, cols);
+                    geometry.set((bounds, cell_width));
                     shape_rows(&snapshot, &font, font_size, cell_width, text_system)
                 },
                 move |bounds, rows, window, cx| {
+                    if let Some(on_drag) = selection_drag {
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Bubble {
+                                on_drag(event, window, cx);
+                            }
+                        });
+                    }
                     for (index, row) in rows.iter().enumerate() {
                         let origin = point(bounds.origin.x, bounds.origin.y + line_height * index as f32);
                         for (span, color) in &row.backgrounds {
@@ -698,8 +749,16 @@ impl Render for TerminalPanel {
                         .key_context("Terminal")
                         .on_key_down(cx.listener(Self::on_key_down))
                         .on_scroll(cx.listener(Self::on_scroll))
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus_handle.focus(window, cx)))
-                        .child(self.render_grid(terminal_font_size(cx))),
+                        .cursor(CursorStyle::IBeam)
+                        .on_any_mouse_down(cx.listener(Self::on_mouse_down))
+                        .on_mouse_move(cx.listener(Self::on_mouse_move))
+                        .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+                        .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+                        .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
+                        .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up_out))
+                        .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_mouse_up_out))
+                        .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_mouse_up_out))
+                        .child(self.render_grid(terminal_font_size(cx), cx)),
                 ),
         )
     }
@@ -884,10 +943,11 @@ pub(crate) fn shape_row(
     }
 }
 
-/// `(foreground, background)` after `inverse`; `None` is the panel's own background.
+/// `(foreground, background)` after `inverse` and the selection; `None` is the panel's own background.
 fn resolved_colors(style: CellStyle) -> (u32, Option<u32>) {
     let fg = style.fg.unwrap_or(colors::TEXT);
-    if style.inverse { (style.bg.unwrap_or(colors::TERMINAL_BG), Some(fg)) } else { (fg, style.bg) }
+    let (fg, bg) = if style.inverse { (style.bg.unwrap_or(colors::TERMINAL_BG), Some(fg)) } else { (fg, style.bg) };
+    (fg, if style.selected { Some(colors::SELECTION) } else { bg })
 }
 
 fn text_run(style: CellStyle, len: usize, font: &Font) -> TextRun {
@@ -937,6 +997,19 @@ impl TerminalPanel {
     /// The follow status the header shows for the active session.
     pub(crate) fn header_status(&self) -> String {
         self.tabs.get(self.active).map(|tab| prompt_status(&tab.follow)).unwrap_or_default()
+    }
+
+    pub(crate) fn grid_geometry(&self) -> (Bounds<Pixels>, Pixels) {
+        self.grid_geometry.get()
+    }
+
+    pub(crate) fn active_mouse_mode(&self) -> Option<wayfold_core::terminal::MouseMode> {
+        self.tabs.get(self.active).map(|tab| tab.session.mouse_mode())
+    }
+
+    /// The visible rows' text, trailing blanks trimmed.
+    pub(crate) fn visible_lines(&self) -> Vec<String> {
+        self.tabs.get(self.active).map(|tab| tab.session.snapshot().text_lines()).unwrap_or_default()
     }
 
     /// The active session's text, scrollback included. The session only shows one screen, so this

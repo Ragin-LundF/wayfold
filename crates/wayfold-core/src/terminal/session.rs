@@ -16,10 +16,13 @@ use std::thread;
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::{Config, Osc52, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+use super::keys::{MouseMode, MouseTracking};
 use super::osc::{OscScanner, ShellEvent};
 use super::process::{ForegroundProcess, ForegroundQuery, foreground_pgrp};
 use super::program_status::{AgentEvent, AgentStatus, MAX_TITLE_CHARS, PROBE_REPLY, plain_text};
@@ -33,6 +36,23 @@ const POLL_SLICE_MS: libc::c_int = 200;
 const MAX_PENDING_STATUSES: usize = 64;
 /// Why a [`SessionConfig::program`] session has no follow mode or "Sync now".
 pub const NO_SYNC_IN_PROGRAM: &str = "Folder sync works only in a local shell";
+
+/// What a click selects: a drag from one cell, a double-click's word, a triple-click's line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectKind {
+    Cells,
+    Words,
+    Lines,
+}
+
+/// A visible cell as a grid point, clamped to the screen, scrolled by the display offset.
+fn view_point<T>(term: &Term<T>, row: usize, col: usize, right_half: bool) -> (Point, Side) {
+    let grid = term.grid();
+    let row = row.min(grid.screen_lines().saturating_sub(1));
+    let col = col.min(grid.columns().saturating_sub(1));
+    let line = Line(row as i32 - grid.display_offset() as i32);
+    (Point::new(line, Column(col)), if right_half { Side::Right } else { Side::Left })
+}
 
 pub struct SessionConfig {
     pub cwd: PathBuf,
@@ -227,6 +247,25 @@ impl Session {
         self.mode().contains(TermMode::APP_CURSOR)
     }
 
+    /// The mouse modes the running program set.
+    pub fn mouse_mode(&self) -> MouseMode {
+        let mode = self.mode();
+        let tracking = if mode.contains(TermMode::MOUSE_MOTION) {
+            MouseTracking::Motion
+        } else if mode.contains(TermMode::MOUSE_DRAG) {
+            MouseTracking::Drag
+        } else if mode.contains(TermMode::MOUSE_REPORT_CLICK) {
+            MouseTracking::Click
+        } else {
+            MouseTracking::Off
+        };
+        MouseMode {
+            tracking,
+            sgr: mode.contains(TermMode::SGR_MOUSE),
+            alternate_scroll: mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL),
+        }
+    }
+
     pub fn resize(&self, rows: u16, cols: u16) {
         let (rows, cols) = (rows.max(1), cols.max(1));
         let mut shared = lock(&self.shared);
@@ -237,9 +276,72 @@ impl Session {
         let _ = self.master.resize(pty_size(rows, cols));
     }
 
-    /// Scrolls the view into the scrollback; positive goes up.
-    pub fn scroll(&self, lines: i32) {
-        lock(&self.shared).term.scroll_display(Scroll::Delta(lines));
+    /// Scrolls the view into the scrollback; positive goes up. `false`: the view was already at that end.
+    pub fn scroll(&self, lines: i32) -> bool {
+        let term = &mut lock(&self.shared).term;
+        let before = term.grid().display_offset();
+        term.scroll_display(Scroll::Delta(lines));
+        term.grid().display_offset() != before
+    }
+
+    /// Scrolls the view to the oldest scrollback line (`top`) or back to the live screen.
+    pub fn scroll_to_end(&self, top: bool) {
+        lock(&self.shared).term.scroll_display(if top { Scroll::Top } else { Scroll::Bottom });
+    }
+
+    /// Scrolls the view one page into the scrollback (`up`) or back towards the live screen.
+    /// `false` on the alternate screen, which has no scrollback: the key belongs to the program there.
+    pub fn scroll_page(&self, up: bool) -> bool {
+        let term = &mut lock(&self.shared).term;
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            return false;
+        }
+        term.scroll_display(if up { Scroll::PageUp } else { Scroll::PageDown });
+        true
+    }
+
+    /// Starts a mouse selection at a visible cell; `right_half` is the side of the cell clicked.
+    pub fn select_start(&self, row: usize, col: usize, right_half: bool, kind: SelectKind) {
+        let mut shared = lock(&self.shared);
+        let (point, side) = view_point(&shared.term, row, col, right_half);
+        let ty = match kind {
+            SelectKind::Cells => SelectionType::Simple,
+            SelectKind::Words => SelectionType::Semantic,
+            SelectKind::Lines => SelectionType::Lines,
+        };
+        shared.term.selection = Some(Selection::new(ty, point, side));
+    }
+
+    /// Moves the end of the selection to a visible cell, as a drag does.
+    pub fn select_extend(&self, row: usize, col: usize, right_half: bool) {
+        let mut shared = lock(&self.shared);
+        let (point, side) = view_point(&shared.term, row, col, right_half);
+        if let Some(selection) = shared.term.selection.as_mut() {
+            selection.update(point, side);
+        }
+    }
+
+    /// Selects the whole scrollback and screen.
+    pub fn select_all(&self) {
+        let mut shared = lock(&self.shared);
+        let (top, bottom) = (shared.term.topmost_line(), shared.term.bottommost_line());
+        let mut selection = Selection::new(SelectionType::Lines, Point::new(top, Column(0)), Side::Left);
+        selection.update(Point::new(bottom, Column(0)), Side::Right);
+        shared.term.selection = Some(selection);
+    }
+
+    pub fn clear_selection(&self) {
+        lock(&self.shared).term.selection = None;
+    }
+
+    /// True while a non-empty selection exists.
+    pub fn has_selection(&self) -> bool {
+        lock(&self.shared).term.selection.as_ref().is_some_and(|selection| !selection.is_empty())
+    }
+
+    /// The selected text, `None` when nothing is selected.
+    pub fn selection_text(&self) -> Option<String> {
+        lock(&self.shared).term.selection_to_string().filter(|text| !text.is_empty())
     }
 
     pub fn snapshot(&self) -> TerminalSnapshot {
@@ -639,11 +741,55 @@ mod tests {
     }
 
     #[test]
+    fn a_selection_drags_cells_double_clicks_words_and_marks_the_snapshot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = spawn("/bin/sh", dir.path(), false);
+        session.write(b"echo 'error: no such file'\r".to_vec());
+        let snap = wait_for(&session, "echo output", |snap| snap.text_lines().iter().any(|line| line == "error: no such file"));
+        let row = snap.text_lines().iter().position(|line| line == "error: no such file").expect("row");
+        assert_eq!(session.selection_text(), None);
+        session.select_start(row, 0, false, SelectKind::Cells);
+        assert!(!session.has_selection(), "a click without a drag selects nothing");
+
+        session.select_extend(row, 4, true);
+        assert!(session.has_selection());
+        assert_eq!(session.selection_text().as_deref(), Some("error"));
+        let marked: String = session.snapshot().rows[row].iter().filter(|cell| cell.style.selected).map(|cell| cell.ch).collect();
+        assert_eq!(marked, "error", "the snapshot marks the selected cells");
+
+        session.select_start(row, 11, false, SelectKind::Words);
+        assert_eq!(session.selection_text().as_deref(), Some("such"));
+        session.select_start(row, 3, false, SelectKind::Lines);
+        assert_eq!(session.selection_text().as_deref(), Some("error: no such file\n"));
+        session.clear_selection();
+        assert_eq!(session.selection_text(), None);
+        assert!(!session.has_selection());
+        session.select_all();
+        assert!(session.selection_text().is_some_and(|text| text.contains("error: no such file")));
+    }
+
+    #[test]
+    fn a_wide_char_is_marked_when_only_its_second_column_is_selected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = spawn("/bin/sh", dir.path(), false);
+        session.write(b"printf '\\346\\227\\245\\346\\234\\254\\n'\r".to_vec());
+        let snap = wait_for(&session, "wide output", |snap| snap.text_lines().iter().any(|line| line == "日本"));
+        let row = snap.text_lines().iter().position(|line| line == "日本").expect("row");
+
+        session.select_start(row, 1, false, SelectKind::Cells);
+        session.select_extend(row, 1, true);
+        let marked: String = session.snapshot().rows[row].iter().filter(|cell| cell.style.selected).map(|cell| cell.ch).collect();
+        assert_eq!(marked, "日", "the spacer column of 日 is selected, so 日 is drawn selected");
+    }
+
+    #[test]
     fn scrollback_is_capped() {
         let dir = tempfile::tempdir().expect("tempdir");
         let session = spawn("/bin/sh", dir.path(), false);
         session.write(b"i=0; while [ $i -lt 10100 ]; do echo line$i; i=$((i+1)); done; echo done\r".to_vec());
         wait_for(&session, "loop end", |snap| snap.text_lines().iter().any(|line| line == "done"));
+        assert!(!session.scroll(-1), "the live screen is the bottom end");
+        assert!(session.scroll(1), "the scrollback is above it");
         let shared = lock(&session.shared);
         assert!(shared.term.grid().history_size() <= SCROLLBACK_LINES);
         assert!(shared.term.grid().history_size() >= SCROLLBACK_LINES - 24);
