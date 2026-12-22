@@ -294,6 +294,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-up", MoveSectionUp, Some(SIDEBAR_HEADING)),
         KeyBinding::new("alt-down", MoveSectionDown, Some(SIDEBAR_HEADING)),
         KeyBinding::new("cmd-z", Undo, Some(SHELF)),
+        // Return is a dialog's default button wherever the focus is, as on macOS; gpui-component would press the
+        // focused button, which is Cancel when a confirm dialog opens. Space presses the focused one.
+        KeyBinding::new("enter", gpui_kit::base::actions::Confirm { secondary: false }, Some("DialogContent")),
         KeyBinding::new("alt-enter", gpui_kit::base::actions::Confirm { secondary: true }, Some(MOVE_TO)),
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-m", MinimizeWindow, None),

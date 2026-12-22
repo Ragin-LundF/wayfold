@@ -388,7 +388,7 @@ fn rd05_a_sidebar_hidden_in_another_window_gives_up_the_focus_here_too(cx: &mut 
     let env = Env::new(&[]);
     let (first, cx) = open(cx, &env);
     cx.update(|_, cx| crate::ui::shell::windows::init(cx));
-    let (handle, second) = cx.update(|_, cx| crate::ui::shell::windows::open_main_window(cx, crate::ui::shell::workspace::Start::Restore));
+    let (handle, second) = crate::ui_tests::harness::open_main_window(cx, crate::ui::shell::workspace::Start::Restore);
     let mut second_cx = VisualTestContext::from_window(handle, cx);
     focus_heading(&mut second_cx, Tags);
 

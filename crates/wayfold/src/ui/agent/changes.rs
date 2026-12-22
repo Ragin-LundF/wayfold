@@ -242,6 +242,9 @@ impl Workspace {
         {
             self.dialog_view = Some(AnyView::from(view.clone()).downgrade());
         }
+        // The dialog would focus its first control, a row's button, and Return would show that file instead of closing.
+        let close = cx.focus_handle();
+        let close_focus = close.clone();
         dialog_chrome::open(window, cx, move |dialog, _, cx| {
             let empty = view.read(cx).sessions.is_empty();
             let (copy, clear) = (view.clone(), view.clone());
@@ -258,8 +261,14 @@ impl Workspace {
                             .on_click(move |_, _, cx| clear.update(cx, |v, cx| v.clear(cx))),
                     )
                     .child(div().flex_1())
-                    .child(primary_button("agent-changes-close").label("Close").on_click(|_, window, cx| window.close_dialog(cx))),
+                    .child(
+                        primary_button("agent-changes-close")
+                            .label("Close")
+                            .track_focus(&close)
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
             )
         });
+        close_focus.focus(window, cx);
     }
 }

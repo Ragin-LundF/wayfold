@@ -52,6 +52,7 @@ fn entry(url: &str, saved: bool) -> ServerEntry {
         saved,
         alias: None,
         connection: None,
+        key_file: None,
     }
 }
 
@@ -600,7 +601,7 @@ fn t20_the_eject_button_ejects_and_tabs_inside_in_every_window_move_home(cx: &mu
         w.panes[0].new_tab();
         w.navigate(env.work(), cx);
     });
-    let (_, second) = cx.update(|_, cx| crate::ui::shell::windows::open_main_window(cx, Start::Folder(photos.clone())));
+    let (_, second) = crate::ui_tests::harness::open_main_window(cx, Start::Folder(photos.clone()));
     settle(&ws, cx);
 
     let id = format!("eject-{}", photos.display());
@@ -771,7 +772,7 @@ fn t20_ejecting_the_same_share_from_two_windows_runs_one_eject(cx: &mut TestAppC
     let env = Env::new(&[]);
     let (ws, cx) = open(cx, &env);
     let photos = mounted_photos(&ws, cx, &env);
-    let (_, second) = cx.update(|_, cx| crate::ui::shell::windows::open_main_window(cx, Start::Folder(env.work())));
+    let (_, second) = crate::ui_tests::harness::open_main_window(cx, Start::Folder(env.work()));
     let volume = ws.read_with(cx, |w, _| w.volumes.clone());
     second.update(cx, |w, _| w.volumes = volume);
     settle(&ws, cx);

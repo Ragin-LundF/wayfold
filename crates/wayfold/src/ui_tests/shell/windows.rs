@@ -41,7 +41,7 @@ fn window_of(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> AnyWindowHan
 }
 
 fn open_second(cx: &mut VisualTestContext, start: Start) -> Entity<Workspace> {
-    let (_, ws) = cx.update(|_, cx| windows::open_main_window(cx, start));
+    let (_, ws) = crate::ui_tests::harness::open_main_window(cx, start);
     ws
 }
 
@@ -395,6 +395,7 @@ fn t17_after_the_last_window_closed_new_window_opens_a_restored_primary_window(c
 
     // No window is active now, so the action reaches the app-level handler, as Cmd+N from the menu does.
     (**cx).update(|cx| cx.dispatch_action(&NewWindow));
+    cx.run_until_parked();
     let workspaces = main_workspaces(cx);
     assert_eq!(workspaces.len(), 1, "New Window opened a main window");
     let ws = workspaces[0].clone();
@@ -426,6 +427,7 @@ fn t17_reopening_right_after_the_last_close_restores_the_newest_prefs_and_sessio
 
     // No wait for a disk write: the reopened window must not read older files.
     (**cx).update(windows::reopen);
+    cx.run_until_parked();
     let ws = main_workspaces(cx)[0].clone();
     settle(&ws, cx);
     assert_eq!(ws.read_with(cx, |w, _| (w.tab().location.clone(), w.tab().view, w.prefs.preview_width)), (photos, ViewMode::Icons, 480.));
@@ -440,7 +442,8 @@ fn t17_an_open_url_with_no_window_opens_one_at_the_folder(cx: &mut TestAppContex
     init_windows(cx);
     close_last(cx, ws);
 
-    (**cx).update(|cx| windows::open_paths(vec![photos.clone()], cx));
+    let opened = (**cx).update(|cx| windows::open_paths(vec![photos.clone()], cx));
+    cx.foreground_executor.block_test(opened).unwrap();
     let workspaces = main_workspaces(cx);
     assert_eq!(workspaces.len(), 1, "a window opened for the folder");
     let ws = workspaces[0].clone();
@@ -448,5 +451,6 @@ fn t17_an_open_url_with_no_window_opens_one_at_the_folder(cx: &mut TestAppContex
     assert_eq!(ws.read_with(cx, |w, _| (w.is_primary(), w.tab().location.clone())), (true, photos));
 
     (**cx).update(windows::reopen);
+    cx.run_until_parked();
     assert_eq!(main_workspaces(cx).len(), 1, "a Dock click with a main window open adds none");
 }

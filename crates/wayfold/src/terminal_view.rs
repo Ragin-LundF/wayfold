@@ -886,7 +886,7 @@ fn shape_rows(
 /// glyph from a fallback font (powerline, CJK, emoji) cannot shift the rest of the row.
 /// Backgrounds are painted per cell span, not by the line: force-width leaves `layout.width` at the
 /// shaped width, so a line-painted background would end off the grid.
-// gpui-pre's force-width snapping treats a glyph narrower than half a cell as a combining mark,
+// gpui's force-width snapping treats a glyph narrower than half a cell as a combining mark,
 // so the glyphs after it shift one column left. Rare in terminal fonts, so noted, not fixed.
 pub(crate) fn shape_row(
     row: &[SnapshotCell],

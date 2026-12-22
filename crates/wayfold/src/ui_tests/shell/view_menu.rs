@@ -2,7 +2,6 @@
 
 use super::harness::{Env, activate, open, settle};
 use crate::app::actions::{ModeStack, ToggleHidden, ViewIcons};
-use crate::ui::shell::windows;
 use crate::ui::shell::workspace::{Start, Workspace};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Entity, OwnedMenuItem, TestAppContext, VisualTestContext};
@@ -58,7 +57,7 @@ fn view_menu_follows_the_frontmost_window(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt"]);
     let (first, cx) = open(cx, &env);
     draw(&first, cx);
-    let (second_window, second) = cx.update(|_, cx| windows::open_main_window(cx, Start::Folder(env.work())));
+    let (second_window, second) = crate::ui_tests::harness::open_main_window(cx, Start::Folder(env.work()));
     second.update(cx, |w, cx| w.set_view(crate::app::state::ViewMode::Icons, cx));
     let mut second_cx = VisualTestContext::from_window(second_window, cx);
     second_cx.update(|window, _| window.activate_window());

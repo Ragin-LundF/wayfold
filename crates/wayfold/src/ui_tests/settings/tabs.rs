@@ -98,16 +98,15 @@ fn th03_theme_swatch_click_switches_the_palette_at_once_and_saves(cx: &mut TestA
 }
 
 #[gpui_kit::test]
-fn th03_theme_swatches_are_reachable_by_tab_and_picked_with_space(cx: &mut TestAppContext) {
+fn th03_theme_swatches_are_reachable_by_tab_and_picked_with_the_arrows(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt"]);
     let (ws, cx) = open(cx, &env);
     keys(&ws, cx, "cmd-, cmd-4");
-    tab_to(&ws, cx, "settings-theme-jade");
-    cx.update(|window, cx| window.press("space", cx));
-    settle(&ws, cx);
+    tab_to(&ws, cx, "settings-theme-glacier");
+    arrow_to(&ws, cx, "settings-theme-jade");
     assert_eq!(settings(cx).theme, Theme::Jade);
     assert_eq!(checked(cx, "settings-theme-jade"), Some(true));
-    assert!(dialog_open(cx), "Space picks the theme and keeps Settings open");
+    assert!(dialog_open(cx), "the arrows pick the theme and keep Settings open");
 }
 
 /// D7: Reset appearance restores theme, accent, compact rows, artwork, contrast, text size and terminal font only.
@@ -180,6 +179,21 @@ fn tab_to(ws: &Entity<Workspace>, cx: &mut VisualTestContext, id: &'static str) 
         keys(ws, cx, "tab");
     }
     panic!("Tab never reached {id}");
+}
+
+/// Presses → until the swatch `id` has focus: a row of swatches is one Tab stop, the arrows move and choose inside it.
+fn arrow_to(ws: &Entity<Workspace>, cx: &mut VisualTestContext, id: &'static str) {
+    for _ in 0..12 {
+        if cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.find(id).focused()
+        }) == Some(true)
+        {
+            return;
+        }
+        keys(ws, cx, "right");
+    }
+    panic!("the arrows never reached {id}");
 }
 
 /// RD-03: a swatch click sets the highlight color at once, recolors the palette, saves it and marks the swatch.
@@ -261,19 +275,15 @@ fn rd03_highlight_swatches_are_reachable_by_keyboard(cx: &mut TestAppContext) {
     let env = Env::new(&["a.txt"]);
     let (ws, cx) = open(cx, &env);
     keys(&ws, cx, "cmd-, cmd-4");
-    tab_to(&ws, cx, "settings-accent-green");
-    // Key down and up: a focused control is pressed on key up.
-    cx.update(|window, cx| window.press("space", cx));
-    settle(&ws, cx);
+    tab_to(&ws, cx, "settings-accent-default");
+    arrow_to(&ws, cx, "settings-accent-green");
     assert_eq!(settings(cx).accent, Accent::Green);
-    assert!(dialog_open(cx), "Space picks the color and keeps Settings open");
+    assert!(dialog_open(cx), "the arrows pick the color and keep Settings open");
 
-    keys(&ws, cx, "tab");
-    assert_eq!(cx.update(|window, _| window.find("settings-accent-graphite").focused()), Some(true));
     cx.update(|window, cx| window.press("enter", cx));
     settle(&ws, cx);
     assert!(!dialog_open(cx), "Return on a focused swatch is the dialog's Done");
-    assert_eq!(settings(cx).accent, Accent::Green, "Return does not pick the focused swatch");
+    assert_eq!(settings(cx).accent, Accent::Green, "Return keeps the color");
 }
 
 /// The General tab is taller than its fixed-height body: Tab must bring the last control into view.

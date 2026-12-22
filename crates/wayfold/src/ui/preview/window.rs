@@ -99,43 +99,49 @@ impl Workspace {
         }));
     }
 
-    /// Opens or closes the panel window to match `preview_open` and the saved mode. Deferred:
-    /// opening draws the panel at once, and its render reads this workspace.
+    /// Opens or closes the panel window to match `preview_open` and the saved mode. The window opens
+    /// later, so what is wanted is checked again once it is there.
     pub(crate) fn sync_preview_window(&mut self, cx: &mut Context<Self>) {
         let wanted = self.preview_open && self.prefs.preview_window;
         if !wanted && let Some(panel) = self.preview_window.take() {
             cx.defer(move |cx| {
                 panel.update(cx, |_, window, _| window.remove_window()).ok();
             });
-        } else if wanted && self.preview_window.is_none() {
-            let ws = cx.entity().downgrade();
-            cx.defer(move |cx| open_panel(ws, cx));
+        } else if wanted && self.preview_window.is_none() && !self.preview_window_opening {
+            self.open_preview_window(cx);
         }
     }
-}
 
-fn open_panel(ws: WeakEntity<Workspace>, cx: &mut App) {
-    let Some(entity) = ws.upgrade() else { return };
-    let w = entity.read(cx);
-    // Re-checked here: the state may have changed (or a panel opened) since the defer.
-    if !(w.preview_open && w.prefs.preview_window) || w.preview_window.is_some() {
-        return;
-    }
-    let main = w.main_window;
-    let title = inspector_title(w.mode);
-    let (bounds, display_id) = saved_panel_bounds(w, cx).unwrap_or_else(|| (Bounds::centered(None, size(px(420.), px(560.)), cx), None));
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        display_id,
-        window_min_size: Some(size(px(240.), px(200.))),
-        titlebar: Some(TitlebarOptions { title: Some(title.into()), ..Default::default() }),
-        kind: WindowKind::Floating,
-        focus: false,
-        ..Default::default()
-    };
-    match gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| PreviewPanel::new(entity.clone(), main, window, cx))) {
-        Ok((handle, _)) => entity.update(cx, |w, _| w.preview_window = Some(handle)),
-        Err(e) => tracing::warn!("opening the preview window failed: {e}"),
+    fn open_preview_window(&mut self, cx: &mut Context<Self>) {
+        let (bounds, display_id) =
+            saved_panel_bounds(self, cx).unwrap_or_else(|| (Bounds::centered(None, size(px(420.), px(560.)), cx), None));
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
+            window_min_size: Some(size(px(240.), px(200.))),
+            titlebar: Some(TitlebarOptions { title: Some(inspector_title(self.mode).into()), ..Default::default() }),
+            kind: WindowKind::Floating,
+            focus: false,
+            ..Default::default()
+        };
+        let (entity, main) = (cx.entity(), self.main_window);
+        let opened = gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| PreviewPanel::new(entity, main, window, cx)));
+        self.preview_window_opening = true;
+        cx.spawn(async move |ws, cx| {
+            let opened = opened.await;
+            ws.update(cx, |w, cx| {
+                w.preview_window_opening = false;
+                match opened {
+                    Ok((handle, _)) => {
+                        w.preview_window = Some(handle);
+                        w.sync_preview_window(cx);
+                    }
+                    Err(e) => tracing::warn!("opening the preview window failed: {e}"),
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 }
 

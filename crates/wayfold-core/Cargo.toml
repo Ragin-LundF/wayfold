@@ -52,7 +52,7 @@ base64 = "0.23"
 security-framework = { version = "3.7.0", default-features = false }
 # SFTP client (NW-94): pinned on purpose (russh pins release-candidate ssh-key crates); `ring`
 # instead of aws-lc-rs, already built for rustls. Update both together and deliberately.
-russh = { version = "=0.66.1", default-features = false, features = ["ring", "key-rsa", "key-ecdsa", "key-encryption", "kex-ecdh", "cipher-aes-gcm", "cipher-aes-ctr"] }
+russh = { version = "=0.66.2", default-features = false, features = ["ring", "key-rsa", "key-ecdsa", "key-encryption", "kex-ecdh", "cipher-aes-gcm", "cipher-aes-ctr"] }
 russh-sftp = { version = "=4.0.0", features = ["raw-string"] }
 tokio = { version = "1.54", default-features = false, features = ["rt", "net", "time", "sync", "io-util"] }
 zeroize = "1.9"
@@ -60,7 +60,7 @@ zip = "9.8"
 tar = "0.4.46"
 flate2 = "1.1"
 zstd = "0.14"
-sevenz-rust2 = "0.27"
+sevenz-rust2 = "0.29"
 unrar = "0.5.8"
 
 [dev-dependencies]

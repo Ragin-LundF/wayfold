@@ -72,34 +72,45 @@ fn new_window(cx: &mut App) {
 /// windows are only minimized (macOS shows those again itself).
 pub fn reopen(cx: &mut App) {
     if main_workspaces(cx).is_empty() {
-        open_main_window(cx, Start::Restore);
+        open_main_window(cx, Start::Restore).detach_and_log_err(cx);
     }
 }
 
 /// Paths macOS asks to open: new tabs in the target window; with none open, in a fresh primary
-/// window, as on a cold start.
-pub fn open_paths(paths: Vec<PathBuf>, cx: &mut App) {
-    let workspace = target_workspace(cx).unwrap_or_else(|| open_main_window(cx, Start::Restore).1);
-    workspace.update(cx, |w, cx| w.open_external(paths, cx));
-}
-
-/// Opens a secondary main window for each folder. Deferred: a new window draws at once and must
-/// not open inside a Workspace update.
-pub fn open_folder_windows(dirs: Vec<PathBuf>, cx: &mut App) {
-    for dir in dirs {
-        cx.defer(move |cx| {
-            open_main_window(cx, Start::Folder(dir));
-        });
+/// window, as on a cold start. Await the task before the next call, which would not find a window
+/// that is still opening and open another.
+pub fn open_paths(paths: Vec<PathBuf>, cx: &mut App) -> Task<Result<()>> {
+    if let Some(workspace) = target_workspace(cx) {
+        workspace.update(cx, |w, cx| w.open_external(paths, cx));
+        return Task::ready(Ok(()));
     }
+    let opened = open_main_window(cx, Start::Restore);
+    cx.spawn(async move |cx| {
+        let (_, workspace) = opened.await?;
+        workspace.update(cx, |w, cx| w.open_external(paths, cx));
+        Ok(())
+    })
 }
 
-/// Opens a main window with its own Workspace.
-pub fn open_main_window(cx: &mut App, start: Start) -> (AnyWindowHandle, Entity<Workspace>) {
+/// Opens a secondary main window for each folder, one after the other: each is placed next to the
+/// windows already open.
+pub fn open_folder_windows(dirs: Vec<PathBuf>, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        for dir in dirs {
+            if let Err(e) = cx.update(|cx| open_main_window(cx, Start::Folder(dir))).await {
+                tracing::warn!("opening a window failed: {e}");
+            }
+        }
+    })
+    .detach();
+}
+
+/// Opens a main window with its own Workspace; it is open once the task is done. Dropping the task cancels it.
+pub fn open_main_window(cx: &mut App, start: Start) -> Task<Result<(AnyWindowHandle, Entity<Workspace>)>> {
     let cascade = px(CASCADE * (main_workspaces(cx).len() % 10) as f32);
     let mut bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
     bounds.origin += point(cascade, cascade);
     gpui_kit::open_window(main_window_options(bounds), cx, |window, cx| cx.new(|cx| Workspace::new(start, window, cx)))
-        .expect("open main window")
 }
 
 /// NW-05: the toolbar is the title bar (`component::TitleBar` drags and zooms); the title stays for the

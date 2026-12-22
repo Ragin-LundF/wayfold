@@ -15,8 +15,9 @@ fn req(mode: TransferMode, sources: &[&Path], dest: &Path) -> TransferRequest {
     }
 }
 
+/// Slow enough that even 2 MiB (32 chunks) outlasts the 100 ms progress interval on an idle Mac.
 fn slow() -> Tuning {
-    Tuning { chunk: 64 << 10, chunk_delay: Duration::from_millis(2), ..Tuning::default() }
+    Tuning { chunk: 64 << 10, chunk_delay: Duration::from_millis(8), ..Tuning::default() }
 }
 
 /// Collects events until the final state, calling `on` for each one.

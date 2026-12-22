@@ -5,8 +5,8 @@ use crate::ui::shell::workspace::{Start, Workspace};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AppContext as _, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ScrollDelta, ScrollEvent, TestAppContext,
-    VisualTestContext, WindowOptions, point, px,
+    AnyWindowHandle, AppContext as _, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ScrollDelta, ScrollEvent,
+    TestAppContext, VisualTestContext, WindowOptions, point, px,
 };
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -124,13 +124,19 @@ pub fn start_with(cx: &mut TestAppContext, start: Start) -> (Entity<Workspace>, 
     OPENED_APP.set(Some(cx.clone()));
     // Listing runs on real worker threads, so the scheduler may park while waiting for them.
     cx.executor().allow_parking();
-    let (handle, ws) = cx
-        .update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| cx.new(|cx| Workspace::new(start, window, cx))))
-        .expect("open test window");
+    let opened =
+        cx.update(|cx| gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| cx.new(|cx| Workspace::new(start, window, cx))));
+    let (handle, ws) = cx.foreground_executor.block_test(opened).expect("open test window");
     if seed_saved.is_err() {
         cx.update(crate::app::settings_model::report_save_failure);
     }
     (ws, VisualTestContext::from_window(handle, cx).into_mut())
+}
+
+/// Another main window, as the app opens it.
+pub fn open_main_window(cx: &mut VisualTestContext, start: Start) -> (AnyWindowHandle, Entity<Workspace>) {
+    let opened = cx.update(|_, cx| crate::ui::shell::windows::open_main_window(cx, start));
+    cx.foreground_executor.block_test(opened).expect("open main window")
 }
 
 /// Runs foreground work until the active tab's listing has finished (max 5 s of real time).

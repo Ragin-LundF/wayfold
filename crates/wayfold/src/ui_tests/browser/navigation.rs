@@ -329,11 +329,10 @@ fn u28_tabs_paths_and_views_are_restored_on_the_next_open(cx: &mut TestAppContex
 fn reopen(cx: &mut VisualTestContext) -> (Entity<Workspace>, &mut VisualTestContext) {
     use gpui_kit::{AppContext as _, WindowOptions};
     let app: &mut TestAppContext = cx;
-    let (handle, ws) = app
-        .update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| cx.new(|cx| Workspace::new(Start::Restore, window, cx)))
-        })
-        .expect("open second window");
+    let opened = app.update(|cx| {
+        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| cx.new(|cx| Workspace::new(Start::Restore, window, cx)))
+    });
+    let (handle, ws) = app.foreground_executor.block_test(opened).expect("open second window");
     let vcx = VisualTestContext::from_window(handle, app).into_mut();
     settle(&ws, vcx);
     (ws, vcx)

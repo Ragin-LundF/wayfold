@@ -17,7 +17,7 @@ serde_json.workspace = true
 async-channel.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-notify = "8.2"
+notify = "9.0"
 url = "2"
 # Only for `image::Frame`, the pixel buffer GPUI's `RenderImage` is built from.
 image = { version = "0.25", default-features = false }

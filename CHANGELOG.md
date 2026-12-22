@@ -2,6 +2,18 @@
 
 All notable changes to WayFold are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 1.6.0 - 2026-12-22
+
+### Added
+- **Refresh button.** Each pane has a Refresh button next to List, Icons and Columns. It reads that pane's folder again and leaves the other pane alone, which helps most on SFTP servers, where WayFold is not told about changes.
+- **Remember credentials for SFTP.** The sign-in sheet now remembers a key file, with or without a passphrase, as well as a password, so the next connect and Reconnect need no sheet. The path of the key file is kept in WayFold's server list; passwords and passphrases are kept only in your macOS Keychain. If the Keychain refuses to save, WayFold says so.
+
+### Changed
+- **UI framework updated** to GPUI Kit 1.1 and GPUI 0.3. A dialog now starts with its first control focused; Return is still its default button. In Settings, a row of theme or color swatches is one Tab stop, and the arrow keys choose inside it. Long right-click menus scroll when the window is too low for them.
+
+### Fixed
+- **Refresh in Columns view** reads every visible column again, not only the current folder.
+
 ## 1.5.0 - 2026-12-18
 
 ### Added
