@@ -274,6 +274,8 @@ pub struct Workspace {
     pub preview_open: bool,
     /// The floating preview panel while it is open (`prefs.preview_window` mode).
     pub preview_window: Option<AnyWindowHandle>,
+    /// The panel window was asked for and is not open yet.
+    pub(crate) preview_window_opening: bool,
     /// This workspace's own window; the panel hands the keyboard back to it.
     pub main_window: AnyWindowHandle,
     /// Debounced prefs save while the side pane is dragged or the panel moves.
@@ -506,6 +508,7 @@ impl Workspace {
             standard_tags: theme::TAGS.iter().filter_map(|&(name, _)| Some((name, wfs::tags::standard(name)?))).collect(),
             preview_open: false,
             preview_window: None,
+            preview_window_opening: false,
             main_window: window.window_handle(),
             pending_save: None,
             shelf_planning: false,
@@ -764,17 +767,29 @@ impl Workspace {
     }
 
     fn dirs_of_tabs(&self, keep: impl Fn(&Tab) -> bool) -> HashSet<PathBuf> {
-        let mut s = HashSet::new();
-        for t in self.panes.iter().map(|p| p.tab()).filter(|t| keep(t)) {
-            s.extend(t.tree_dirs().cloned());
-            if t.view == ViewMode::Columns {
-                s.extend(crate::ui::browser::column_dirs(&t.location));
-                if let Some(c) = &t.cursor {
-                    s.insert(c.clone());
-                }
-            }
+        self.panes.iter().map(|p| p.tab()).filter(|t| keep(t)).flat_map(Self::tab_dirs).collect()
+    }
+
+    /// The folders `t` shows: its tree, or every column in column view.
+    fn tab_dirs(t: &Tab) -> HashSet<PathBuf> {
+        let mut s: HashSet<PathBuf> = t.tree_dirs().cloned().collect();
+        if t.view == ViewMode::Columns {
+            s.extend(crate::ui::browser::column_dirs(&t.location));
+            s.extend(t.cursor.clone());
         }
         s
+    }
+
+    /// Lists everything the active pane shows again; the other pane is left alone.
+    pub(crate) fn refresh_active(&mut self, cx: &mut Context<Self>) {
+        if self.tab().overview {
+            return crate::ui::tools::overview::reload(self, cx);
+        }
+        for dir in Self::tab_dirs(self.tab()) {
+            self.load(dir, cx);
+        }
+        // A commit in the own terminal only writes inside `.git`, which the watcher ignores.
+        self.request_all_git_status(cx);
     }
 
     /// Load any visible folder not cached; refresh watches; evict cache.
@@ -1409,16 +1424,7 @@ impl Workspace {
             .on_action(cx.listener(|w, _: &GoToOverview, _, cx| w.show_overview(cx)))
             .on_action(cx.listener(|w, _: &GoToPath, window, cx| w.start_path_edit(window, cx)))
             .on_action(cx.listener(|w, _: &FocusPath, window, cx| w.start_path_edit(window, cx)))
-            .on_action(cx.listener(|w, _: &Refresh, _, cx| {
-                if w.tab().overview {
-                    return crate::ui::tools::overview::reload(w, cx);
-                }
-                for dir in w.tab().tree_dirs().cloned().collect::<Vec<_>>() {
-                    w.load(dir, cx);
-                }
-                // A commit in the own terminal only writes inside `.git`, which the watcher ignores.
-                w.request_all_git_status(cx);
-            }))
+            .on_action(cx.listener(|w, _: &Refresh, _, cx| w.refresh_active(cx)))
             .on_action(cx.listener(|w, _: &NewTab, _, cx| {
                 w.panes[w.active_pane].new_tab();
                 w.after_location_change(cx);

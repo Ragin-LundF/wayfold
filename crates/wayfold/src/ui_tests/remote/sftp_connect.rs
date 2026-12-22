@@ -33,6 +33,8 @@ const BREAKS_CONNECTION: &str = "breaks-connection";
 const KEY_REFUSED: &str = "key-refused";
 /// A key file name the fake cannot read (a local error, not the server's).
 const UNREADABLE_KEY: &str = "id_unreadable";
+/// A key file name that logs in without a passphrase.
+const PLAIN_KEY: &str = "id_plain";
 /// A remote folder the fake denies.
 const LOCKED: &str = "/locked";
 
@@ -117,7 +119,7 @@ impl Connector for FakeServer {
                     KEY_REFUSED => SftpError::AuthFailed,
                     _ => SftpError::WrongPassphrase,
                 };
-                (format!("key:{}:{passphrase}", path.display()), passphrase == PASSPHRASE, failure)
+                (format!("key:{}:{passphrase}", path.display()), passphrase == PASSPHRASE || path.ends_with(PLAIN_KEY), failure)
             }
         };
         self.logins.lock().unwrap().push(login);
@@ -407,6 +409,73 @@ fn nw96_remember_stores_exactly_the_password_and_the_next_connect_reads_it(cx: &
     start(&ws, cx, "sftp://me@remember.test");
     connected_to(&ws, cx, "me@remember.test:22");
     assert_eq!(&fake.logins()[2..], ["agent", "password:right-pw-31"], "no sheet: the remembered password after the agent");
+}
+
+fn type_key_file(ws: &Entity<Workspace>, view: &Entity<SftpConnectView>, cx: &mut VisualTestContext, path: &str) {
+    click(ws, cx, "sftp-method-key");
+    cx.update(|window, cx| view.read(cx).key_file.focus_handle(cx).focus(window, cx));
+    keys(ws, cx, "cmd-a backspace");
+    cx.simulate_input(path);
+    settle(ws, cx);
+}
+
+#[gpui_kit::test]
+fn a_remembered_key_file_logs_in_without_a_sheet_with_and_without_a_passphrase(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, cx) = open(cx, &env);
+    let fake = install(&env, cx, false);
+    for (host, key, passphrase) in [("plainkey.test", "/keys/id_plain", ""), ("lockedkey.test", "/keys/id_locked", PASSPHRASE)] {
+        pre_trust(&env, host, 22);
+        let (url, id) = (format!("sftp://me@{host}"), format!("me@{host}:22"));
+        // Not ticked: nothing is kept, so the next connect asks again.
+        for remember in [false, true] {
+            let view = connect(&ws, cx, &url);
+            wait_for(&ws, &view, cx, "the credentials sheet", is_credentials);
+            type_key_file(&ws, &view, cx, key);
+            type_secret(&ws, &view, cx, passphrase);
+            if remember {
+                click(&ws, cx, "sftp-remember");
+            }
+            click(&ws, cx, "sftp-connect");
+            connected_to(&ws, cx, &id);
+        }
+        let before = fake.logins().len();
+        start(&ws, cx, &url);
+        connected_to(&ws, cx, &id);
+        assert_eq!(&fake.logins()[before..], ["agent".to_owned(), format!("key:{key}:{passphrase}")], "{host}: no sheet");
+        settle_until(&ws, cx, "servers.json", |_| servers_json(&env).contains(key));
+    }
+    assert!(!servers_json(&env).contains(PASSPHRASE), "the passphrase reached servers.json");
+}
+
+#[gpui_kit::test]
+fn a_remembered_key_file_that_fails_is_preselected_and_a_remembered_password_replaces_it(cx: &mut TestAppContext) {
+    let env = Env::new(&[]);
+    let (ws, cx) = open(cx, &env);
+    let fake = install(&env, cx, true);
+    pre_trust(&env, "moved.test", 22);
+    start(&ws, cx, "sftp://me@moved.test");
+    connected_to(&ws, cx, "me@moved.test:22");
+    let gone = format!("/keys/{UNREADABLE_KEY}");
+    cx.update(|_, cx| crate::ui::remote::connect::update_servers(cx, |s| s.set_key_file("me@moved.test:22", Some(gone.clone().into()))));
+    drop(fake);
+
+    let fake = install(&env, cx, false);
+    let view = connect(&ws, cx, "sftp://me@moved.test");
+    wait_for(&ws, &view, cx, "the credentials sheet", is_credentials);
+    assert_eq!(label(cx, "sftp-error"), Some("WayFold cannot read that key file. Choose another one.".into()));
+    let (method, key_file) = view.read_with(cx, |v, cx| (v.method, v.key_file.read(cx).value().to_string()));
+    assert!(method == Method::Key && key_file == gone, "the remembered key is preselected: {key_file}");
+
+    click(&ws, cx, "sftp-method-password");
+    type_secret(&ws, &view, cx, PASSWORD);
+    click(&ws, cx, "sftp-remember");
+    click(&ws, cx, "sftp-connect");
+    connected_to(&ws, cx, "me@moved.test:22");
+    let before = fake.logins().len();
+    start(&ws, cx, "sftp://me@moved.test");
+    connected_to(&ws, cx, "me@moved.test:22");
+    assert_eq!(&fake.logins()[before..], ["agent".to_owned(), format!("password:{PASSWORD}")], "the key file is forgotten");
 }
 
 #[gpui_kit::test]

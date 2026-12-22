@@ -490,15 +490,14 @@ fn t463_extract_closes_the_dialog_on_success_and_keeps_it_open_on_error(cx: &mut
     };
 
     ws.update_in(cx, |w, window, cx| crate::ui::tools::open_extract_dialog(w, env.work().join("broken.zip"), window, cx));
-    let dialog = cx.update(|window, cx| window.focused(cx)).expect("the new dialog has the focus");
     tab_to(cx, "arc-extract");
     click(&ws, cx, "arc-extract");
     settle_until(&ws, cx, "extract failed", status_starts("Extract failed: "));
     assert!(dialog_open(cx), "a failed extract keeps its dialog open");
-    assert!(cx.update(|window, cx| dialog.contains_focused(window, cx)), "the dialog keeps the focus, so Escape still closes it");
     assert!(cx.debug_bounds("arc-error").is_some(), "and shows the error");
-    cx.update(|window, cx| window.close_dialog(cx));
+    cx.update(|window, cx| window.press("escape", cx));
     settle(&ws, cx);
+    assert!(!dialog_open(cx), "the dialog kept the focus, so Escape still closes it");
 
     ws.update_in(cx, |w, window, cx| crate::ui::tools::open_extract_dialog(w, zip, window, cx));
     // Focused by Tab, as a keyboard user does: the focused button is gone while the job runs.
@@ -571,7 +570,6 @@ fn t463_a_stopped_create_archive_keeps_its_dialog_focused(cx: &mut TestAppContex
     let (ws, cx) = open(cx, &env);
     ws.update(cx, |w, _| w.tab_mut().select_only(&env.work().join("big.bin")));
     ws.update_in(cx, crate::ui::tools::open_create_archive);
-    let dialog = cx.update(|window, cx| window.focused(cx)).expect("the new dialog has the focus");
     click(&ws, cx, "arc-create");
     tab_to(cx, "arc-stop");
     click(&ws, cx, "arc-stop");
@@ -579,5 +577,7 @@ fn t463_a_stopped_create_archive_keeps_its_dialog_focused(cx: &mut TestAppContex
         ws.read_with(cx, |w, _| w.status.as_ref().is_some_and(|s| s.as_ref() == "Create archive: cancelled"))
     });
     assert!(dialog_open(cx), "a stopped Create Archive keeps its dialog open");
-    assert!(cx.update(|window, cx| dialog.contains_focused(window, cx)), "the dialog keeps the focus, so Escape still closes it");
+    cx.update(|window, cx| window.press("escape", cx));
+    settle(&ws, cx);
+    assert!(!dialog_open(cx), "the dialog kept the focus, so Escape still closes it");
 }

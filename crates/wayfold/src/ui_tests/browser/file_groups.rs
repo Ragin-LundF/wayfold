@@ -292,7 +292,7 @@ fn folders_first_turned_on_in_another_window_drops_rows_it_hides_here(cx: &mut T
     select(&first, cx, env.work().join("a.txt"));
 
     cx.update(|_, cx| crate::ui::shell::windows::init(cx));
-    let (handle, second) = cx.update(|_, cx| crate::ui::shell::windows::open_main_window(cx, crate::ui::shell::workspace::Start::Restore));
+    let (handle, second) = crate::ui_tests::harness::open_main_window(cx, crate::ui::shell::workspace::Start::Restore);
     let mut second_cx = VisualTestContext::from_window(handle, cx);
     second_cx.dispatch_action(ToggleFoldersFirst);
     settle(&second, &mut second_cx);

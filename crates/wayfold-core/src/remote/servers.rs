@@ -6,6 +6,7 @@ use crate::platform::check_server_address;
 use crate::remote::net::display_name;
 use crate::store::storage;
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 
 /// Unsaved entries kept; saved ones never count against it.
 pub const MAX_RECENT: usize = 20;
@@ -29,6 +30,9 @@ pub struct ServerEntry {
     /// restart finds its entry even when the address names an `~/.ssh/config` host. Only compared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<String>,
+    /// The SSH key file the user asked to remember for this server. The path only: its passphrase is in the Keychain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file: Option<PathBuf>,
 }
 
 impl ServerEntry {
@@ -79,6 +83,7 @@ impl Servers {
                 saved: false,
                 alias: None,
                 connection: None,
+                key_file: None,
             }),
         }
         self.tidy();
@@ -132,6 +137,18 @@ impl Servers {
         self.entries.iter().find(|e| e.connection.as_deref() == Some(id)).map(|e| e.url.as_str())
     }
 
+    /// The key file remembered for SFTP connection `id`.
+    pub fn key_file_for(&self, id: &str) -> Option<&Path> {
+        self.entries.iter().filter(|e| e.connection.as_deref() == Some(id)).find_map(|e| e.key_file.as_deref())
+    }
+
+    /// Remembers `key_file` for SFTP connection `id`, under every address it was reached with; `None` forgets it.
+    pub fn set_key_file(&mut self, id: &str, key_file: Option<PathBuf>) {
+        for e in self.entries.iter_mut().filter(|e| e.connection.as_deref() == Some(id)) {
+            e.key_file.clone_from(&key_file);
+        }
+    }
+
     pub fn remove(&mut self, url: &str) {
         self.entries.retain(|e| e.url != url);
     }
@@ -148,6 +165,7 @@ impl Servers {
                     x.last_used = x.last_used.max(e.last_used);
                     x.alias = x.alias.take().or_else(|| e.alias.as_deref().and_then(clean_alias));
                     x.connection = x.connection.take().or(e.connection);
+                    x.key_file = x.key_file.take().or(e.key_file);
                 }
                 None => {
                     let alias = e.alias.as_deref().and_then(clean_alias);

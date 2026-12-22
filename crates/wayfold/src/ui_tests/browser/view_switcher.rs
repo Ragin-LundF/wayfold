@@ -239,3 +239,40 @@ fn th08_a_600_pt_pane_hides_kind_but_keeps_an_explicitly_shown_column(cx: &mut T
     assert_eq!(shown(cx), [true, false, true], "the next click hides it");
     stored(&ws, cx, "Kind is hidden and no longer chosen", &[], &["Kind"]);
 }
+
+#[gpui_kit::test]
+fn the_refresh_button_lists_only_its_own_pane_again_and_activates_it(cx: &mut TestAppContext) {
+    let env = Env::new(&["a.txt"]);
+    let (left, right) = (env.work().join("left"), env.work().join("right"));
+    let inner = right.join("inner");
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::create_dir_all(&inner).unwrap();
+    let (ws, cx) = open(cx, &env);
+    split_with_left_active(&ws, cx);
+    ws.update_in(cx, |w, window, cx| {
+        w.navigate(left.clone(), cx);
+        w.activate_pane(1, window, cx);
+        w.navigate(right.clone(), cx);
+        w.set_view(ViewMode::Columns, cx);
+        w.tab_mut().select_only(&inner);
+        w.refresh_visible(cx);
+        w.activate_pane(0, window, cx);
+    });
+    settle(&ws, cx);
+    ws.update(cx, |w, _| w.stop_watcher());
+    for dir in [&left, &right, &inner] {
+        std::fs::write(dir.join("new.txt"), b"x").unwrap();
+    }
+    let lists_new = |cx: &mut VisualTestContext, dir: &std::path::Path| {
+        ws.read_with(cx, |w, _| w.cache.get(dir).is_some_and(|l| l.entries.iter().any(|e| e.name == "new.txt")))
+    };
+    assert!(!lists_new(cx, &right) && !lists_new(cx, &inner), "precondition: nothing listed the new files yet");
+
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click(("refresh", 1usize), cx);
+    });
+    settle_until(&ws, cx, "the right pane and its selected folder's column", |cx| lists_new(cx, &right) && lists_new(cx, &inner));
+    assert_eq!(ws.read_with(cx, |w, _| w.active_pane), 1, "the click made the right pane active");
+    assert!(!lists_new(cx, &left), "the left pane was not listed again");
+}

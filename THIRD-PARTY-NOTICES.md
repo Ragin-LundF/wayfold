@@ -12,7 +12,7 @@ unRAR source by Alexander Roshal. Wayfold never creates RAR archives. The unRAR 
 used to develop a RAR (WinRAR) compatible archiver. Full license text: `licenses/unRAR-license.txt`.
 
 ## Lucide icons
-Icons from Lucide, bundled through `gpui-kit-assets` 0.11.0 (ISC license). Full text:
+Icons from Lucide, bundled through `gpui-kit-assets` 1.1.0 (ISC license). Full text:
 `licenses/Lucide-LICENSE.txt`.
 
 ## JetBrains Mono (terminal font)
@@ -23,8 +23,8 @@ licensed under the SIL Open Font License 1.1. Font files: `crates/wayfold/assets
 license text: `licenses/JetBrainsMono-OFL.txt`.
 
 ## Apache-2.0 components
-GPUI (`gpui-pre` 0.3.14, a snapshot of the Zed editor's GPUI), `gpui-component`, `gpui-base` and
-`gpui-kit` 0.11.0, `alacritty_terminal` 0.26 and others are licensed under the Apache License 2.0
+GPUI (`gpui` 0.3.0, the Zed editor's UI framework), `gpui-component`, `gpui-base` and
+`gpui-kit` 1.1.0, `alacritty_terminal` 0.26 and others are licensed under the Apache License 2.0
 (https://www.apache.org/licenses/LICENSE-2.0). Their copyright notices are kept in their source
 distributions as published on crates.io.
 

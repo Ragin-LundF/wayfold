@@ -324,6 +324,15 @@ fn nw42_the_dialog_lists_sessions_newest_first_reveals_on_click_and_return_and_c
 
     cx.dispatch_action(ShowAgentChanges);
     settle(&ws, cx);
+    keys(&ws, cx, "enter");
+    assert!(!dialog_open(cx), "Return right after opening closes the dialog");
+    assert_eq!(ws.read_with(cx, |w, _| w.tab().location.clone()), one, "and shows no file");
+    // The closed dialog hands focus back after its exit transition, which runs on the test clock.
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    settle(&ws, cx);
+
+    cx.dispatch_action(ShowAgentChanges);
+    settle(&ws, cx);
     cx.update(|window, cx| window.click("agent-changes-clear", cx));
     settle(&ws, cx);
     assert!(ws.read_with(cx, |w, _| w.agent_watch.log.is_empty()));

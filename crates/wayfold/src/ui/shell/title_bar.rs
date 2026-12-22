@@ -80,8 +80,8 @@ pub(crate) fn render_title_bar(w: &Workspace, window: &Window, cx: &mut Context<
         .h(px(title_bar_h(window.viewport_size().height.to_f64() as f32)))
         .bg(chrome_bg(&p, cx))
         .border_color(p.line)
-        // Full screen: no lights; the bar adds its own px_3 start padding.
-        .when(window.is_fullscreen(), |bar| bar.pl_0())
+        // Full screen: no lights, only our own start padding.
+        .when(window.is_fullscreen(), |bar| bar.pl_3())
         .child(items)
 }
 

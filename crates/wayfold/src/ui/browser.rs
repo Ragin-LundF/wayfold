@@ -407,7 +407,7 @@ fn status_message(p: &Palette, msg: &str, error: bool) -> AnyElement {
         .into_any_element()
 }
 
-/// The pane's topline (TH-08): its tabs, then the view switcher and the filter button pinned at the right.
+/// The pane's topline (TH-08): its tabs, then the view switcher, the refresh and the filter button pinned at the right.
 fn render_topline(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl IntoElement {
     let p = palette(cx);
     let folder_shown = !w.panes[ix].tab().overview;
@@ -421,7 +421,7 @@ fn render_topline(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl
         .border_b_1()
         .border_color(p.line)
         .child(render_tabs(w, ix, cx))
-        .when(folder_shown, |d| d.child(view_switcher(w, ix, cx)).child(filter_button(w, ix, cx)))
+        .when(folder_shown, |d| d.child(view_switcher(w, ix, cx)).child(refresh_button(ix, cx)).child(filter_button(w, ix, cx)))
 }
 
 /// Tabs: one container per tab with separate activate and close hit targets (v0.3); the active tab
@@ -530,6 +530,14 @@ fn render_tabs(w: &Workspace, ix: usize, cx: &mut Context<Workspace>) -> impl In
             w.after_location_change(cx);
             w.focus_browser(window, cx);
         })))
+}
+
+/// Lists this pane's folders again (a server reports no changes); a click activates the pane first, as in `view_switcher`.
+fn refresh_button(ix: usize, cx: &mut Context<Workspace>) -> Button {
+    tool_button(("refresh", ix), "rotate-cw", "Refresh pane", &Refresh, cx).on_click(cx.listener(move |w, _, window, cx| {
+        w.activate_pane(ix, window, cx);
+        w.refresh_active(cx);
+    }))
 }
 
 /// `list-filter`: opens Search on this pane with the Filter scope, the same dialog as ⌘F; the remembered scope
@@ -877,8 +885,9 @@ pub(crate) fn entry_context_menu<E: ContextMenuExt + 'static>(
     el: E,
     ws: WeakEntity<Workspace>,
 ) -> gpui_kit::component::menu::ContextMenu<E> {
-    el.context_menu(move |menu, _, cx| {
+    el.context_menu(move |menu, window, cx| {
         let Some(ws) = ws.upgrade() else { return menu };
+        let menu = menu.max_h(menu_room(window));
         let w = ws.read(cx);
         let selection = w.selected_entries();
         let mut groups = entry_menu(&selection, w.paste_sources().is_some(), cx.global::<Settings>().folder_click);
@@ -907,8 +916,9 @@ fn background_context_menu<E: ContextMenuExt + 'static>(
             }
         }),
     )
-    .context_menu(move |menu, _, cx| {
+    .context_menu(move |menu, window, cx| {
         let Some(ws) = ws.upgrade() else { return menu };
+        let menu = menu.max_h(menu_room(window));
         let w = ws.read(cx);
         let (selection, clipboard_has_items) = (w.selected_entries(), w.paste_sources().is_some());
         let folder_click = cx.global::<Settings>().folder_click;
@@ -981,6 +991,12 @@ fn menu_header(selection: &[Entry], tab: &Tab, cx: &App) -> (SharedString, Icon)
         [entry] => (shorten_middle(&entry.display_name(), MENU_HEADER_MAX_CHARS).into(), entry_icon(entry)),
         many => (format!("{} items", many.len()).into(), icon("files")),
     }
+}
+
+/// The window's height less the 8 pt a menu keeps to each edge. gpui-component stops a menu of more than 20 items at
+/// half the window, which would hide Compress… and Move to Trash until the user scrolls.
+fn menu_room(window: &Window) -> Pixels {
+    window.viewport_size().height - px(16.)
 }
 
 /// A disabled header row naming the target comes first; the external app commands (FW-09, when an

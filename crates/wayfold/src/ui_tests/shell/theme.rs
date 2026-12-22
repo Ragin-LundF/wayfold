@@ -171,7 +171,7 @@ fn switching_to_dusk_recolors_every_open_window(cx: &mut TestAppContext) {
     let env = Env::new(&[]);
     let (_first, cx) = open(cx, &env);
     cx.update(|_, cx| crate::ui::shell::windows::init(cx));
-    let (handle, _second) = cx.update(|_, cx| crate::ui::shell::windows::open_main_window(cx, crate::ui::shell::workspace::Start::Restore));
+    let (handle, _second) = crate::ui_tests::harness::open_main_window(cx, crate::ui::shell::workspace::Start::Restore);
     let mut second_cx = VisualTestContext::from_window(handle, cx);
     let glacier = cx.read(|cx| palette(cx).canvas);
 

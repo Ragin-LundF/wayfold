@@ -1,8 +1,8 @@
 //! SFTP connect flow (NW-96, T-361) for an `sftp://` address from Connect to Server or the sidebar.
 //! The host is resolved through `~/.ssh/config` (explicit address parts win), the host key is
 //! checked before any credential is sent (unknown: the user decides; changed or revoked: a stop
-//! sheet), then the SSH agent is tried without asking, then remembered secrets, then the
-//! credentials sheet. On success the session is registered as a virtual file system and a tab
+//! sheet), then the SSH agent is tried without asking, then a remembered key file or secret,
+//! then the credentials sheet. On success the session is registered as a virtual file system and a tab
 //! opens on it. Config, network and Keychain calls run on workers; closing the sheet cancels.
 //!
 //! The look (Kreta's design, 11b-sftp-sheets-design.md) lives in the render helpers at the end of
@@ -12,7 +12,7 @@ use crate::ui::browser::icon;
 use crate::ui::fileops::transfers::CountingBar;
 use crate::ui::fileops::{Segment, segmented};
 use crate::ui::remote::Known;
-use crate::ui::remote::connect::{record_connect, update_servers};
+use crate::ui::remote::connect::{ServerStore, record_connect, update_servers};
 use crate::ui::shell::dialog_chrome::{self, as_primary, field, footer};
 use crate::ui::shell::theme::palette;
 use crate::ui::shell::workspace::{CancelGuard, Workspace};
@@ -156,6 +156,8 @@ struct Plan {
     /// `host` is the resolved `HostName`; `user` is empty until the user named one.
     target: Target,
     identity_file: Option<PathBuf>,
+    /// The key file the user asked to remember for this connection.
+    saved_key: Option<PathBuf>,
     folder: Option<PathBuf>,
 }
 
@@ -186,6 +188,7 @@ impl Plan {
             user_from_config,
             target: Target { host: resolved.host_name, port, user },
             identity_file: resolved.identity_file,
+            saved_key: None,
             folder: address.path.clone(),
         })
     }
@@ -207,7 +210,8 @@ impl Plan {
 
 /// What one worker run tries.
 enum Login {
-    /// The agent, then a remembered password, then the remembered passphrase of the config's key.
+    /// The agent, then the remembered key file, then a remembered password, then the remembered
+    /// passphrase of the config's key.
     Auto,
     Typed(Typed),
 }
@@ -235,10 +239,12 @@ enum Event {
 }
 
 enum Outcome {
-    /// `removed`: the kind ("password", "passphrase") of an outdated remembered secret that was deleted.
+    /// `note`: what the user should know about the Keychain. `remember`: a typed login to remember
+    /// from now on, by key file (`Some`) or by password (`None`, which forgets an earlier key file).
     Connected {
         connected: Connected,
-        removed: Option<&'static str>,
+        note: Option<String>,
+        remember: Option<Option<PathBuf>>,
     },
     /// New credentials are needed; `error` says why the last ones failed (`NoAgent` or none after
     /// the agent). `typed`: the login used what the user typed, not remembered secrets.
@@ -272,6 +278,11 @@ fn run_login(
         return Outcome::Failed(Failure::new("Your home folder was not found", "WayFold needs it to read ~/.ssh.", false));
     };
     let typed = matches!(login, Login::Typed(_));
+    let remember = match &login {
+        Login::Typed(Typed::Key { path, remember: true, .. }) => Some(Some(path.clone())),
+        Login::Typed(Typed::Password { remember: true, .. }) => Some(None),
+        Login::Typed(_) | Login::Auto => None,
+    };
     let mut trust_failed = None;
     let mut used_key = false;
     let report = |text: String| {
@@ -292,7 +303,7 @@ fn run_login(
         }
     };
     match result {
-        Ok((connected, removed)) => Outcome::Connected { connected, removed },
+        Ok((connected, note)) => Outcome::Connected { connected, note, remember },
         Err(Some(SftpError::HostKeyRejected)) if trust_failed.is_some() => {
             let file = trust_failed.unwrap_or_default();
             Outcome::Failed(Failure::new("Could not save the server's key", format!("Check the permissions of {}.", file.display()), true))
@@ -362,6 +373,12 @@ fn auto_login(
         }
         done => return done.map_err(Some),
     };
+    if let Some(path) = &plan.saved_key {
+        match key_login(path, remembered(&key_account(path)), connect, stale) {
+            Err(e) if needs_credentials(&e) => failed = Some(e),
+            done => return done.map_err(Some),
+        }
+    }
     let account = plan.id();
     if let Some(password) = remembered(&account) {
         match connect(Auth::Password(password)) {
@@ -374,28 +391,39 @@ fn auto_login(
             done => return done.map_err(Some),
         }
     }
-    if let Some(path) = &plan.identity_file {
-        let account = key_account(path);
-        if let Some(passphrase) = remembered(&account) {
-            let result = connect(Auth::KeyFile { path: path.clone(), passphrase: Some(passphrase) });
-            if result.as_ref().err() == Some(&SftpError::WrongPassphrase) {
-                stale.push(account);
-            }
-            return result.map_err(Some);
-        }
+    // The remembered key was tried above.
+    if let Some(path) = plan.identity_file.as_ref().filter(|path| plan.saved_key.as_ref() != Some(path))
+        && let Some(passphrase) = remembered(&key_account(path))
+    {
+        return key_login(path, Some(passphrase), connect, stale).map_err(Some);
     }
     Err(failed)
 }
 
+/// An automatic login with a key file; a remembered `passphrase` that does not open it goes to `stale`.
+fn key_login(
+    path: &Path,
+    passphrase: Option<Secret>,
+    connect: &mut dyn FnMut(Auth) -> Result<Connected, SftpError>,
+    stale: &mut Vec<String>,
+) -> Result<Connected, SftpError> {
+    let result = connect(Auth::KeyFile { path: path.to_path_buf(), passphrase });
+    if result.as_ref().err() == Some(&SftpError::WrongPassphrase) {
+        stale.push(key_account(path));
+    }
+    result
+}
+
 /// One login with what was typed. After it worked, a ticked "Remember" stores exactly the typed
 /// secret. Unticked, a remembered one the server refused before (`stale`) stays when it equals the
-/// typed one (the refusal was not about it) and is deleted otherwise; the kind of a deleted one is returned.
+/// typed one (the refusal was not about it) and is deleted otherwise. Returns a note for the user when
+/// one was deleted or the Keychain refused.
 fn typed_login(
     plan: &Plan,
     typed: Typed,
     connect: &mut dyn FnMut(Auth) -> Result<Connected, SftpError>,
     stale: &mut Vec<String>,
-) -> Result<(Connected, Option<&'static str>), SftpError> {
+) -> Result<(Connected, Option<String>), SftpError> {
     let copy = |secret: &Secret| Secret::from(secret.expose().to_owned());
     let (auth, account, keep, from_keychain, outdated) = match typed {
         Typed::Password { password, remember } => {
@@ -418,18 +446,17 @@ fn typed_login(
         stale.push(account.clone());
     }
     let connected = result?;
-    let (saved, removed) = match keep {
-        Some(secret) => (keychain::set_secret(&account, secret.expose()), None),
-        None if outdated.is_some() => (keychain::delete_secret(&account), outdated),
-        None => (Ok(()), None),
+    let saved = match (keep, outdated) {
+        (Some(secret), _) => keychain::set_secret(&account, secret.expose()).map(|()| None),
+        (None, Some(kind)) => keychain::delete_secret(&account)
+            .map(|()| Some(format!("The old saved {kind} for {} was removed from the Keychain", plan.typed_host))),
+        (None, None) => Ok(None),
     };
-    match saved {
-        Ok(()) => Ok((connected, removed)),
-        Err(e) => {
-            tracing::warn!("could not update the SFTP secret in the Keychain: {e}");
-            Ok((connected, None))
-        }
-    }
+    let note = saved.unwrap_or_else(|e| {
+        tracing::warn!("could not update the SFTP secret in the Keychain: {e}");
+        Some(format!("Connected, but the Keychain was not updated: {e}"))
+    });
+    Ok((connected, note))
 }
 
 /// Whether `account`'s remembered secret, which the server refused in this sheet, is not `typed`.
@@ -617,11 +644,23 @@ impl SftpConnectView {
         if user_known { self.start(Login::Auto, window, cx) } else { self.enter(Stage::User { error: None }, window, cx) }
     }
 
+    /// Looks up the key file remembered for the plan's user and host, and preselects it on the credentials sheet.
+    fn use_saved_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(plan) = &mut self.plan else { return };
+        plan.saved_key = cx.try_global::<ServerStore>().and_then(|store| store.0.key_file_for(&plan.id())).map(Path::to_path_buf);
+        if let Some(path) = &plan.saved_key {
+            let shown = path.display().to_string();
+            self.key_file.update(cx, |s, cx| s.set_value(shown, window, cx));
+            self.method = Method::Key;
+        }
+    }
+
     fn start(&mut self, login: Login, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(plan) = self.plan.clone() else { return };
         if matches!(login, Login::Auto) {
             self.failed_sign_ins = 0;
+            self.use_saved_key(window, cx);
         }
+        let Some(plan) = self.plan.clone() else { return };
         let cancel = CancelToken::new();
         let (events, received) = async_channel::unbounded();
         let (connector, token, host, stale) = (self.connector.clone(), cancel.clone(), plan.target.host.clone(), self.stale.clone());
@@ -646,7 +685,7 @@ impl SftpConnectView {
             Event::Step(text) if matches!(self.stage, Stage::Working(_)) => self.enter(Stage::Working(text), window, cx),
             Event::Step(_) => {}
             Event::HostKey(info, answer) => self.enter(Stage::HostKey { info, answer }, window, cx),
-            Event::Done(Outcome::Connected { connected, removed }) => self.connected(connected, removed, window, cx),
+            Event::Done(Outcome::Connected { connected, note, remember }) => self.connected(connected, note, remember, window, cx),
             Event::Done(Outcome::Credentials { error, typed, key, stale }) => {
                 self.stale = stale;
                 if !typed {
@@ -665,13 +704,25 @@ impl SftpConnectView {
         }
     }
 
-    /// Closes this sheet only: a dialog opened on top of it meanwhile stays. `removed`: see `Outcome::Connected`.
-    fn connected(&mut self, connected: Connected, removed: Option<&'static str>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Closes this sheet only: a dialog opened on top of it meanwhile stays. `note`, `remember`: see `Outcome::Connected`.
+    fn connected(
+        &mut self,
+        connected: Connected,
+        note: Option<String>,
+        remember: Option<Option<PathBuf>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(plan) = self.plan.clone() else { return };
         self.own_dialog.close(window, cx);
-        let note = removed.map(|kind| format!("The old saved {kind} for {} was removed from the Keychain", self.host()));
         let name = self.name.clone();
-        let _ = self.workspace.update(cx, |w, cx| w.open_sftp_tab(&plan, connected, &name, note, cx));
+        let _ = self.workspace.update(cx, |w, cx| {
+            w.open_sftp_tab(&plan, connected, &name, note, cx);
+            // After the tab: recording the connect is what gives the address its connection id.
+            if let Some(key_file) = remember {
+                update_servers(cx, |servers| servers.set_key_file(&plan.id(), key_file));
+            }
+        });
     }
 
     fn enter(&mut self, stage: Stage, window: &mut Window, cx: &mut Context<Self>) {
@@ -1229,12 +1280,17 @@ fn credentials_body(view: &SftpConnectView, error: Option<String>, cx: &mut Cont
         )
         .test_support();
     let secret_label = if key { "Passphrase (if the key has one)" } else { "Password" };
-    let remember_label = if key { "Remember passphrase in Keychain" } else { "Remember in Keychain" };
-    let remember =
-        Checkbox::new("sftp-remember").label(remember_label).checked(view.remember).on_click(cx.listener(|v, checked: &bool, _, cx| {
+    let remember_note = if key {
+        "Remembers this key file. Its passphrase, if any, is saved in your macOS Keychain, not in WayFold's files."
+    } else {
+        "Saved in your macOS Keychain, not in WayFold's files."
+    };
+    let remember = Checkbox::new("sftp-remember").label("Remember credentials").checked(view.remember).on_click(cx.listener(
+        |v, checked: &bool, _, cx| {
             v.remember = *checked;
             cx.notify();
-        }));
+        },
+    ));
     let hint = error.is_some() && view.failed_sign_ins >= HINT_AFTER_FAILURES;
     // One announcement: the hint is part of the error line's label, the muted line only shows it.
     let spoken = error.as_ref().filter(|_| hint).map(|error| format!("{error} {SIGN_IN_HINT}"));
@@ -1268,14 +1324,7 @@ fn credentials_body(view: &SftpConnectView, error: Option<String>, cx: &mut Cont
             Input::new(&view.secret).content_type(InputContentType::Password).mask_toggle().aria_label(secret_label),
         ))
         .child(remember)
-        .when(view.remember, |d| {
-            d.child(div().text_xs().child(note(
-                "sftp-remember-note",
-                Role::Label,
-                "Saved in your macOS Keychain, not in WayFold's files.",
-                p.muted,
-            )))
-        })
+        .when(view.remember, |d| d.child(div().text_xs().child(note("sftp-remember-note", Role::Label, remember_note, p.muted))))
 }
 
 fn failed_body(failure: &Failure, host: &str, cx: &App) -> Div {

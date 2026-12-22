@@ -393,14 +393,15 @@ fn t537_a_volume_root_scans_without_asking(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn t537_tab_tab_space_chooses_whole_disk(cx: &mut TestAppContext) {
+fn t537_tab_space_chooses_whole_disk(cx: &mut TestAppContext) {
     let env = env_with_sub();
     let (ws, cx) = open(cx, &env);
     let _volume = volume_at(&ws, cx, &env.root);
 
     cx.dispatch_action(AnalyzeDiskUsage);
     settle(&ws, cx);
-    keys(&ws, cx, "tab tab");
+    // The dialog opens on Cancel, its first button.
+    keys(&ws, cx, "tab");
     cx.update(|window, cx| window.press("space", cx));
     settle(&ws, cx);
     finish_dialog_exit(cx);

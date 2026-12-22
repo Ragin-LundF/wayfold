@@ -12,7 +12,10 @@ pub const GITHUB_URL: &str = "https://github.com/Ragin-LundF/wayfold";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn open_about(window: &mut Window, cx: &mut App) {
-    dialog_chrome::open(window, cx, |dialog, _, cx| {
+    // The dialog would focus its first control, the link, and Return would open it instead of closing.
+    let close = cx.focus_handle();
+    let close_focus = close.clone();
+    dialog_chrome::open(window, cx, move |dialog, _, cx| {
         let p = palette(cx);
         let version = format!("Version {VERSION}");
         dialog
@@ -44,8 +47,13 @@ pub fn open_about(window: &mut Window, cx: &mut App) {
                             .on_action(|_: &Confirm, window, cx| open_github(window, cx)),
                     ),
             )
-            .footer(footer(cx).child(primary_button("about-close").label("Close").on_click(|_, window, cx| window.close_dialog(cx))))
+            .footer(
+                footer(cx).child(
+                    primary_button("about-close").label("Close").track_focus(&close).on_click(|_, window, cx| window.close_dialog(cx)),
+                ),
+            )
     });
+    close_focus.focus(window, cx);
 }
 
 fn open_github(window: &mut Window, cx: &mut App) {

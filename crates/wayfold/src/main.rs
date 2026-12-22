@@ -46,29 +46,34 @@ fn main() {
         ui::shell::windows::init(cx);
         ui::shell::theme::watch_system(wayfold_core::platform::MainThreadMarker::new().expect("app.run runs on the main thread"), cx);
 
-        let (window, workspace) = open_main_window(cx, Start::Restore);
-        // Startup benchmark (T-155): main() to the first drawn scene (about one vsync late; dyld time not counted).
-        let _ = window.update(cx, |_, window, _| {
-            window.on_next_frame(move |_, _| tracing::info!(startup_ms = launched.elapsed().as_millis() as u64, "first frame"));
-        });
-        demo::run_startup_actions(window, cx);
-        if !demo::is_active() {
-            let _ = window.update(cx, |_, window, cx| ui::shell::welcome::offer_welcome(&workspace, window, cx));
-        }
-        if seed_saved.is_err() {
-            app::settings_model::report_save_failure(cx);
-        }
-        cx.activate(true);
+        let opened = open_main_window(cx, Start::Restore);
         cx.spawn(async move |cx| {
+            let (window, workspace) = opened.await.expect("open main window");
+            cx.update(|cx| {
+                // Startup benchmark (T-155): main() to the first drawn scene (about one vsync late; dyld time not counted).
+                let _ = window.update(cx, |_, window, _| {
+                    window.on_next_frame(move |_, _| tracing::info!(startup_ms = launched.elapsed().as_millis() as u64, "first frame"));
+                });
+                demo::run_startup_actions(window, cx);
+                if !demo::is_active() {
+                    let _ = window.update(cx, |_, window, cx| ui::shell::welcome::offer_welcome(&workspace, window, cx));
+                }
+                if seed_saved.is_err() {
+                    app::settings_model::report_save_failure(cx);
+                }
+                cx.activate(true);
+            });
+            // Only now: a folder to open looks for the first window.
             while let Ok(urls) = open_rx.recv().await {
                 let paths = app::open_urls::parse_open_urls(&urls);
                 if paths.is_empty() {
                     continue;
                 }
-                cx.update(|cx| {
-                    open_paths(paths, cx);
-                    cx.activate(true);
-                });
+                let opened = cx.update(|cx| open_paths(paths, cx)).await;
+                if let Err(e) = opened {
+                    tracing::warn!("opening a window failed: {e}");
+                }
+                cx.update(|cx| cx.activate(true));
             }
         })
         .detach();

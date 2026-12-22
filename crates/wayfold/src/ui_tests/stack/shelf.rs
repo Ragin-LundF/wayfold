@@ -323,7 +323,10 @@ fn th17_a_filled_shelf_stays_in_sight_with_its_count(cx: &mut TestAppContext) {
     std::fs::create_dir(&dest).unwrap();
     go(&ws, cx, &dest);
     click_pinned(&ws, cx, "shelf-summary-copy");
-    settle_until(&ws, cx, "all copied", |_| ["a.txt", "b.txt", "c.txt"].iter().all(|n| dest.join(n).exists()));
+    // The activity card under the summary shrinks when the transfer ends, which moves the summary's buttons.
+    settle_until(&ws, cx, "all copied", |cx| {
+        ["a.txt", "b.txt", "c.txt"].iter().all(|n| dest.join(n).exists()) && ws.read_with(cx, |w, _| w.active_transfer_count() == 0)
+    });
 
     click_pinned(&ws, cx, "shelf-summary-clear");
     assert_eq!(shelf(cx).0, Vec::<PathBuf>::new());
