@@ -670,7 +670,8 @@ impl TransferSummary {
             return None;
         }
         let (done, total) = live().filter_map(|t| t.totals.map(|(b, _)| (t.bytes_done, b))).fold((0, 0), |(d, n), (bd, b)| (d + bd, n + b));
-        let percent = live().any(|t| t.totals.is_some()).then(|| if total == 0 { 100 } else { (done as f64 / total as f64 * 100.) as u32 });
+        let percent =
+            live().any(|t| t.totals.is_some()).then_some(if total == 0 { 100 } else { (done as f64 / total as f64 * 100.) as u32 });
         Some(Self { active, waiting, failed, percent })
     }
 

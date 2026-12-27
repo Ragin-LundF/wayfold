@@ -417,7 +417,7 @@ fn nw97_features_that_need_the_local_disk_are_refused_with_their_reason_on_a_ser
     keys(&ws, cx, "cmd-down");
     assert_eq!(status(&ws, cx), "Not available on a server: download the file first", "a file does not open from a server");
     // A disabled menu item does nothing; an enabled one would answer with the reason.
-    for item in ["Open With…", "Tags…"] {
+    for item in ["Open With…", "Share…", "Tags…"] {
         ws.update(cx, |w, _| w.status = None);
         right_click_row(&ws, cx, "notes.txt");
         choose(&ws, cx, item);

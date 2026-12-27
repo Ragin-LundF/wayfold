@@ -217,23 +217,16 @@ fn mode_picker(compact: bool, cx: &App) -> impl IntoElement {
         .dropdown_menu(move |menu, _, _| {
             MODES.iter().fold(menu.min_w(px(280.)), |menu, &(mode, name, ico, text)| {
                 menu.menu_element_with_check(mode == current, mode_action(mode).boxed_clone(), move |_, cx| {
-                    mode_item(name, ico, text, key_for(mode_action(mode), cx), palette(cx).muted)
+                    mode_item(name, ico, text, palette(cx).muted)
                 })
             })
         })
 }
 
-fn mode_item(name: &'static str, ico: &'static str, text: &'static str, key: Option<Keystroke>, muted: Hsla) -> impl IntoElement {
-    h_flex()
-        .debug_selector(move || format!("mode-item-{name}"))
-        .w_full()
-        .gap_2()
-        .py_1()
-        .child(icon(ico).small())
-        .child(
-            div().flex_1().child(div().font_weight(FontWeight::SEMIBOLD).child(name)).child(div().text_xs().text_color(muted).child(text)),
-        )
-        .children(key.map(Kbd::new))
+fn mode_item(name: &'static str, ico: &'static str, text: &'static str, muted: Hsla) -> impl IntoElement {
+    h_flex().debug_selector(move || format!("mode-item-{name}")).w_full().gap_2().py_1().child(icon(ico).small()).child(
+        div().flex_1().child(div().font_weight(FontWeight::SEMIBOLD).child(name)).child(div().text_xs().text_color(muted).child(text)),
+    )
 }
 
 /// The current workspace's name (RD-Q7) with a menu: the saved workspaces (a click switches), then

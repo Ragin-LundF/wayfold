@@ -29,6 +29,7 @@ pub fn entry_menu(selection: &[Entry], clipboard_has_items: bool, folder_click: 
                 FolderClick::NewWindow => item("Open in New Window", "app-window", OpenInNewWindow),
             }),
             single.filter(|e| opens_with(e)).map(|_| item("Open With…", "blocks", OpenWith)),
+            Some(item("Share…", "share", Share)),
             // shortcut: Finder alias files list as plain files, so only symlinks get the item; detect
             // aliases in the listing if users miss it (the palette's Show Original handles both).
             single.filter(|e| matches!(e.kind, Kind::Symlink { .. })).map(|_| item("Show Original", "locate", RevealOriginal)),
@@ -146,7 +147,7 @@ mod tests {
         assert_eq!(
             labels(&menu),
             [
-                vec!["Open", "Open in New Tab"],
+                vec!["Open", "Open in New Tab", "Share…"],
                 vec!["Copy", "Cut", "Paste"],
                 vec!["Copy Path", "Copy Quoted Path", "Copy File URL", "Copy Relative Path", "Copy Name"],
                 vec!["Rename", "Duplicate", "Make Alias", "Tags…", "Add to Favorites", "Add to Shelf"],
@@ -162,7 +163,7 @@ mod tests {
         assert_eq!(
             labels(&entry_menu(&[file("notes.txt")], true, FolderClick::NewTab)),
             [
-                vec!["Open", "Open With…"],
+                vec!["Open", "Open With…", "Share…"],
                 vec!["Copy", "Cut"],
                 vec!["Copy Path", "Copy Quoted Path", "Copy File URL", "Copy Relative Path", "Copy Name"],
                 vec!["Rename", "Duplicate", "Make Alias", "Tags…", "Add to Shelf"],
@@ -213,6 +214,7 @@ mod tests {
     fn a_multi_selection_batch_renames_and_drops_single_item_actions() {
         let menu = flat(&entry_menu(&[file("a.txt"), folder("d"), file("b.txt")], true, FolderClick::NewTab));
         assert!(menu.contains(&"Batch Rename…") && menu.contains(&"Make Alias") && menu.contains(&"Get Info / Folder Size"), "{menu:?}");
+        assert!(menu.contains(&"Share…"), "sharing takes several items: {menu:?}");
         for hidden in ["Rename", "Open With…", "Open in New Tab", "Paste", "Add to Favorites", "Analyze Disk Usage…", "Compare Folders…"]
         {
             assert!(!menu.contains(&hidden), "{hidden} in {menu:?}");

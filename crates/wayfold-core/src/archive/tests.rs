@@ -132,6 +132,7 @@ fn f08_extract_7z_plain_and_encrypted() {
     assert_eq!(fs::read_to_string(dest.join("sub/b.txt")).unwrap(), "beta".repeat(1000));
 
     assert_eq!(extract(&locked, t.path(), None, Limits::default()).unwrap_err(), ArchiveError::PasswordRequired);
+    assert_eq!(extract(&locked, t.path(), Some("nope"), Limits::default()).unwrap_err(), ArchiveError::WrongPassword);
     let dest = extract(&locked, t.path(), Some("secret"), Limits::default()).unwrap();
     assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "alpha");
 }
