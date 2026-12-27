@@ -4,6 +4,7 @@
 use super::harness::{Env, dialog_open, keys, menu_item, names, open, right_click_row, settle, settle_until};
 use crate::app::actions::{CompareFolders, ViewColumns, ViewIcons};
 use crate::ui::browser::clipboard::{ClipMode, FileClipboard};
+use crate::ui::browser::selection_bar::test_share;
 use crate::ui::shell::workspace::Workspace;
 use crate::ui::tools::compare::CompareView;
 use gpui_kit::component::WindowExt as _;
@@ -55,6 +56,19 @@ fn t16_a_folder_menu_has_no_open_with(cx: &mut TestAppContext) {
 
     right_click_row(&ws, cx, "a.txt");
     assert!(menu_item(cx, "Open With…").is_some(), "files keep Open With");
+}
+
+#[gpui_kit::test]
+fn share_in_the_file_menu_shares_the_right_clicked_file(cx: &mut TestAppContext) {
+    test_share::set_supported(true);
+    let env = Env::new(&["a.txt", "b.txt"]);
+    let (ws, cx) = open(cx, &env);
+
+    right_click_row(&ws, cx, "b.txt");
+    choose(cx, "Share…");
+    settle(&ws, cx);
+    let shared: Vec<_> = test_share::shown().into_iter().map(|(paths, _)| paths).collect();
+    assert_eq!(shared, [vec![env.work().join("b.txt")]], "the picker opened once, for the clicked file");
 }
 
 #[gpui_kit::test]

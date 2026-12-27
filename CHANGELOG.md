@@ -2,6 +2,18 @@
 
 All notable changes to WayFold are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 1.7.0 - 2026-12-27
+
+### Added
+- **Share… in the right-click menu.** Right-click files or folders and choose Share… to send them with AirDrop, Mail, Messages and the other macOS sharing services. On an SFTP server the item is off: download the file first.
+
+### Changed
+- **Safer SFTP connections.** The updated SSH library ends the connection when a server changes its host key while you are connected, and refuses channels that a server tries to open on its own.
+- **Updated libraries.** Other libraries, including those for ZIP, 7z and Zstandard archives, are updated, and WayFold is built with Rust 1.101.0.
+
+### Fixed
+- **Mode menu.** Glide, Frame and Stack in the title bar's mode menu show each shortcut once, no longer twice.
+
 ## 1.6.0 - 2026-12-22
 
 ### Added

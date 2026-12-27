@@ -212,13 +212,12 @@ impl PasswordServer {
         let port = listener.local_addr().unwrap().port();
         let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
         let host_key = key.public_key().to_bytes().unwrap();
-        let config = Arc::new(russh::server::Config {
-            keys: vec![key],
-            auth_rejection_time: Duration::from_millis(10),
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            preferred,
-            ..Default::default()
-        });
+        let mut config = russh::server::Config::default();
+        config.keys = vec![key];
+        config.auth_rejection_time = Duration::from_millis(10);
+        config.auth_rejection_time_initial = Some(Duration::ZERO);
+        config.preferred = preferred;
+        let config = Arc::new(config);
         let attempts = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&attempts);
         let accept_loop = runtime.handle().spawn(async move {

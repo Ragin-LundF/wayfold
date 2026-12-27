@@ -7,6 +7,8 @@ use crate::app::actions::{ModeFrame, ModeGlide, ModeStack, choose_key_preset, se
 use crate::app::settings_model::{KeyPreset, Mode, Settings};
 use crate::ui::shell::shortcuts::key_for;
 use crate::ui::shell::workspace::Workspace;
+use gpui_kit::base::test_support::texts;
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Action, Entity, Keystroke, Modifiers, OwnedMenuItem, Pixels, TestAppContext, VisualTestContext};
 use std::path::PathBuf;
@@ -174,6 +176,9 @@ fn th19_the_picker_shows_keys_frame_and_stack_open_the_inspector_and_its_title_f
     for key in ["ctrl-cmd-1", "ctrl-cmd-2", "ctrl-cmd-3"] {
         let selector: &'static str = format!("kbd:{key}").leak();
         assert!(cx.debug_bounds(selector).is_some(), "the menu shows {key}");
+        let shown = Kbd::format(&Keystroke::parse(key).unwrap());
+        let count = cx.update(|window, _| texts(window).iter().filter(|t| t.text() == shown).count());
+        assert_eq!(count, 1, "the menu shows {key} once");
     }
     keys(&ws, cx, "escape");
 

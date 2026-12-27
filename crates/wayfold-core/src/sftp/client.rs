@@ -559,36 +559,35 @@ fn judge_host_key(
 }
 
 fn ssh_config() -> client::Config {
-    client::Config {
-        inactivity_timeout: Some(INACTIVITY),
-        keepalive_interval: Some(KEEPALIVE),
-        nodelay: true,
-        window_size: WINDOW_SIZE,
-        maximum_packet_size: MAX_PACKET,
-        preferred: Preferred {
-            // curve25519 first, then the NIST curves that FIPS and hardened servers insist on.
-            kex: Cow::Borrowed(&[
-                kex::CURVE25519,
-                kex::CURVE25519_PRE_RFC_8731,
-                kex::ECDH_SHA2_NISTP256,
-                kex::ECDH_SHA2_NISTP384,
-                kex::ECDH_SHA2_NISTP521,
-                kex::EXTENSION_SUPPORT_AS_CLIENT,
-                kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
-            ]),
-            // russh's list misses aes128-gcm, which some FIPS servers offer as their only AEAD.
-            cipher: Cow::Borrowed(&[
-                cipher::CHACHA20_POLY1305,
-                cipher::AES_256_GCM,
-                cipher::AES_128_GCM,
-                cipher::AES_256_CTR,
-                cipher::AES_192_CTR,
-                cipher::AES_128_CTR,
-            ]),
-            ..Preferred::DEFAULT
-        },
-        ..Default::default()
-    }
+    let mut config = client::Config::default();
+    config.inactivity_timeout = Some(INACTIVITY);
+    config.keepalive_interval = Some(KEEPALIVE);
+    config.nodelay = true;
+    config.window_size = WINDOW_SIZE;
+    config.maximum_packet_size = MAX_PACKET;
+    config.preferred = Preferred {
+        // curve25519 first, then the NIST curves that FIPS and hardened servers insist on.
+        kex: Cow::Borrowed(&[
+            kex::CURVE25519,
+            kex::CURVE25519_PRE_RFC_8731,
+            kex::ECDH_SHA2_NISTP256,
+            kex::ECDH_SHA2_NISTP384,
+            kex::ECDH_SHA2_NISTP521,
+            kex::EXTENSION_SUPPORT_AS_CLIENT,
+            kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+        ]),
+        // russh's list misses aes128-gcm, which some FIPS servers offer as their only AEAD.
+        cipher: Cow::Borrowed(&[
+            cipher::CHACHA20_POLY1305,
+            cipher::AES_256_GCM,
+            cipher::AES_128_GCM,
+            cipher::AES_256_CTR,
+            cipher::AES_192_CTR,
+            cipher::AES_128_CTR,
+        ]),
+        ..Preferred::DEFAULT
+    };
+    config
 }
 
 fn connect_error(e: russh::Error) -> SftpError {
@@ -1005,7 +1004,8 @@ mod tests {
         let root = fx.dir.path().join("files");
         std::fs::create_dir(&root).unwrap();
         let session = logged_in(&fx);
-        let data: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+        // More than one receive window: the download only finishes when read data opens it again.
+        let data: Vec<u8> = (0..WINDOW_SIZE + 1_000_000).map(|i| (i % 251) as u8).collect();
         let mut out = session.open_write(&root.join("a.bin")).unwrap();
         let mode = |p: &Path| std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(p).unwrap().permissions()) & 0o777;
         assert_eq!(mode(&root.join("a.bin")), 0o600, "a new file starts private");
@@ -1016,11 +1016,14 @@ mod tests {
             Some(io::ErrorKind::AlreadyExists),
             "an existing file is never overwritten"
         );
+        // A download given up half-way must not keep a part of the window. Reads are pipelined only after the
+        // first chunk (about 255 KiB), so read past it to have some in flight.
+        session.open_read(&root.join("a.bin")).unwrap().read_exact(&mut vec![0; 1_000_000]).unwrap();
         let mut back = vec![];
         session.open_read(&root.join("a.bin")).unwrap().read_to_end(&mut back).unwrap();
         assert!(back == data, "read {} bytes", back.len());
         let stat = session.stat(&root.join("a.bin"));
-        assert_eq!((stat.kind, stat.size), (Kind::File, Some(1_000_000)));
+        assert_eq!((stat.kind, stat.size), (Kind::File, Some(data.len() as u64)));
         assert_eq!(session.open_read(&root.join("missing")).err().map(|e| e.kind()), Some(io::ErrorKind::NotFound));
         assert!(session.stat(&root.join("missing")).error.is_some());
         let missing_dir = session.list_dir(&root.join("missing"), &CancelToken::new(), &mut |_| true);
